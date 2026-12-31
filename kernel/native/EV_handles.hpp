@@ -37,6 +37,12 @@
 //   EvRaised, _ev_raise
 //                   how a PANIC is raised.
 //
+//   _ev_drop_guard, the recover stack
+//                   what a raise asks before it throws: whether a RECOVER
+//                   will catch it, or the program must begin stopping.
+//                   (`_ev_forever`, the never-destroyed static, is in
+//                   EV_forever.hpp, which ENVZN.hpp includes earlier.)
+//
 //   _ev_ctrl        the layout of the control block that EV_ctrl_native.c
 //                   implements in C. No handle in this file uses one.
 //
@@ -1349,10 +1355,161 @@ struct EvRaised {
     ~EvRaised() { if (obj) _ev_dispatch_drop(obj); }
 };
 
+// ── drops and the recover stack: what program stopping needs at a raise ─────
+// (graceful-exit design, docs/specifications-drafted/graceful-exit-on-panic-design.md,
+// P3-P5). The C side, the stop state and the drop depth, is EV_stop.h, which
+// ENVZN.hpp includes at global scope before this header.
+
+// _ev_drop_guard: a scope that is a drop.
+//
+// Does:    raises this thread's drop depth for the guard's lifetime. Inside a drop no
+//          kernel wait raises ProgramStop (ev_may_raise_stop), because a raise out
+//          of a destructor ends the process.
+// When:    the first statement of every emitted CLEANUP function and CLEANUP
+//          destructor; a task spawned inside a drop runs under one too
+//          (EV_task_native.hpp).
+// Expects: nothing.
+// Returns: the guard.
+// Frees:   nothing.
+// Fails:   never.
+// Panics:  never.
+struct _ev_drop_guard {
+    _ev_drop_guard() noexcept { ::ev_drop_enter(); }
+    ~_ev_drop_guard() { ::ev_drop_leave(); }
+    _ev_drop_guard(const _ev_drop_guard&) = delete;
+    _ev_drop_guard& operator=(const _ev_drop_guard&) = delete;
+};
+
+// _ev_recover_frame: one entry on this thread's recover stack.
+//
+// The stack holds one frame per TRY with RECOVER clauses whose try block is
+// running on this thread, innermost on top, linked through `prev`. Each frame
+// lives in the C++ frame of its TRY (no allocation). A PARALLEL task's thread
+// starts with a PARENT_LINK frame whose `parent` continues the walk on the frames
+// that enclosed its CONCURRENT on the spawning thread: a task's failure is raised
+// again at the join, so those are the RECOVERs that can still catch it. They
+// outlive the task, because the CONCURRENT joins every task before its block,
+// and so those frames, can end.
+struct _ev_recover_frame {
+    enum : uint8_t { CLAUSES = 0, PARENT_LINK = 1 };
+    const ::EvType* const* types;       // CLAUSES: the clause types, in order
+    uint32_t n;                         // CLAUSES: how many
+    uint8_t kind;
+    const _ev_recover_frame* prev;      // the next frame out, on this thread
+    const _ev_recover_frame* parent;    // PARENT_LINK: the spawning thread's top
+};
+
+// The top of this thread's recover stack; null when no TRY with RECOVER is active.
+inline thread_local const _ev_recover_frame* _ev_rf_top = nullptr;
+
+// _ev_recover_guard: a TRY's clause types on the recover stack.
+//
+// Does:    pushes a CLAUSES frame for the guard's lifetime, and pops it after.
+// When:    the first statement of the try block of every TRY with RECOVER clauses.
+// Expects: t: the clause types, in clause order, valid for the guard's lifetime (the
+//          emitter writes a function-local constant table). n: their count.
+// Returns: the guard.
+// Frees:   nothing.
+// Fails:   never.
+// Panics:  never.
+struct _ev_recover_guard {
+    _ev_recover_frame f;
+    _ev_recover_guard(const ::EvType* const* t, uint32_t n) noexcept
+        : f{t, n, _ev_recover_frame::CLAUSES, _ev_rf_top, nullptr} { _ev_rf_top = &f; }
+    ~_ev_recover_guard() { _ev_rf_top = f.prev; }
+    _ev_recover_guard(const _ev_recover_guard&) = delete;
+    _ev_recover_guard& operator=(const _ev_recover_guard&) = delete;
+};
+
+// _ev_parent_link_guard: a task thread's link to its spawner's recover stack.
+//
+// Does:    pushes a PARENT_LINK frame for the guard's lifetime, and pops it after.
+// When:    the first statement a PARALLEL task runs (`_ev_task_scope::spawn`).
+// Expects: parent: the spawning thread's recover-stack top when the CONCURRENT
+//          began, or null.
+// Returns: the guard.
+// Frees:   nothing.
+// Fails:   never.
+// Panics:  never.
+struct _ev_parent_link_guard {
+    _ev_recover_frame f;
+    explicit _ev_parent_link_guard(const _ev_recover_frame* parent) noexcept
+        : f{nullptr, 0, _ev_recover_frame::PARENT_LINK, _ev_rf_top, parent} { _ev_rf_top = &f; }
+    ~_ev_parent_link_guard() { _ev_rf_top = f.prev; }
+    _ev_parent_link_guard(const _ev_parent_link_guard&) = delete;
+    _ev_parent_link_guard& operator=(const _ev_parent_link_guard&) = delete;
+};
+
+// Does:    whether a raise of an object of class `t` will be caught by a RECOVER
+//          that is active now, on this thread or, through a task's PARENT_LINK,
+//          on the thread whose CONCURRENT will raise it again.
+// When:    _ev_raise, before it throws.
+// Expects: t: the raised object's descriptor, or null (then nothing matches).
+// Returns: true when some active clause's type is `t` or a lens of it (ev_is).
+// Frees:   nothing.
+// Fails:   never.
+// Panics:  never.
+inline bool _ev_raise_will_be_caught(const ::EvType* t) noexcept {
+    if (t == nullptr) return false;
+    const _ev_recover_frame* f = _ev_rf_top;
+    while (f != nullptr) {
+        if (f->kind == _ev_recover_frame::CLAUSES) {
+            for (uint32_t i = 0; i < f->n; ++i) {
+                if (::ev_is(t, f->types[i])) return true;
+            }
+            f = f->prev;
+        } else {
+            f = f->parent;
+        }
+    }
+    return false;
+}
+
+// Does:    FNV-1a 64 of a NUL-terminated name, at compile time: the same function as
+//          the compiler's `EvType.name_hash` and EV_personality.c's ev_type_hash.
+// When:    _ev_program_stop_hash, below.
+// Expects: s: NUL-terminated.
+// Returns: the hash.
+// Frees:   nothing.
+// Fails:   never.
+// Panics:  never.
+constexpr uint64_t _ev_name_hash(const char* s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (; *s != 0; ++s) {
+        h ^= static_cast<uint64_t>(static_cast<unsigned char>(*s));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// ProgramStop's type symbol and its hash. ProgramStop is identified BY NAME here,
+// not by `&ProgramStop::_ev_type`: this header is part of the floor, included
+// before the kernel's classes are declared, so the class does not exist yet. A
+// descriptor is compared by content anyway (EV_type.h): the hash first, then the
+// name, so a collision can never answer yes.
+inline constexpr const char* _ev_program_stop_name = "ENVZN:ProgramStop";
+inline constexpr uint64_t _ev_program_stop_hash = _ev_name_hash("ENVZN:ProgramStop");
+
+// Does:    whether `t` is ProgramStop's descriptor.
+// When:    _ev_raise.
+// Expects: t: a descriptor, or null.
+// Returns: true for ProgramStop.
+// Frees:   nothing.
+// Fails:   never.
+// Panics:  never.
+inline bool _ev_is_program_stop(const ::EvType* t) noexcept {
+    return t != nullptr && t->name_hash == _ev_program_stop_hash && t->name != nullptr
+        && std::strcmp(t->name, _ev_program_stop_name) == 0;
+}
+
 // _ev_raise(err): PANIC. The error, built by value, is moved to the heap and
 // thrown in its carrier.
 //
-// Does:    raises `err`.
+// Does:    raises `err`. When no active RECOVER will catch it, it first begins
+//          program stopping, recording the error's message as the first reason, so
+//          every wait the unwinding reaches already sees the stop (P3). A
+//          ProgramStop is a consequence of a stop, never a reason of its own: it
+//          only begins stopping.
 // When:    a PANIC statement, and the kernel's own raises.
 // Expects: err: the Error object, by value.
 // Returns: never.
@@ -1362,7 +1519,23 @@ struct EvRaised {
 template <class T>
 [[noreturn]] inline void _ev_raise(T&& err) {
     using D = std::remove_cvref_t<T>;
-    throw EvRaised(static_cast<void*>(new D(std::forward<T>(err))));
+    // DEAD-CANDIDATE 2026-12-30 the raise now asks the recover stack first (graceful exit, P3):
+    //     throw EvRaised(static_cast<void*>(new D(std::forward<T>(err))));
+    D* raised = new D(std::forward<T>(err));
+    const ::EvType* tag = ::ev_tag_of(raised);
+    if constexpr (requires { D::_ev_type; }) {
+        if (tag == nullptr) tag = &D::_ev_type;
+    }
+    if (!_ev_raise_will_be_caught(tag)) {
+        if (_ev_is_program_stop(tag)) {
+            ::ev_stop_begin();
+        } else if constexpr (requires(D* p) { p->msg.store; }) {
+            ::ev_stop_begin_with_msg(EV_STOP_REPORT_PREFIX, &raised->msg.store, 1);
+        } else {
+            ::ev_stop_begin();
+        }
+    }
+    throw EvRaised(static_cast<void*>(raised));
 }
 
 // _ev_build_value<T>(args...): an object built in place, by value, with the

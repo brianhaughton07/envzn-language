@@ -1,37 +1,48 @@
-// DataFrame.ev — the immutable, chainable frame. It orchestrates an ordered set
-// of columns of differing dtype (text, number) that *reads* heterogeneous, and
-// holds them behind the `IColumn` face as a value-array `IColumn[]`.
+// DataFrame.ev — the DataFrame class, an immutable, chainable table of typed columns.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-//
-// STORAGE CHOICE (settled 2026-07-17): a value-array `IColumn[]`, not the
-// `Array[IColumn]` class. `Array[T]` is `GIVEN TYPE T IS Cloneable`, which would
-// force `IColumn EXTENDS Cloneable` + a narrowed `clone()` on every column; worse,
-// `=@ arr[i]` on an `Array[interface]` subscript mis-emits (compiler blocker #282),
-// and a frame must read its columns by index. A value-array sidesteps both — a
-// frame is immutable and shares its columns by reference, so it never needs the
-// element `clone()` the Cloneable bound exists to provide.
-//
-// NAME LOOKUP is a linear scan over the columns (each column self-names via
-// `name()`). Column counts are small (dozens), so the scan is not the cost; a
-// name→index dictionary is the O(1) upgrade if a frame ever grows wide.
 MODULE Data
 
+/// An immutable, chainable table: an ordered set of columns of differing kind
+/// (text, number, bool, decimal, temporal) held behind the `IColumn` face.
+/// Every transform returns a new frame; the source is never changed.
+///
+/// Storage is a value-array `IColumn[]`, not the `Array[IColumn]` class.
+/// `Array[T]` requires `T IS Cloneable`, which would force `IColumn EXTENDS
+/// Cloneable` and a narrowed `clone()` on every column; and `=@ arr[i]` on an
+/// `Array[interface]` subscript does not compile correctly, while a frame must
+/// read its columns by index. A frame is immutable, so it never needs the
+/// element `clone()` the Cloneable bound exists to provide.
+///
+/// Name lookup is a linear scan over the columns (each column names itself via
+/// `name()`). Column counts are small (dozens), so the scan is not the cost; a
+/// name-to-index dictionary is the O(1) upgrade if a frame ever grows wide.
+/// Every frame is assumed rectangular: `rowCount()` reads the first column.
 CLASS DataFrame {
+    // The columns, in order. Owned; never mutated after INIT.
     PRIVATE IColumn[] columns
 
-    /// Adopt an ordered column set (the builder / reader path). The frame owns the
-    /// columns from here; it is immutable, so they are never mutated in place.
+    /// Adopts an ordered column set (the builder / reader path).
+    ///
+    /// The frame owns the columns from here; it is immutable, so they are never
+    /// mutated in place.
+    ///
+    /// Expects: every column has the same length; nothing checks it.
+    /// Fails:   never.
     INIT(IColumn[] cols) {
         .columns := cols
     }
 
     // ── shape ────────────────────────────────────────────────────────────
 
-    /// The number of rows — every column's `length()` (a rectangular frame). An
-    /// empty frame (no columns) has 0 rows.
+    /// The number of rows — every column's `length()` (a rectangular frame).
+    ///
+    /// An empty frame (no columns) has 0 rows.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD rowCount() RETURNS int64 {
         IF .columns.length == 0 THEN {
             RETURN (0)
@@ -41,11 +52,27 @@ CLASS DataFrame {
     }
 
     /// The number of columns.
+    ///
+    /// Fails:   never.
     METHOD columnCount() RETURNS int64 {
         RETURN (.columns.length)
     }
 
-    /// The column names, in column order.
+    /// The column at position `i` (0-based), borrowed.
+    ///
+    /// For readers inside the module that walk every column in order.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< columnCount().
+    INTERNAL METHOD columnAt(int64 i) RETURNS REFERENCE IColumn {
+        REFERENCE IColumn c =@ .columns[i]
+        RETURN (c)
+    }
+
+    /// The column names, in column order, as fresh copies.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   never.
     METHOD columnNames() RETURNS String[] {
         String[] names := CREATE(.columns.length)
         int64 n = .columns.length
@@ -58,8 +85,12 @@ CLASS DataFrame {
         RETURN (names)
     }
 
-    /// The index of the column named `name`, or -1 if there is none. First match
-    /// wins (a well-formed frame has unique names).
+    /// The index of the column named `name`, or -1 if there is none.
+    ///
+    /// First match wins (a well-formed frame has unique names).
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   never.
     PRIVATE METHOD indexOf(REFERENCE String name) RETURNS int64 {
         int64 n = .columns.length
         int64 i = 0
@@ -74,8 +105,12 @@ CLASS DataFrame {
         RETURN (-1)
     }
 
-    /// Whether a column named `name` exists — the guard a caller uses before a
-    /// typed accessor to avoid the panic.
+    /// Whether a column named `name` exists.
+    ///
+    /// The guard a caller uses before a typed accessor to avoid the panic.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   never.
     METHOD hasColumn(REFERENCE String name) RETURNS boolean {
         RETURN (indexOf(name) >= 0)
     }
@@ -84,10 +119,13 @@ CLASS DataFrame {
     //
     // Every accessor returns a borrow (`REFERENCE`) valid while the frame lives —
     // the frame is immutable and shares its columns, so a read never copies. A
-    // missing name or wrong dtype is programmer misuse (§8.2): it PANICs a
+    // missing name or wrong dtype is programmer misuse: it PANICs a
     // `DataError`, not a recoverable STATUS (those are for I/O and parse).
 
     /// The column named `name`, as the erased `IColumn` face.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   PANIC DataError when there is no column named name.
     METHOD column(REFERENCE String name) RETURNS REFERENCE IColumn {
         int64 idx = indexOf(name)
         IF idx < 0 THEN {
@@ -97,8 +135,11 @@ CLASS DataFrame {
         RETURN (c)
     }
 
-    /// The column named `name`, as a `TextColumn`. PANICs if missing, or if the
-    /// column exists but is not text.
+    /// The column named `name`, as a `TextColumn`.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   PANIC DataError when there is no column named name, or when it
+    ///          is not a TextColumn.
     METHOD textColumn(REFERENCE String name) RETURNS REFERENCE TextColumn {
         int64 idx = indexOf(name)
         IF idx < 0 THEN {
@@ -113,8 +154,11 @@ CLASS DataFrame {
         }
     }
 
-    /// The column named `name`, as a `NumberColumn`. PANICs if missing, or if the
-    /// column exists but is not numeric.
+    /// The column named `name`, as a `NumberColumn`.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   PANIC DataError when there is no column named name, or when it
+    ///          is not a NumberColumn.
     METHOD numberColumn(REFERENCE String name) RETURNS REFERENCE NumberColumn {
         int64 idx = indexOf(name)
         IF idx < 0 THEN {
@@ -129,8 +173,11 @@ CLASS DataFrame {
         }
     }
 
-    /// The column named `name`, as a `BoolColumn`. PANICs if missing, or if the
-    /// column exists but is not boolean.
+    /// The column named `name`, as a `BoolColumn`.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   PANIC DataError when there is no column named name, or when it
+    ///          is not a BoolColumn.
     METHOD boolColumn(REFERENCE String name) RETURNS REFERENCE BoolColumn {
         int64 idx = indexOf(name)
         IF idx < 0 THEN {
@@ -145,8 +192,11 @@ CLASS DataFrame {
         }
     }
 
-    /// The column named `name`, as a `DecimalColumn`. PANICs if missing, or if the
-    /// column exists but is not decimal.
+    /// The column named `name`, as a `DecimalColumn`.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   PANIC DataError when there is no column named name, or when it
+    ///          is not a DecimalColumn.
     METHOD decimalColumn(REFERENCE String name) RETURNS REFERENCE DecimalColumn {
         int64 idx = indexOf(name)
         IF idx < 0 THEN {
@@ -161,8 +211,11 @@ CLASS DataFrame {
         }
     }
 
-    /// The column named `name`, as a `TemporalColumn`. PANICs if missing, or if
-    /// the column exists but is not temporal.
+    /// The column named `name`, as a `TemporalColumn`.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   PANIC DataError when there is no column named name, or when it
+    ///          is not a TemporalColumn.
     METHOD temporalColumn(REFERENCE String name) RETURNS REFERENCE TemporalColumn {
         int64 idx = indexOf(name)
         IF idx < 0 THEN {
@@ -179,32 +232,41 @@ CLASS DataFrame {
 
     // ── error messages ───────────────────────────────────────────────────
 
-    /// The message for a missing column. (The available-columns list and a
-    /// nearest-match "did you mean…?" over an edit distance are a planned
-    /// refinement — see §8.2; for now it names the column.)
+    /// The message for a missing column.
+    ///
+    /// It names the column; the list of available columns and a nearest-match "did you
+    /// mean…?" are not built yet.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD notFoundMessage(REFERENCE String name) RETURNS String {
         RETURN (("column not found: \"$1\"")->format(name))
     }
 
     /// The message for a right-name / wrong-dtype access.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD wrongTypeMessage(REFERENCE String name, REFERENCE String expected) RETURNS String {
         RETURN (("column \"$1\" is not a $2 column")->format(name, expected))
     }
 
-    // ── structural transforms (§7.6) ───────────────────────────────────────
+    // ── structural transforms ──────────────────────────────────────────────
     //
-    // Each returns a NEW immutable frame; the source is untouched. STEP-1
-    // MATERIALISATION: a retained column is COPIED into the derived frame via
-    // the `IColumn` seam (`withName`/`filterRows`), because the value-array
-    // `IColumn[]` holds OWNING handles — two frames cannot share one. True
-    // zero-copy sharing (a derived frame borrowing its parent's columns) is a
-    // deferred optimization that needs a ref-counted column handle Envzn does
-    // not yet express (§5); the copy is correct and, at Step-1 frame sizes,
-    // cheap. When sharing lands, only the `IColumn` seam changes — not these.
+    // Each returns a NEW immutable frame; the source is untouched. A retained
+    // column is COPIED into the derived frame via the `IColumn` seam
+    // (`withName`/`filterRows`), because the value-array `IColumn[]` holds
+    // OWNING handles — two frames cannot share one. True zero-copy sharing (a
+    // derived frame borrowing its parent's columns) needs a ref-counted column
+    // handle Envzn does not yet express; the copy is correct and, at today's
+    // frame sizes, cheap. When sharing lands, only the `IColumn` seam changes —
+    // not these.
 
-    /// Whether column `at` of `names` names an existing column — compared at the
-    /// value-array boundary code-point-by-code-point (an owned name vs. the
-    /// borrowed `names[at]`), so no String crosses a call boundary.
+    /// Whether `colName` equals `names[at]`, compared code point by code point.
+    ///
+    /// An owned name against the borrowed `names[at]`, so no String crosses a call
+    /// boundary.
+    ///
+    /// Cost:    O(name length).
+    /// Fails:   PANIC IndexOutOfBoundsError when at is outside 0 ..< names.length.
     PRIVATE METHOD nameMatches(REFERENCE String colName, REFERENCE String[] names, int64 at) RETURNS boolean {
         REFERENCE String want =@ names[at]
         int64 len = colName->length()
@@ -222,6 +284,9 @@ CLASS DataFrame {
     }
 
     /// The index of the column named `names[at]`, or -1 if there is none.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   PANIC IndexOutOfBoundsError when at is outside 0 ..< names.length.
     PRIVATE METHOD indexOfNameAt(REFERENCE String[] names, int64 at) RETURNS int64 {
         int64 n = .columns.length
         int64 i = 0
@@ -236,15 +301,24 @@ CLASS DataFrame {
         RETURN (-1)
     }
 
-    /// Whether `c` (an ASCII letter/digit already lowercased) is a name character.
+    /// Whether `c` is a name character: an ASCII digit or lowercase letter.
+    ///
+    /// The caller lowercases first.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD isNameChar(char32 c) RETURNS boolean {
         boolean digit = (c >= 0x30) AND (c <= 0x39)
         boolean lower = (c >= 0x61) AND (c <= 0x7A)
         RETURN (digit OR lower)
     }
 
-    /// `raw` trimmed, lowercased, and snake_cased: each run of non-name
-    /// characters collapses to a single `_`, with no leading or trailing `_`.
+    /// `raw` trimmed, lowercased, and snake_cased.
+    ///
+    /// Each run of non-name characters collapses to a single `_`, with no leading or
+    /// trailing `_`. Non-ASCII letters are not name characters, so they become `_` too.
+    ///
+    /// Cost:    O(name length).
+    /// Fails:   never.
     PRIVATE METHOD normalizeName(REFERENCE String raw) RETURNS String {
         String trimmed := raw->trim()
         String lowered := trimmed->toLower()
@@ -274,7 +348,12 @@ CLASS DataFrame {
     }
 
     /// A new frame with every column name trimmed, lowercased, and snake_cased.
-    /// Column data is unchanged (each column carried across verbatim).
+    ///
+    /// Column data is unchanged (each column carried across verbatim). Two names that
+    /// normalize alike stay as two columns of the same name.
+    ///
+    /// Cost:    O(rows × columns), the column copies.
+    /// Fails:   never.
     METHOD normalizeHeaders() RETURNS DataFrame {
         IColumn[] out
         int64 n = .columns.length
@@ -291,6 +370,9 @@ CLASS DataFrame {
     }
 
     /// A new frame keeping only the FIRST column of each repeated name.
+    ///
+    /// Cost:    O(columns² × name length + rows × columns).
+    /// Fails:   never.
     METHOD dropDuplicateColumns() RETURNS DataFrame {
         IColumn[] out
         String[] seen := CREATE(.columns.length)
@@ -318,6 +400,11 @@ CLASS DataFrame {
     }
 
     /// A new frame dropping every column whose cells are ALL null or blank.
+    ///
+    /// On a frame with no rows every column is dropped.
+    ///
+    /// Cost:    O(rows × columns).
+    /// Fails:   never.
     METHOD dropEmptyColumns() RETURNS DataFrame {
         IColumn[] out
         int64 nrows = rowCount()
@@ -343,9 +430,13 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    /// A new frame dropping every row where ANY column in `cols` is null or
-    /// blank (whitespace-aware). A name in `cols` that is not a column is
-    /// programmer misuse — it PANICs a `DataError`, like the typed accessors.
+    /// A new frame dropping every row where ANY column in `cols` is null or blank.
+    ///
+    /// Blank is whitespace-aware. A name in `cols` that is not a column is programmer
+    /// misuse — it PANICs a `DataError`, like the typed accessors.
+    ///
+    /// Cost:    O(rows × (columns + cols.length)).
+    /// Fails:   PANIC DataError when a name in cols is not a column.
     METHOD requireValues(REFERENCE String[] cols) RETURNS DataFrame {
         int64 ncols = .columns.length
         int64 nrows = rowCount()
@@ -388,26 +479,36 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    /// A by-reference iterator over the frame's rows — powers `FOR row IN
-    /// frame`, each `row` a `Row` view synthesized at its index and yielded by
-    /// reference (an `ObjectIterator OF Row`, Bug #331). Read-only.
+    /// A by-reference iterator over the frame's rows, powering `FOR row IN frame`.
+    ///
+    /// Each `row` is a `Row` view synthesized at its index and yielded by reference
+    /// (an `ObjectIterator OF Row`). Read-only.
+    ///
+    /// Cost:    O(1) to create.
+    /// Fails:   never.
     METHOD iterator() RETURNS RowIterator {
         RowIterator it := CREATE RowIterator(.columns, rowCount())
         RETURN (it)
     }
 
-    // ── expression API (§6) ────────────────────────────────────────────────
+    // ── expression API ─────────────────────────────────────────────────────
 
-    /// Bind one text column into a `ColumnExpr` for transformation. The named
-    /// column must exist and be text (else a `DataError`).
+    /// Binds one text column into a `ColumnExpr` for transformation.
+    ///
+    /// Cost:    O(rows), the column copy.
+    /// Fails:   PANIC DataError when the column is missing or not text.
     METHOD col(REFERENCE String name) RETURNS ColumnExpr {
         String[] one
         one[0] := DUPLICATE name
         RETURN (cols(one))
     }
 
-    /// Bind several text columns into one `ColumnExpr`; a transform then applies
-    /// to each. Every name must exist and be text.
+    /// Binds several text columns into one `ColumnExpr`.
+    ///
+    /// A transform then applies to each. Each bound column is a copy.
+    ///
+    /// Cost:    O(names × (columns + rows)).
+    /// Fails:   PANIC DataError when a name is missing or not a text column.
     METHOD cols(REFERENCE String[] names) RETURNS ColumnExpr {
         TextColumn[] picked
         int64 i = 0
@@ -430,9 +531,14 @@ CLASS DataFrame {
         RETURN (e)
     }
 
-    /// Evaluate `exprs` against the frame and ADD/REPLACE the named result
-    /// columns (replace preserves column position; a new name is appended),
-    /// returning a new frame. Result names are assumed unique.
+    /// Evaluates `exprs` and ADDS or REPLACES the named result columns in a new frame.
+    ///
+    /// Replace preserves column position; a new name is appended.
+    ///
+    /// Expects: result names are unique across exprs; a repeated new name is
+    ///          appended once per occurrence.
+    /// Cost:    O(columns × results × name length + rows × columns).
+    /// Fails:   never.
     METHOD with(REFERENCE ColumnExpr[] exprs) RETURNS DataFrame {
         IColumn[] out := CREATE(.columns.length)
         int64 i = 0
@@ -480,6 +586,9 @@ CLASS DataFrame {
     }
 
     /// A new frame of ONLY the expression results, in expression order.
+    ///
+    /// Cost:    O(rows × results).
+    /// Fails:   never.
     METHOD select(REFERENCE ColumnExpr[] exprs) RETURNS DataFrame {
         IColumn[] out
         int64 e = 0
@@ -497,10 +606,14 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    /// A new frame with a column named `name` computed row-by-row by `fn`
-    /// (a `Row -> DynamicString` lambda — the row-oriented escape hatch). Adds
-    /// the column, or replaces an existing same-named one in place. The result
-    /// is fully present (the lambda returns a value for every row).
+    /// A new frame with a column named `name` computed row-by-row by `fn`.
+    ///
+    /// `fn` is a `Row -> DynamicString` lambda — the row-oriented escape hatch. Adds
+    /// the column, or replaces an existing same-named one in place. The result is a
+    /// fully present TextColumn (the lambda returns a value for every row).
+    ///
+    /// Cost:    O(rows × columns), plus one lambda call per row.
+    /// Fails:   whatever fn fails with; never itself.
     METHOD withColumn(REFERENCE String name, LAMBDA fn) RETURNS DataFrame {
         int64 nrows = rowCount()
         String[] values := CREATE(nrows)
@@ -536,8 +649,12 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    /// A new frame with exactly the columns in `names`, in that order (a
-    /// structural pick). An unknown name is programmer misuse — a `DataError`.
+    /// A new frame with exactly the columns in `names`, in that order (a structural pick).
+    ///
+    /// A name listed twice gives two copies of the column.
+    ///
+    /// Cost:    O(names × columns × name length + rows × names).
+    /// Fails:   PANIC DataError when a name is not a column.
     METHOD select(REFERENCE String[] names) RETURNS DataFrame {
         IColumn[] out
         int64 m = names.length
@@ -557,13 +674,17 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    // ── cleaning ops (DESIGN_QUEUE #99, the LGD port) ────────────────────────
+    // ── cleaning ops ─────────────────────────────────────────────────────────
 
-    /// A new frame with `column` installed: it REPLACES the column of the same
-    /// name, in place, or is appended when no column has that name. This is how
-    /// a column op (`fillNull`, `clip`, `toNumber`, …) re-enters a frame — pandas'
-    /// `df[name] = series`. Its length must equal `rowCount()` unless the frame
-    /// has no columns yet.
+    /// A new frame with `column` installed, replacing its namesake or appended.
+    ///
+    /// It REPLACES the column of the same name, in place, or is appended when no
+    /// column has that name. This is how a column op (`fillNull`, `clip`, `toNumber`,
+    /// …) re-enters a frame — pandas' `df[name] = series`.
+    ///
+    /// Cost:    O(rows × columns), the column copies.
+    /// Fails:   PANIC DataError when the frame has columns and column's length
+    ///          is not `rowCount()`.
     METHOD withColumn(REFERENCE IColumn column) RETURNS DataFrame {
         String target := column->name()
         IF (.columns.length > 0) AND (column->length() != rowCount()) THEN {
@@ -590,12 +711,24 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    /// A new frame with column `oldName` called `newName` (pandas `rename`); every
-    /// other column, and the order, unchanged.
-    METHOD renamed(REFERENCE String oldName, REFERENCE String newName) RETURNS DataFrame {
+    /// A new frame with column `oldName` called `newName` (pandas `rename`).
+    ///
+    /// Every other column, and the order, unchanged. Renaming a column to its own name
+    /// is allowed and changes nothing.
+    ///
+    /// Cost:    O(rows × columns), the column copies.
+    /// Fails:   STATUS FAILURE naming newName when another column already has
+    ///          it, since a frame's column names are unique; PANIC DataError when
+    ///          there is no column named oldName.
+    METHOD renamed(REFERENCE String oldName, REFERENCE String newName) RETURNS (DataFrame f | STATUS s) {
         int64 at = indexOf(oldName)
         IF at < 0 THEN {
             PANIC DataError(notFoundMessage(oldName))
+        }
+        int64 clash = indexOf(newName)
+        IF (clash >= 0) AND (clash != at) THEN {
+            s = FAILURE(("renamed: a column named \"$1\" already exists")->format(newName))
+            RETURN (s)
         }
         IColumn[] out
         int64 i = 0
@@ -610,46 +743,69 @@ CLASS DataFrame {
             }
             i = i + 1
         }
-        DataFrame f := CREATE DataFrame(out)
+        f := CREATE DataFrame(out)
         RETURN (f)
     }
 
-    /// A new frame keeping the FIRST row of each distinct `keys` combination, in
-    /// source order (pandas `drop_duplicates(subset=keys, keep="first")`). Keys
-    /// compare as `groupBy` compares them — by value, with null equal to null.
-    /// It is exactly `groupBy(keys)->first()`: groups are numbered first-seen.
+    /// A new frame keeping the FIRST row of each distinct `keys` combination.
+    ///
+    /// In source order (pandas `drop_duplicates(subset=keys, keep="first")`). Keys
+    /// compare as `groupBy` compares them — by value, with null equal to null. It is
+    /// exactly `groupBy(keys)->first()`: groups are numbered first-seen.
+    ///
+    /// Cost:    O(rows × (keys + columns)) average.
+    /// Fails:   PANIC DataError as `groupBy` does: no keys, or a key that is not
+    ///          a column.
     METHOD dropDuplicates(REFERENCE String[] keys) RETURNS DataFrame {
         GroupBy grouped := groupBy(keys)
         RETURN (grouped->first())
     }
 
-    // ── row filters + concat (Step-2 B-1) ────────────────────────────────────
+    // ── row filters + concat ─────────────────────────────────────────────────
 
-    /// Rows where `col op v` holds, for a NUMBER / DECIMAL / BOOL / temporal
-    /// column. `v` is compared in the column's own domain: an INTEGER column
-    /// against an integral `v` exactly, a FLOAT column as float64, DECIMAL as
-    /// decimal128 (exact), BOOL as 0/1, a temporal column against its raw unit
-    /// (epoch days / millis of day / epoch millis — see `TemporalColumn.valueAt`).
-    /// A null cell never matches. A text column is a `DataError` — use `whereText`.
+    /// Rows where `col op v` holds, for a NUMBER / DECIMAL / BOOL / temporal column.
+    ///
+    /// `v` is compared in the column's own domain: an INTEGER column against an
+    /// integral `v` exactly, a FLOAT column as float64, DECIMAL as decimal128 (exact),
+    /// BOOL as 0/1, a temporal column against its raw unit (epoch days / millis of day
+    /// / epoch millis — see `TemporalColumn.valueAt`). A null cell never matches. A
+    /// text column is a `DataError` — use `whereText`.
+    ///
+    /// Cost:    O(rows × columns).
+    /// Fails:   PANIC DataError when col is missing or text, when v is not an
+    ///          exact decimal for a DECIMAL column, or when v is not a whole
+    ///          number for a BOOL or temporal column.
     METHOD where(REFERENCE String col, Compare op, number v) RETURNS DataFrame {
         boolean[] keep := whereMask(col, op, v)
         RETURN (keepRows(keep))
     }
 
-    /// Rows where `col op v` holds with `v` given as text. A TEXT column compares
-    /// code point by code point; a temporal column parses `v` once as ISO-8601 in
-    /// its own kind (DATE → `YYYY-MM-DD`; timestamps → the column's zone class);
-    /// BOOL accepts `true`/`false` in any case; NUMBER and DECIMAL parse `v` as a
-    /// value. A `v` that does not parse is a `DataError`. A null cell never matches.
+    /// Rows where `col op v` holds, with `v` given as text.
+    ///
+    /// A TEXT column compares code point by code point; a temporal column parses `v`
+    /// once as ISO-8601 in its own kind (DATE → `YYYY-MM-DD`; a timestamp → UTC millis
+    /// when it has an offset, else taken as written); BOOL accepts `true`/`false` in
+    /// any case; NUMBER and DECIMAL parse `v` as a value. A null cell never matches.
+    /// TIME has no text form here: compare a TIME column with `where` and millis of
+    /// day.
+    ///
+    /// Cost:    O(rows × columns), plus O(rows × v length) for a TEXT column.
+    /// Fails:   PANIC DataError when col is missing, when v does not parse in the
+    ///          column's kind, or when the column is a TIME column.
     METHOD whereText(REFERENCE String col, Compare op, REFERENCE String v) RETURNS DataFrame {
         boolean[] keep := whereTextMask(col, op, v)
         RETURN (keepRows(keep))
     }
 
-    /// Rows whose `col` equals ANY of `values` (pandas `isin` as a filter). Each
-    /// value is taken as text and matched the way `whereText(col, EQ, value)`
-    /// matches it, so `"02"` finds an INTEGER `2`. A null cell matches nothing;
-    /// an empty `values` keeps no rows.
+    /// Rows whose `col` equals ANY of `values` (pandas `isin` as a filter).
+    ///
+    /// Each value is taken as text and matched the way `whereText(col, EQ, value)`
+    /// matches it, so `"02"` finds an INTEGER `2`. A null cell matches nothing; an
+    /// empty `values` keeps no rows.
+    ///
+    /// Cost:    O(values × rows + rows × columns).
+    /// Fails:   PANIC DataError when col is missing, or when a value does not
+    ///          parse in the column's kind (as `whereText` fails).
     METHOD whereIn(REFERENCE String col, REFERENCE String[] values) RETURNS DataFrame {
         IF indexOf(col) < 0 THEN {
             PANIC DataError(notFoundMessage(col))
@@ -671,6 +827,11 @@ CLASS DataFrame {
     }
 
     /// The keep mask behind `where`: TRUE where the row matches.
+    ///
+    /// An INTEGER column compares exactly when v is whole, else as float64.
+    ///
+    /// Cost:    O(rows).
+    /// Fails:   PANIC DataError as `where` fails.
     PRIVATE METHOD whereMask(REFERENCE String col, Compare op, number v) RETURNS boolean[] {
         int64 idx = indexOf(col)
         IF idx < 0 THEN {
@@ -775,6 +936,11 @@ CLASS DataFrame {
     }
 
     /// The keep mask behind `whereText` (and `whereIn`): TRUE where the row matches.
+    ///
+    /// BOOL and NUMBER columns parse v once and hand off to `whereMask`.
+    ///
+    /// Cost:    O(rows), plus O(rows × v length) for a TEXT column.
+    /// Fails:   PANIC DataError as `whereText` fails.
     PRIVATE METHOD whereTextMask(REFERENCE String col, Compare op, REFERENCE String v) RETURNS boolean[] {
         int64 idx = indexOf(col)
         IF idx < 0 THEN {
@@ -886,8 +1052,12 @@ CLASS DataFrame {
         }
     }
 
-    /// Rows for which `fn(row)` is TRUE — the row-oriented escape hatch (a
-    /// `Row -> boolean` lambda), mirroring `withColumn`.
+    /// Rows for which `fn(row)` is TRUE — the row-oriented escape hatch.
+    ///
+    /// `fn` is a `Row -> boolean` lambda, mirroring `withColumn`.
+    ///
+    /// Cost:    O(rows × columns), plus one lambda call per row.
+    /// Fails:   whatever fn fails with; never itself.
     METHOD filter(LAMBDA fn) RETURNS DataFrame {
         int64 nrows = rowCount()
         boolean[] keep := CREATE(nrows)
@@ -901,10 +1071,15 @@ CLASS DataFrame {
         RETURN (keepRows(keep))
     }
 
-    /// This frame's rows followed by `other`'s. The frames must have the same
-    /// column names in the same order and each pair the same kind (a temporal
-    /// pair the same `TemporalKind`); INTEGER + FLOAT numbers promote to FLOAT.
-    /// Anything else is a `DataError`.
+    /// This frame's rows followed by `other`'s.
+    ///
+    /// The frames must have the same column names in the same order and each pair the
+    /// same kind (a temporal pair the same `TemporalKind`); INTEGER + FLOAT numbers
+    /// promote to FLOAT.
+    ///
+    /// Cost:    O((rows + other rows) × columns).
+    /// Fails:   PANIC DataError when the column counts differ, when a pair's
+    ///          names differ, or when a pair's kinds differ.
     METHOD concat(REFERENCE DataFrame other) RETURNS DataFrame {
         int64 ncols = .columns.length
         IF other->columnCount() != ncols THEN {
@@ -927,7 +1102,11 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    /// `a`'s rows then `b`'s, dispatched on kind; a mismatch is a `DataError`.
+    /// `a`'s rows then `b`'s, as one column, dispatched on `a`'s kind.
+    ///
+    /// Cost:    O(a length + b length).
+    /// Fails:   PANIC DataError when b's kind is not a's (two temporal columns
+    ///          must also share a TemporalKind), or a's kind is unknown.
     PRIVATE METHOD appendPair(REFERENCE IColumn a, REFERENCE IColumn b, REFERENCE String name) RETURNS IColumn {
         WHEN a IS TextColumn {
             RETURN (a->appendColumn(b))
@@ -966,6 +1145,10 @@ CLASS DataFrame {
     }
 
     /// Every column filtered by `keep` — the shared tail of the row filters.
+    ///
+    /// Expects: keep has one entry per row.
+    /// Cost:    O(rows × columns).
+    /// Fails:   never.
     PRIVATE METHOD keepRows(REFERENCE boolean[] keep) RETURNS DataFrame {
         IColumn[] out := CREATE(.columns.length)
         int64 i = 0
@@ -978,6 +1161,9 @@ CLASS DataFrame {
         RETURN (f)
     }
 
+    /// Whether `a op b` holds for two int64 values.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD cmpInt(int64 a, Compare op, int64 b) RETURNS boolean {
         int32 ord = 0
         IF a < b THEN {
@@ -989,6 +1175,11 @@ CLASS DataFrame {
         RETURN (cmpOrder(ord, op))
     }
 
+    /// Whether `a op b` holds for two float64 values.
+    ///
+    /// A NaN on either side orders as equal, so it matches EQ, LE and GE.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD cmpFloat(float64 a, Compare op, float64 b) RETURNS boolean {
         int32 ord = 0
         IF a < b THEN {
@@ -1000,6 +1191,9 @@ CLASS DataFrame {
         RETURN (cmpOrder(ord, op))
     }
 
+    /// Whether `a op b` holds for two decimal128 values, compared exactly.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD cmpDecimal(decimal128 a, Compare op, decimal128 b) RETURNS boolean {
         int32 ord = 0
         IF a->isLessThan(b) THEN {
@@ -1012,6 +1206,9 @@ CLASS DataFrame {
     }
 
     /// Whether a three-way ordering (`<0`, `0`, `>0`) satisfies `op`.
+    ///
+    /// Fails:   never; the closing UNREACHABLE! cannot fire while Compare has
+    ///          these six members.
     PRIVATE METHOD cmpOrder(int32 ord, Compare op) RETURNS boolean {
         MATCH op {
             WHEN Compare::EQ: {
@@ -1036,9 +1233,16 @@ CLASS DataFrame {
         UNREACHABLE! => "DataFrame.cmpOrder: Compare is closed"
     }
 
-    /// `v` in a temporal column's raw unit, parsed as ISO-8601 for its kind; a
-    /// `DataError` when it does not parse (TIME has no ISO shape here — compare a
-    /// TIME column with `where` and millis of day).
+    /// `v` in a temporal column's raw unit, parsed as ISO-8601 for its kind.
+    ///
+    /// Any timestamp zone class is accepted for any timestamp kind: an offset is
+    /// subtracted to give UTC millis, and a `Z` or zone-less timestamp is taken as
+    /// written.
+    ///
+    /// Cost:    O(v length).
+    /// Fails:   PANIC DataError when v does not parse, or when kind is TIME (TIME
+    ///          has no ISO shape here — compare a TIME column with `where` and
+    ///          millis of day).
     PRIVATE METHOD parseTemporalText(TemporalKind kind, REFERENCE String v) RETURNS int64 {
         IF kind == TemporalKind.DATE THEN {
             IF Iso8601.parseDate(v) THEN {
@@ -1069,18 +1273,26 @@ CLASS DataFrame {
         }
     }
 
-    // ── sortBy (Step-2 B-4) ──────────────────────────────────────────────────
+    // ── sortBy ───────────────────────────────────────────────────────────────
 
-    /// A new frame with the rows ordered by `keys`, earlier keys outranking later
-    /// ones. The sort is STABLE: rows that tie on every key keep their source
-    /// order, which is what makes a sorted result reproducible.
+    /// A new frame with the rows ordered by `keys`, earlier keys outranking later ones.
+    ///
+    /// The sort is STABLE: rows that tie on every key keep their source order, which
+    /// is what makes a sorted result reproducible.
     ///
     /// NULLS SORT LAST IN BOTH DIRECTIONS. `ascending` reverses the order of the
     /// values, not the meaning of absence — the same rule mda's `sortedIndices`
     /// follows, so a Data sort and an mda sort agree.
     ///
+    /// NaN IN A FLOAT KEY SORTS AFTER EVERY NUMBER AND BEFORE THE NULLS, in both
+    /// directions; NaNs tie with each other, so they keep source order. That
+    /// makes the order total, and the result independent of the input order.
+    ///
     /// A bottom-up merge sort over an index array, then one `gatherRows` per
     /// column — so every column keeps its kind and its source text.
+    ///
+    /// Cost:    O(rows × log(rows) × keys + rows × columns).
+    /// Fails:   PANIC DataError when keys is empty or names a missing column.
     METHOD sortBy(REFERENCE String[] keys, boolean ascending) RETURNS DataFrame {
         IF keys.length == 0 THEN {
             PANIC DataError("sortBy: at least one key column is required")
@@ -1109,8 +1321,12 @@ CLASS DataFrame {
     }
 
     /// The row permutation `sortBy` applies — a bottom-up stable merge sort.
-    /// Bottom-up rather than recursive so the depth is a loop counter, not the
-    /// call stack, at the row counts a benchmark uses.
+    ///
+    /// Bottom-up rather than recursive so the depth is a loop counter, not the call
+    /// stack, at the row counts a benchmark uses.
+    ///
+    /// Cost:    O(rows × log(rows) × keys).
+    /// Fails:   never.
     PRIVATE METHOD sortedRowOrder(REFERENCE int64[] keyIdx, boolean ascending) RETURNS int64[] {
         int64 n = rowCount()
         int64[] cur := CREATE(n)
@@ -1174,9 +1390,14 @@ CLASS DataFrame {
         RETURN (cur)
     }
 
-    /// Order row `a` against row `b` across the key columns in order. A null is
-    /// last whichever way the sort runs, so `ascending` is applied only when both
-    /// cells are present.
+    /// Orders row `a` against row `b` across the key columns in order.
+    ///
+    /// A null is last whichever way the sort runs, so `ascending` is applied only when
+    /// both cells are present; a NaN stays after every number either way.
+    ///
+    /// Returns: negative when a sorts first, positive when b does, 0 on a tie.
+    /// Cost:    O(keys).
+    /// Fails:   never.
     PRIVATE METHOD compareRowsBy(REFERENCE int64[] keyIdx, int64 a, int64 b, boolean ascending) RETURNS int32 {
         int64 k = 0
         WHILE k < keyIdx.length DO {
@@ -1197,6 +1418,10 @@ CLASS DataFrame {
                     IF ascending THEN {
                         RETURN (ord)
                     }
+                    int32 nanOrd = nanLast(c, a, b)
+                    IF nanOrd != 0 THEN {
+                        RETURN (nanOrd)
+                    }
                     RETURN (0 - ord)
                 }
             }
@@ -1205,10 +1430,39 @@ CLASS DataFrame {
         RETURN (0)
     }
 
-    // ── groupBy (Step-2 B-2) ─────────────────────────────────────────────────
+    /// Where a NaN cell goes when the sort runs descending.
+    ///
+    /// Still after every number, as a null is still last. 1 when only `a` is NaN, -1
+    /// when only `b` is, 0 otherwise (neither, both, or `c` is not a FLOAT column).
+    ///
+    /// Expects: cells a and b are present.
+    /// Cost:    O(1).
+    /// Fails:   never.
+    PRIVATE METHOD nanLast(REFERENCE IColumn c, int64 a, int64 b) RETURNS int32 {
+        WHEN c IS NumberColumn {
+            IF c->kind() == NumberKind.FLOAT THEN {
+                boolean aNaN = Math.isNaN(c->float64At(a))
+                boolean bNaN = Math.isNaN(c->float64At(b))
+                IF aNaN AND (NOT bNaN) THEN {
+                    RETURN (1)
+                }
+                IF bNaN AND (NOT aNaN) THEN {
+                    RETURN (-1)
+                }
+            }
+        }
+        ELSE {
+            RETURN (0)
+        }
+        RETURN (0)
+    }
 
-    /// Group the rows by `keys`, numbering groups in FIRST-SEEN order. The result
-    /// is a `GroupBy` view — nothing is copied until an aggregate is asked for.
+    // ── groupBy ──────────────────────────────────────────────────────────────
+
+    /// Groups the rows by `keys`, numbering groups in FIRST-SEEN order.
+    ///
+    /// The result is a `GroupBy` view — nothing is copied until an aggregate is asked
+    /// for.
     ///
     /// A single INTEGER `NumberColumn` key takes an int-keyed hash table; every
     /// other shape builds one composite byte key per row and hashes that. Either
@@ -1216,7 +1470,12 @@ CLASS DataFrame {
     /// dropped on the floor — a row that exists must land somewhere.
     ///
     /// Keys compare by VALUE, never by source text: a column has one uniform
-    /// backing, so two cells that hold the same value render the same key.
+    /// backing, so two cells that hold the same value render the same key. A
+    /// single TEXT key hashes its stored bytes directly.
+    ///
+    /// Cost:    O(rows × keys) average, plus key-text rendering.
+    /// Fails:   PANIC DataError when keys is empty, when a key is not a column,
+    ///          or when the hash table refuses a key.
     METHOD groupBy(REFERENCE String[] keys) RETURNS GroupBy {
         IF keys.length == 0 THEN {
             PANIC DataError("groupBy: at least one key column is required")
@@ -1373,13 +1632,17 @@ CLASS DataFrame {
         RETURN (gb)
     }
 
-    /// One row's composite key: each key cell's VALUE text in UTF-8, each followed
-    /// by a `0x00` terminator; a null cell contributes a lone `0x01` before its
-    /// terminator. Value text never contains `0x00`, so the encoding is
-    /// unambiguous — `["a", ""]` and `["a", null]` and `["a"]` all differ.
+    /// One row's composite key: each key cell's VALUE text in UTF-8, each `0x00`-terminated.
+    ///
+    /// A null cell contributes a lone `0x01` before its terminator. Value text never
+    /// contains `0x00`, so the encoding is unambiguous — `["a", ""]` and `["a", null]`
+    /// and `["a"]` all differ.
     ///
     /// Frame-agnostic on purpose: `groupBy` keys one frame with it and `join`
     /// keys two, which is what makes a left key and a right key comparable.
+    ///
+    /// Cost:    O(key text length).
+    /// Fails:   PANIC DataError when a key column has an unknown kind.
     PRIVATE METHOD keyBytesOf(REFERENCE IColumn[] cols, REFERENCE int64[] keyIdx, int64 row,
                               MUTABLE REFERENCE binary[] out) {
         out->clear()
@@ -1397,9 +1660,15 @@ CLASS DataFrame {
         }
     }
 
-    /// Append a present cell's VALUE text as UTF-8. A text cell is its stored
-    /// byte window (no String); an INTEGER is its decimal digits written straight
-    /// into the buffer; every other kind goes through `keyTextAt`.
+    /// Appends a present cell's VALUE text as UTF-8.
+    ///
+    /// A text cell is its stored byte window (no String); an INTEGER is its decimal
+    /// digits written straight into the buffer; every other kind goes through
+    /// `keyTextAt`.
+    ///
+    /// Expects: the cell is present.
+    /// Cost:    O(cell text length).
+    /// Fails:   PANIC DataError when c has an unknown kind.
     PRIVATE METHOD appendKeyCell(REFERENCE IColumn c, int64 row, MUTABLE REFERENCE binary[] out) {
         WHEN c IS TextColumn {
             REFERENCE mda::TextColumn st =@ c->storeRef()
@@ -1434,8 +1703,12 @@ CLASS DataFrame {
         }
     }
 
-    /// `v`'s decimal text (what `v INTO String` renders) appended as ASCII bytes.
+    /// Appends `v`'s decimal text (what `v INTO String` renders) as ASCII bytes.
+    ///
     /// Digits are peeled off the NEGATIVE side so int64's minimum never overflows.
+    ///
+    /// Cost:    O(digits).
+    /// Fails:   never.
     PRIVATE METHOD appendDecimal(int64 v, MUTABLE REFERENCE binary[] out) {
         IF v < 0 THEN {
             out[out.length] = 0x2D
@@ -1460,12 +1733,17 @@ CLASS DataFrame {
         }
     }
 
-    /// This frame's composite key for `row`.
+    /// This frame's composite key for `row`, written into `out`.
+    ///
+    /// Cost:    O(key text length).
+    /// Fails:   PANIC DataError as `keyBytesOf` fails.
     PRIVATE METHOD groupKeyBytes(REFERENCE int64[] keyIdx, int64 row, MUTABLE REFERENCE binary[] out) {
         keyBytesOf(.columns, keyIdx, row, out)
     }
 
     /// Whether `keyIdx` names exactly one key and it is an INTEGER NumberColumn.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD intKeyed(REFERENCE IColumn[] cols, REFERENCE int64[] keyIdx) RETURNS boolean {
         IF keyIdx.length != 1 THEN {
             RETURN (FALSE)
@@ -1480,6 +1758,9 @@ CLASS DataFrame {
     }
 
     /// Whether any key cell of `row` is null — such a row never joins.
+    ///
+    /// Cost:    O(keys).
+    /// Fails:   never.
     PRIVATE METHOD keyHasNull(REFERENCE IColumn[] cols, REFERENCE int64[] keyIdx, int64 row) RETURNS boolean {
         int64 k = 0
         WHILE k < keyIdx.length DO {
@@ -1493,6 +1774,9 @@ CLASS DataFrame {
     }
 
     /// The index of the column named `name` in `cols`, or -1.
+    ///
+    /// Cost:    O(columns × name length).
+    /// Fails:   never.
     PRIVATE METHOD indexIn(REFERENCE IColumn[] cols, REFERENCE String name) RETURNS int64 {
         int64 j = 0
         WHILE j < cols.length DO {
@@ -1507,8 +1791,15 @@ CLASS DataFrame {
     }
 
 
-    /// A present cell's VALUE as text — never its source text, so `2` and `2.0`
-    /// in one FLOAT column give one key. Uniform backing per column makes that so.
+    /// A present cell's VALUE as text — never its source text.
+    ///
+    /// So `2` and `2.0` in one FLOAT column give one key; uniform backing per column
+    /// makes that so. A DECIMAL cell gives its canonical text; a temporal cell its raw
+    /// unit.
+    ///
+    /// Expects: the cell is present.
+    /// Cost:    O(cell text length).
+    /// Fails:   PANIC DataError when c has an unknown kind.
     PRIVATE METHOD keyTextAt(REFERENCE IColumn c, int64 row) RETURNS String {
         WHEN c IS TextColumn {
             RETURN (c->get(row))
@@ -1546,6 +1837,10 @@ CLASS DataFrame {
 
     // ── join / group / coalesce (the merge-flow API) ────────────────────────
 
+    /// `s` as a fresh array of its UTF-8 bytes.
+    ///
+    /// Cost:    O(s length).
+    /// Fails:   never.
     PRIVATE METHOD bytesOf(REFERENCE String s) RETURNS binary[] {
         ByteBuffer bb := s INTO ByteBuffer
         binary[] out
@@ -1575,10 +1870,13 @@ CLASS DataFrame {
     //     RETURN (d->toString())
     // }
 
-    /// Join `right` onto this frame by equality on the `on` columns, which must
-    /// name a column in BOTH frames. The result carries every column of this
-    /// frame, then `right`'s non-key columns; a right column whose name is
-    /// already taken gains a `_right` suffix. Key columns come from the left.
+    /// Joins `right` onto this frame by equality on the `on` columns.
+    ///
+    /// The `on` columns must name a column in BOTH frames. The result carries every
+    /// column of this frame, then `right`'s non-key columns; a right column whose name
+    /// is already taken gains a `_right` suffix, or `_right2`, `_right3`, … when that
+    /// is taken too, so the result never repeats a name. Key columns come from the
+    /// left.
     ///
     /// ONE-TO-MANY IS REAL: a left row matching k right rows yields k rows, the
     /// matches in ascending right-row order. `INNER` drops a left row with no
@@ -1589,6 +1887,14 @@ CLASS DataFrame {
     /// one `where` already follows). Under `LEFT` such a row survives unmatched.
     ///
     /// Right columns keep their kind: the match list is gathered, not stringified.
+    /// Keys compare as value text, so an INTEGER `5` and the text `"5"` join;
+    /// when both sides key on one INTEGER column, the int64 values are hashed
+    /// directly.
+    ///
+    /// Cost:    O((rows + right rows) × keys) average, plus
+    ///          O(result rows × columns) to gather.
+    /// Fails:   PANIC DataError when on is empty, when a key is missing from
+    ///          either frame, or when the key table refuses a key.
     METHOD join(REFERENCE DataFrame right, REFERENCE String[] on, JoinKind kind) RETURNS DataFrame {
         IF on.length == 0 THEN {
             PANIC DataError("join: at least one key column is required")
@@ -1752,11 +2058,15 @@ CLASS DataFrame {
             li2 = li2 + 1
         }
 
-        // Assemble: two gathers, so every column keeps its kind.
+        // Assemble: two gathers, so every column keeps its kind. `taken` holds
+        // every output name so far, so no right column can repeat one.
         IColumn[] out := CREATE(.columns.length)
+        NameSet taken := CREATE NameSet()
         int64 c = 0
         WHILE c < .columns.length DO {
             REFERENCE IColumn col =@ .columns[c]
+            String lname := col->name()
+            $? := taken->add(lname)
             out[out.length] := col->gatherRows(leftRows)
             c = c + 1
         }
@@ -1774,14 +2084,12 @@ CLASS DataFrame {
                 REFERENCE IColumn col =@ right.columns[rc]
                 String rname := col->name()
                 IColumn gathered := col->gatherRows(rightRows)
-                IF indexIn(.columns, rname->clone()) >= 0 THEN {
-                    DynamicString suffixedText := CREATE DynamicString(rname)
-                    suffixedText->append("_right")
-                    String suffixed := suffixedText->toString()
-                    out[out.length] := gathered->withName(suffixed)
+                IF taken->add(rname) THEN {
+                    out[out.length] := gathered
                 }
                 ELSE {
-                    out[out.length] := gathered
+                    String suffixed := freeRightName(taken, rname)
+                    out[out.length] := gathered->withName(suffixed)
                 }
             }
             rc = rc + 1
@@ -1790,18 +2098,46 @@ CLASS DataFrame {
         RETURN (f)
     }
 
+    /// The name a right column called `base` takes in a join when `base` is taken.
+    ///
+    /// `base_right`, else `base_right2`, `base_right3`, …, the first that `taken` does
+    /// not hold. The name is added to `taken`.
+    ///
+    /// Cost:    O(name length) average per probe.
+    /// Fails:   PANIC DataError when the name table refuses a name.
+    PRIVATE METHOD freeRightName(MUTABLE REFERENCE NameSet taken, REFERENCE String base) RETURNS String {
+        String candidate := ("$1_right")->format(base)
+        int64 k = 2
+        WHILE NOT taken->add(candidate) DO {
+            candidate := ("$1_right$2")->format(base, k)
+            k = k + 1
+        }
+        RETURN (candidate)
+    }
+
     /// `join(right, onKeys, JoinKind.LEFT)`.
     ///
-    /// CHANGED IN STEP-2: this used to render every right column as text, write
-    /// `""` where nothing matched, and keep only the last row of a duplicated
-    /// right key. It now preserves kinds, writes NULL for no match, and fans out
-    /// on duplicates. It had no callers and no tests when that changed.
+    /// This used to render every right column as text, write `""` where nothing
+    /// matched, and keep only the last row of a duplicated right key. It now
+    /// preserves kinds, writes NULL for no match, and fans out on duplicates.
+    ///
+    /// Cost:    as `join`.
+    /// Fails:   PANIC DataError as `join` fails.
     METHOD leftJoin(REFERENCE DataFrame right, REFERENCE String[] onKeys) RETURNS DataFrame {
         RETURN (join(right, onKeys, JoinKind.LEFT))
     }
 
-    /// A new frame where `targetCol` cells that are empty are filled from
-    /// `fallbackCol`, and `fallbackCol` is dropped. Both must exist.
+    /// A new frame where empty `targetCol` cells are filled from `fallbackCol`, which is dropped.
+    ///
+    /// Cells are read as text, so a null cell counts as empty; the new `targetCol` is a
+    /// fully present TextColumn whatever its kind was, and a cell empty on both sides
+    /// becomes a present "".
+    ///
+    /// Expects: both columns exist. Nothing checks it on a frame with no rows,
+    ///          nor checks fallbackCol when no target cell is empty.
+    /// Cost:    O(rows × columns × name length).
+    /// Fails:   PANIC DataError when the frame has rows and targetCol is
+    ///          missing, or a target cell is empty and fallbackCol is missing.
     METHOD coalesce(REFERENCE String targetCol, REFERENCE String fallbackCol) RETURNS DataFrame {
         int64 nrows = rowCount()
         String[] vals := CREATE(nrows)
@@ -1839,8 +2175,15 @@ CLASS DataFrame {
         RETURN (f)
     }
 
-    /// Group by `keyCol`; emit a two-column frame [keyCol, valueCol] holding the
-    /// keys that map to exactly ONE distinct `valueCol` value (first-seen order).
+    /// Groups by `keyCol` and keeps the keys that map to exactly ONE distinct `valueCol` value.
+    ///
+    /// The result is a two-column frame [keyCol, valueCol] in first-seen order. Cells
+    /// are read as text: a row with an empty or null key is skipped, and both output
+    /// columns are text.
+    ///
+    /// Cost:    O(rows × columns × name length) average.
+    /// Fails:   PANIC DataError when the frame has rows and either column is
+    ///          missing.
     METHOD groupByUnique(REFERENCE String keyCol, REFERENCE String valueCol) RETURNS DataFrame {
         Dictionary[BinaryWord,int64,Hasher[BinaryWord]] distinct := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
         Dictionary[BinaryWord,int64,Hasher[BinaryWord]] firstIdx := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
@@ -1853,23 +2196,33 @@ CLASS DataFrame {
             String kv := row->text(keyCol)
             String vv := row->text(valueCol)
             IF NOT kv->isEmpty() THEN {
-                binary[] pkb := bytesOf(("$1|$2")->format(kv, vv))
+                // The pair key is the key's length, then key and value: a plain
+                // `key|value` lets ("a", "b|c") and ("a|b", "c") collide.
+                binary[] kb := bytesOf(kv)
+                DynamicString pk := CREATE DynamicString()
+                $? := pk->append(kb.length INTO String)
+                $? := pk->append("|")
+                $? := pk->append(kv)
+                $? := pk->append("|")
+                $? := pk->append(vv)
+                binary[] pkb := bytesOf(pk->toString())
                 BinaryWord pkw := CREATE BinaryWord(pkb, 0, pkb.length)
+                // A Dictionary insert fails only on an EMPTY key or value; these
+                // keys are never empty, so a failure here is a broken invariant.
                 IF NOT pairSeen->contains(pkw) THEN {
                     STATUS s1 = pairSeen->insert(pkw, 1)
-                    IF s1 IS FAILURE THEN { }
-                    binary[] kb := bytesOf(kv)
+                    IF s1 IS FAILURE THEN { UNREACHABLE! => "groupByUnique: a non-empty key was refused" }
                     BinaryWord kw := CREATE BinaryWord(kb, 0, kb.length)
                     boolean f, int64 cnt := distinct->lookupFast(kw)
                     IF f THEN {
                         STATUS s2 = distinct->insertCopy(kw, cnt + 1)
-                        IF s2 IS FAILURE THEN { }
+                        IF s2 IS FAILURE THEN { UNREACHABLE! => "groupByUnique: a non-empty key was refused" }
                     }
                     ELSE {
                         STATUS s3 = distinct->insertCopy(kw, 1)
-                        IF s3 IS FAILURE THEN { }
+                        IF s3 IS FAILURE THEN { UNREACHABLE! => "groupByUnique: a non-empty key was refused" }
                         STATUS s4 = firstIdx->insertCopy(kw, i)
-                        IF s4 IS FAILURE THEN { }
+                        IF s4 IS FAILURE THEN { UNREACHABLE! => "groupByUnique: a non-empty key was refused" }
                         orderKeys[orderKeys.length] := kv->clone()
                     }
                 }
@@ -1908,7 +2261,13 @@ CLASS DataFrame {
     }
 
     /// A new frame with the rows in [start, start+count) — row-range selection.
-    /// Reuses each column's `filterRows` seam, so it preserves per-column dtype.
+    ///
+    /// Reuses each column's `filterRows` seam, so it preserves per-column dtype. A
+    /// range that runs past either end is clipped to the frame.
+    ///
+    /// Cost:    O(rows × columns).
+    /// Fails:   PANIC MathError when the frame has rows and start + count overflows
+    ///          int64.
     METHOD slice(int64 start, int64 count) RETURNS DataFrame {
         int64 nrows = rowCount()
         boolean[] keep := CREATE(nrows)
@@ -1930,11 +2289,18 @@ CLASS DataFrame {
     }
 
     /// The first `n` rows (all, if the frame has fewer).
+    ///
+    /// Cost:    O(rows × columns).
+    /// Fails:   never.
     METHOD head(int64 n) RETURNS DataFrame {
         RETURN (slice(0, n))
     }
 
     /// The last `n` rows (all, if the frame has fewer).
+    ///
+    /// Cost:    O(rows × columns).
+    /// Fails:   PANIC MathError when rowCount() - n overflows int64 (n near int64's
+    ///          minimum).
     METHOD tail(int64 n) RETURNS DataFrame {
         int64 start = rowCount() - n
         IF start < 0 THEN {

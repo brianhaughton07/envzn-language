@@ -1,23 +1,30 @@
-// WebSocketHandlerFactory.ev
+// WebSocketHandlerFactory.ev — the interface that builds one WebSocketHandler per session.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// Builds one WebSocketHandler per session (design §7.2): newHandler() is
-// called inside serve(), and its result is a local there (X12).
-//
-// DEVIATION from §7.2 (which has no clone): the factory EXTENDS Cloneable, as
-// RequestHandler does. A server owns one factory and newProtocol() — a
-// non-MODIFY method on the accept thread — must hand every connection's
-// protocol its own, so it clones it, the way HttpServer clones its Router.
-// State the sessions share sits behind a SHARED MUTABLE REFERENCE, which the
-// clone shares (X6).
+/// Builds one WebSocketHandler per session: newHandler() is called inside
+/// serve(), and its result is a local there.
+///
+/// The factory EXTENDS Cloneable, as RequestHandler does. A server owns one
+/// factory and newProtocol() — a non-MODIFY method on the accept thread —
+/// must hand every connection's protocol its own, so it clones it, the way
+/// HttpServer clones its Router. State the sessions share sits behind a
+/// SHARED MUTABLE REFERENCE, which the clone shares.
 INTERFACE WebSocketHandlerFactory EXTENDS Cloneable {
-    // A copy for another connection's protocol, made on the accept thread;
-    // SHARED references are shared, not copied.
+    /// A copy for another connection's protocol, made on the accept thread.
+    ///
+    /// SHARED references are shared, not copied.
+    ///
+    /// Fails:   never by contract.
     METHOD clone() RETURNS WebSocketHandlerFactory
-    METHOD newHandler() RETURNS WebSocketHandler               // called inside serve(): a local (X12)
+    /// A fresh handler for one session.
+    ///
+    /// Built inside serve() on the session's worker and kept there as a
+    /// local.
+    ///
+    /// Fails:   never by contract.
+    METHOD newHandler() RETURNS WebSocketHandler
 }

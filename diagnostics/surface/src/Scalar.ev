@@ -1,0 +1,38 @@
+// Scalar.ev — a type the surf_I_K_iv_classOperatorSmoke case uses, ported from smokes/classOperatorSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Scalar.ev — a tiny value wrapper overloading all four arithmetic operators, to
+// pin that a module CLASS may declare `operator +`, `-`, `*`, and `/` (issue #82:
+// `*`/`/` were blocked on classes by E2061; now allowed when the class declares
+// the __op_times__/__op_divide__ method, same as +/-).
+MODULE surface
+
+CLASS Scalar {
+    PRIVATE float64 v
+    INIT(float64 x) {
+        .v = x
+    }
+    OPERATOR +(REFERENCE Scalar o) RETURNS Scalar {
+        RETURN (CREATE Scalar(.v + o.v))
+    }
+    OPERATOR -(REFERENCE Scalar o) RETURNS Scalar {
+        RETURN (CREATE Scalar(.v - o.v))
+    }
+    OPERATOR *(REFERENCE Scalar o) RETURNS Scalar {
+        RETURN (CREATE Scalar(.v * o.v))
+    }
+    OPERATOR /(REFERENCE Scalar o) RETURNS Scalar {
+        RETURN (CREATE Scalar(.v / o.v))
+    }
+    // gh #399: `operator <` on a handle class. `>`, `<=` and `>=` derive from it,
+    // and the operand is REFERENCE (E2170) — an operator reads it, never consumes it.
+    OPERATOR <(REFERENCE Scalar o) RETURNS boolean {
+        RETURN (.v < o.v)
+    }
+    METHOD val() RETURNS float64 {
+        RETURN (.v)
+    }
+}

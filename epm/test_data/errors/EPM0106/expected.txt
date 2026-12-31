@@ -1,0 +1,7 @@
+exit: 2
+error [EPM0106] cli:one-profile: choose one of --dev, --prod or --optimized
+  at the command line: epm build --dev --prod
+
+  Example:    epm build --dev --prod
+  Corrected:  epm build --prod
+  See: epm/docs/DESIGN.md §§9 — Build integration & profiles

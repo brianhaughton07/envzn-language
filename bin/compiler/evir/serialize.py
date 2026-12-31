@@ -298,7 +298,7 @@ def compiler_fingerprint() -> str:
 
     CONTENT-ADDRESSED, not location-addressed. A fingerprint drawn from the
     version-control state of the compiler's FOLDER keys on the WRONG THING:
-    `compiler-development/` is not under version control, so the DEV and PROD copies
+    the development copy is not under version control, so the DEV and PROD copies
     would get DIFFERENT fingerprints even when their source is byte-identical, and a DEV
     build would reject a PROD-written sidecar it is perfectly able to read. Location is
     not behaviour.

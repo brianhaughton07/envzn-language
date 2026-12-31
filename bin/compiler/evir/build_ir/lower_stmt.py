@@ -13,6 +13,7 @@ import dataclasses
 from compiler.common import primitives
 from compiler.common.pipe_shapes import pipe_slots_of, pipe_cond_leaf, pipe_cond_negated
 from compiler.common.ast_nodes import TypeRef as _AstTypeRef
+from compiler.common.ast_nodes import VarRef as _AstVarRef
 from compiler.common.type_reading import head_name
 
 from compiler.common.resolved_type import (
@@ -26,6 +27,7 @@ from compiler.common.resolved_type import (
 from .. import nodes as ir
 from compiler.evir.facts import MethodId
 from compiler.evir.ir_walker import iter_nodes
+from compiler.evir import shape_queries as sq
 from compiler.evir.shape_queries import is_owning_handle
 
 from .support import _ASSIGN_KIND, _STATUS_KIND, _match_subject_kind, _span
@@ -656,7 +658,7 @@ class StmtLoweringMixin(_MixinBase):
         Fails:   never.
         Errors:  none of its own; an error lowering the call or resolving a type propagates.
         """
-        rhs = self.lower_expr(s.rhs)
+        rhs = self._as_subscript_call(self.lower_expr(s.rhs), None)
         # `a, b =@ f()` binds each slot as a non-owning reference. Thread the
         # multi-assign operator so IrMultiSlot.is_reference survives lowering
         # (previously dropped → a multi-return `=@` looked like a value bind).
@@ -733,16 +735,25 @@ class StmtLoweringMixin(_MixinBase):
         When:    builder.lower_stmt, through _STMT_DISPATCH, for a ReturnStmt.
         Expects: s: the ReturnStmt AST node.
         Returns: an IrReturn whose value is lowered against the method's return type; None for a
-                 bare RETURN.
+                 bare RETURN. An owned class field returned by value, `RETURN (.field)` in a method
+                 whose return is class-shaped, is wrapped in an IrDuplicate: the copy the
+                 analyzer requires (E6058, `field-return`) is stated, so it runs through the
+                 field's `clone()` on every backend (#710).
         Mutates: nothing.
         Fails:   never.
         Errors:  none of its own; an error lowering the value propagates.
+
+        Before #710 the IR carried the bare IrFieldRead and the C++ emitter copy-constructed the
+        field: a custom `clone()` was skipped, and a class with an owned field of its own reached
+        clang as a call to a deleted copy constructor (E9028).
         """
         val = (
             self.lower_expr(s.expr, self._return_type)
             if getattr(s, "expr", None) is not None
             else None
         )
+        if _returns_owned_self_field(val, self._return_type):
+            val = ir.IrDuplicate(value=val, type=val.type, span=val.span)
         return ir.IrReturn(value=val, span=_span(s))
 
     def _lower_MultiReturnStmt(self, s):
@@ -961,6 +972,64 @@ class StmtLoweringMixin(_MixinBase):
                 return cur, info
         return None, None
 
+    def _as_subscript_call(self, e, success_t):
+        """Does:    turns a pipe-position subscript on `Array` (or a class whose EXTENDS chain
+                 reaches it) into the call of its `subscript` method, the pipe-XOR
+                 `(REFERENCE T | STATUS)` it is (translate/REQUEST_derived_e5_piped_subscript.md).
+        When:    _lower_pipe_if and _lower_pipe_while, on the lowered producer;
+                 _lower_MultiAssignStmt, on the lowered right-hand side.
+        Expects: e: the lowered producer. success_t: the success slot's type, or None.
+        Returns: an INSTANCE IrCall `recv->subscript(index)` whose MethodId carries the nearest
+                 declaration's signature (`params_declared=True`), typed by `success_t` (else
+                 the IrIndex's own type); `e` itself when it is not an IrIndex on a CLASS,
+                 VALUE_CLASS or INTERFACE (one REFERENCE peeled) whose chain declares a one-
+                 parameter `subscript`.
+        Mutates: nothing.
+        Fails:   returns `e` unchanged, as above: a value array's subscript is never a pipe, and
+                 String's pipe read keeps its `__op_index__`.
+        Errors:  none of its own; an error resolving the declared types propagates.
+
+        The overload index lists a name's declarations own first, up the EXTENDS chain, so the
+        first one-parameter `subscript` is the most-derived. The callee's symbol is stamped later
+        by stamp_symbols, as every call's is, and the call passes through every shape pass.
+        """
+        if not isinstance(e, ir.IrIndex):
+            return e
+        t = getattr(e.obj, "type", None)
+        if t is not None and t.kind is TypeKind.REFERENCE:
+            t = t.inner
+        if (
+            t is None
+            or t.decl is None
+            or t.kind not in (TypeKind.CLASS, TypeKind.VALUE_CLASS, TypeKind.INTERFACE)
+        ):
+            return e
+        cands = [
+            m
+            for m in ((self._method_overloads.get(t.decl.name, {}) or {}).get("subscript") or [])
+            if len(getattr(m, "params", None) or []) == 1
+        ]
+        if not cands:
+            return e
+        decl = cands[0]
+        callee = MethodId(
+            owner=t.decl,
+            name="subscript",
+            params=self._decl_param_types(decl),
+            returns=self._decl_return_types(decl),
+            params_declared=True,
+        )
+        return ir.IrCall(
+            recv=e.obj,
+            callee=callee,
+            args=(ir.unguarded(e.index),),
+            kind=ir.CallKind.INSTANCE,
+            returns_reference=True,
+            type=success_t if success_t is not None else e.type,
+            span=e.span,
+            value_shape=ValueShape.BORROW,
+        )
+
     @staticmethod
     def _is_whole_condition(cond, leaf) -> bool:
         """Does:    tests whether a condition is its leaf itself or `NOT leaf`, rather than one arm
@@ -1136,7 +1205,7 @@ class StmtLoweringMixin(_MixinBase):
         # the pipe call itself; thread the success-slot type so its IrCall is typed
         # even where the analyzer left the pipe return unresolved.
         success_t = info["slot_types"][0] if info["slot_types"] else None
-        call_ir = self.lower_expr(call, success_t)
+        call_ir = self._as_subscript_call(self.lower_expr(call, success_t), success_t)
         status_slot = info["status_idx"] if info["status_idx"] is not None else 0
         saved = (self._pipe_temp_name, self._pipe_slot_types, self._pipe_status_idx)
         self._pipe_temp_name, self._pipe_slot_types, self._pipe_status_idx = (
@@ -1391,7 +1460,7 @@ class StmtLoweringMixin(_MixinBase):
         self._pipe_temp_counter += 1
         temp = f"__pipe_{self._pipe_temp_counter}"
         success_t = info["slot_types"][0] if info["slot_types"] else None
-        call_ir = self.lower_expr(call, success_t)
+        call_ir = self._as_subscript_call(self.lower_expr(call, success_t), success_t)
         status_slot = info["status_idx"] if info["status_idx"] is not None else 0
         saved = (self._pipe_temp_name, self._pipe_slot_types, self._pipe_status_idx)
         self._pipe_temp_name, self._pipe_slot_types, self._pipe_status_idx = (
@@ -1542,6 +1611,12 @@ class StmtLoweringMixin(_MixinBase):
         idx = getattr(s, "index_var", None)
         if idx:
             self._scope[idx] = self._lit("int64")
+        iter_temp, iter_type = None, None
+        if form is ir.LoopForm.FOR_IN:
+            iter_type = self._iterator_type(iterable.type)
+            if iter_type is not None:
+                self._iter_n = getattr(self, "_iter_n", 0) + 1
+                iter_temp = f"_ev_iter_{self._iter_n}"
         node = ir.IrLoop(
             form=form,
             var=s.var,
@@ -1551,9 +1626,42 @@ class StmtLoweringMixin(_MixinBase):
             label=getattr(s, "label", None),
             body=self._lower_block(s.body),
             span=_span(s),
+            iter_temp=iter_temp,
+            iter_type=iter_type,
         )
         self._scope = saved
         return node
+
+    def _iterator_type(self, iter_t):
+        """Does:    finds the type of the iterator a FOR IN over a class collection builds: what
+                 the iterable's `iterator()` returns.
+        When:    _lower_for_each_like, stating a FOR IN's iterator temporary.
+        Expects: iter_t: the iterable's ResolvedType, or None.
+        Returns: after peeling a REFERENCE: the resolved return type of the `iterator()` the
+                 class or interface declares or inherits (`_class_methods` holds both); None
+                 when the iterable is not a class or interface, has no `iterator()`, or the
+                 return does not resolve to a class or interface.
+        Mutates: nothing.
+        Fails:   returns None as above, and the loop states no iterator.
+        Errors:  none of its own; an error from resolve_typeref propagates.
+        """
+        if iter_t is not None and iter_t.kind is TypeKind.REFERENCE:
+            iter_t = iter_t.inner
+        if iter_t is None or iter_t.kind not in (
+            TypeKind.CLASS,
+            TypeKind.VALUE_CLASS,
+            TypeKind.INTERFACE,
+        ):
+            return None
+        cname = getattr(getattr(iter_t, "decl", None), "name", None)
+        itm = (self._class_methods.get(cname or "", {}) or {}).get("iterator")
+        rt = getattr(itm, "return_type", None) if itm is not None else None
+        if rt is None:
+            return None
+        t = self.resolve_typeref(rt)
+        if t is None or t.kind not in (TypeKind.CLASS, TypeKind.VALUE_CLASS, TypeKind.INTERFACE):
+            return None
+        return t
 
     def _lower_array_for_in(self, s, iterable):
         """Does:    desugars `FOR x IN arr` over a 1-D array into a counted index loop,
@@ -1864,13 +1972,20 @@ class StmtLoweringMixin(_MixinBase):
                     self._scope[bind_name] = self._lit("String")
                 body = self._lower_block(wc.body)
                 self._scope = saved
+                bind_read = bool(bind_name) and any(
+                    isinstance(n, ir.IrVarRef) and n.name == bind_name
+                    for st in body
+                    for n in iter_nodes(st)
+                )
                 arms.append(
                     ir.IrMatchArm(
                         pattern=ir.IrStatusLit(
                             kind=_STATUS_KIND[sl.kind], type=self._lit("STATUS"), span=_span(sl)
                         ),
+                        bind_type=self._lit("String") if bind_name else None,
                         bind_name=bind_name,
                         body=body,
+                        bind_read=bind_read,
                     )
                 )
             default = (
@@ -1956,6 +2071,8 @@ class StmtLoweringMixin(_MixinBase):
         Fails:   never.
         Errors:  none of its own; an error resolving a type or lowering a body propagates.
         """
+        # The subject as a read, lowered where the WHEN stands (before either arm).
+        subject = self._when_subject(s)
         narrow = getattr(s, "predicate", "IMPLEMENTS") == "IMPLEMENTS" and not getattr(
             s, "negated", False
         )
@@ -2011,7 +2128,82 @@ class StmtLoweringMixin(_MixinBase):
             subject_shape=self._when_subject_shape(s.type_param_name),
             subject_const=self._when_subject_const(s.type_param_name),
             class_lens=self._when_class_lens(s),
+            subject=subject,
+            live_arm=self._when_live_arm(s, subject),
         )
+
+    def _when_subject(self, s):
+        """Does:    lowers a WHEN's narrow subject to the read it is, when it is a value.
+        When:    _lower_WhenImplementsStmt, before either arm, setting `subject`.
+        Expects: s: the WhenImplementsStmt AST node.
+        Returns: an IrVarRef of the subject (its binding, type and shape, as any read of the
+                 name) when it names a parameter or a local in scope, spanned by the WHEN
+                 statement (the AST keeps no position for the subject name alone); None when it
+                 names a type parameter, which is a type, not a value.
+        Mutates: nothing.
+        Fails:   returns None as above.
+        Errors:  none of its own; an error lowering the read propagates.
+        """
+        name = s.type_param_name
+        if name not in self._param_by_name and name not in self._scope:
+            return None
+        ref = self.lower_expr(_AstVarRef(name=name, line=getattr(s, "line", 0) or 0))
+        return dataclasses.replace(ref, span=_span(s))
+
+    def _when_live_arm(self, s, subject) -> str | None:
+        """Does:    decides which arm of a static WHEN on a VALUE subject runs, from the
+                 subject's static type.
+        When:    _lower_WhenImplementsStmt, setting `live_arm`.
+        Expects: s: the WhenImplementsStmt AST node. subject: its lowered subject, or None.
+        Returns: "then" when the test holds (after `NOT`), "else" when it does not; None when
+                 it is not decided here: a runtime test, a type-parameter subject (the
+                 monomorphizer splices those), a subject typed by a type parameter, an
+                 IMPLEMENTS test, or a test type other than a named primitive, `PRIMITIVE`,
+                 `ARRAY` or a built-in GROUP. A subject that is not a primitive never IS a
+                 primitive, and is in a built-in GROUP only when the group names its type
+                 (translate/REQUEST_static_when_verdict.md).
+        Mutates: nothing.
+        Fails:   returns None as above.
+        Errors:  never.
+
+        The facts are the ones the C++ `if constexpr` reads (`cxx_emit/emitter/when._when_cond`)
+        and the monomorphizer's arm selection reads (`analyze/templates/substitute._select_when_arm`),
+        from their one home in `common/primitives`, so the three cannot disagree. A test this does
+        not decide leaves `live_arm` absent, never guessed: a backend that needs it refuses there.
+        """
+        if subject is None or self._when_resolution(s) != "static":
+            return None
+        if getattr(s, "predicate", "IMPLEMENTS") != "IS":
+            return None
+        st = getattr(subject, "type", None)
+        while st is not None and st.kind is TypeKind.REFERENCE:
+            st = st.args[0] if st.args else None
+        if st is None or st.kind is TypeKind.TYPE_PARAM:
+            return None
+        iface = s.qualified_interface_name
+        prim = st.decl.name if st.kind is TypeKind.PRIMITIVE and st.decl is not None else None
+        if iface == "ARRAY":
+            held = st.kind in (
+                TypeKind.ARRAY,
+                TypeKind.FIXED_ARRAY,
+                TypeKind.SSO_ARRAY,
+                TypeKind.NDARRAY,
+                TypeKind.FIXED_NDARRAY,
+            )
+        elif iface == "PRIMITIVE":
+            low = primitives.lower(prim) if prim is not None else None
+            held = low is not None and low in primitives.when_primitive_candidates()
+        elif primitives.is_primitive(iface):
+            held = prim is not None and prim == primitives.canonical(iface)
+        elif iface in primitives.BAKED_GROUP_MEMBERS:
+            members = primitives.BAKED_GROUP_MEMBERS[iface]
+            name = prim if prim is not None else (st.decl.name if st.decl is not None else None)
+            held = name is not None and name in {primitives.canonical(m) or m for m in members}
+        else:
+            return None
+        if getattr(s, "negated", False):
+            held = not held
+        return "then" if held else "else"
 
     def _when_class_lens(self, s) -> bool:
         """Does:    tests whether a WHEN narrow is the class-to-class case a root class's
@@ -2148,8 +2340,9 @@ class StmtLoweringMixin(_MixinBase):
             # (intra-module) name has no namespace → emits unchanged (golden-neutral).
             et_name = getattr(c, "error_type", "Error")
             et_ns = getattr(c, "error_type_namespace", None)
+            bind_t = None
             if getattr(c, "bind_name", None):
-                self._scope[c.bind_name] = resolve_typeref(
+                bind_t = self._scope[c.bind_name] = resolve_typeref(
                     _AstTypeRef(et_name, namespace=et_ns),
                     self.u,
                     type_params=self._type_params,
@@ -2172,6 +2365,8 @@ class StmtLoweringMixin(_MixinBase):
                     body=cbody,
                     bind_read=bind_read,
                     span=_span(c),
+                    # A read binding is an owned local of the handler (drop_insertion).
+                    bind_type=bind_t if bind_read else None,
                 )
             )
         finally_body = (
@@ -2510,3 +2705,27 @@ class StmtLoweringMixin(_MixinBase):
         Errors:  never.
         """
         return ir.IrForeignStmt(cpp_text=s.cpp_text, span=_span(s))
+
+
+def _returns_owned_self_field(val, return_type) -> bool:
+    """Does:    tests whether a RETURN value is an owned class field of the receiver, returned by
+             value from a class-shaped method, the copy `clone()` must make.
+    When:    _lower_ReturnStmt, for each RETURN with a value.
+    Expects: val: the lowered RETURN value, or None. return_type: the method's resolved return
+             type, or None.
+    Returns: True for an IrFieldRead on IrSelf whose type is a non-wrapper CLASS or INTERFACE,
+             in a method whose return is class-shaped (so not a REFERENCE return); False
+             otherwise, an optional (`T?`) field and a value class included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    t = getattr(val, "type", None)
+    return (
+        isinstance(val, ir.IrFieldRead)
+        and isinstance(val.obj, ir.IrSelf)
+        and t is not None
+        and not t.is_wrapper
+        and t.kind in (TypeKind.CLASS, TypeKind.INTERFACE)
+        and sq.is_class_shaped(return_type)
+    )

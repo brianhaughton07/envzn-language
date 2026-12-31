@@ -1,0 +1,11 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [
+    {
+      "name": "Jsno",
+      "version": "1.0.0"
+    }
+  ]
+}

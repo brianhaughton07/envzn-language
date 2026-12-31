@@ -1,0 +1,10 @@
+exit: 1
+error [EPM0704] package:unknown-library: the program links a library other machines lack
+  in bin/hello
+  '/opt/anaconda3/lib/libz.1.dylib'
+
+  Example:    epm package  (bin/hello links /opt/local/lib/libfoo.dylib)
+  Corrected:
+    1. link it from $(brew --prefix)/opt and declare it
+    2. link it statically: "form": "static"
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)

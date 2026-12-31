@@ -1,0 +1,20 @@
+// Disc.ev — a HIDDEN implementation: other modules see it only as a Figure.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE linkpeer
+
+HIDDEN CLASS Disc IMPLEMENTS Figure {
+    PRIVATE int64 radius
+
+    INIT(int64 radius) {
+        .radius = radius
+    }
+
+    // Area to the nearest whole unit, with pi taken as 3: the value is only a check.
+    METHOD area() RETURNS int64 {
+        RETURN (3 * .radius * .radius)
+    }
+}

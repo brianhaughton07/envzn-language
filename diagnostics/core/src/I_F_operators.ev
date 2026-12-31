@@ -1,0 +1,686 @@
+// diagnostics / core / src/I_F_operators.ev — Part I.F.ii, the operators.
+// (Decision 1, 2026-10-17: the non-sample cases of I.F.ii are level 2.)
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIFOperators {
+    INIT() { }
+
+    // I.F.ii(a)(a.i)(a.ii) — arithmetic: integer division truncates, % is the
+    // remainder, ^ is power and right-associative, ! is factorial.
+    METHOD core_I_F_ii_arithmetic(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii arithmetic operators")
+        int32 seven = 7
+        int32 two = 2
+        r->expectInt("7 / 2 is integer division", seven / two, 3)
+        r->expectInt("7 % 2", seven % two, 1)
+        float64 sevenF = 7.0
+        r->expectFloat("7.0 / 2 is float division", sevenF / two, 3.5, 0.0)
+        r->expectInt("2 ^ 10", 2 ^ 10, 1024)
+        r->expectInt("2 ^ 3 ^ 2 is 2 ^ 9 (right-associative)", 2 ^ 3 ^ 2, 512)
+        r->expectInt("-2 ^ 2 is -(2 ^ 2)", -2 ^ 2, -4)
+        r->expectInt("5! is 120", 5!, 120)
+        r->expectInt("0! is 1", 0!, 1)
+        r->expectInt("precedence: 2 + 3 * 4", 2 + 3 * 4, 14)
+    }
+
+    // I.F.ii(b) — prefix yields the new value, postfix the old.
+    METHOD core_I_F_ii_incrementDecrement(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii(b) prefix and postfix ++ / --")
+        int32 i = 5
+        int32 pre = ++i
+        r->expectInt("++i yields the new value", pre, 6)
+        int32 post = i++
+        r->expectInt("i++ yields the old value", post, 6)
+        r->expectInt("... and still increments", i, 7)
+        i--
+        r->expectInt("i-- decrements", i, 6)
+    }
+
+    // I.F.ii(c)(c.ii) — comparisons; float == is exact IEEE equality.
+    METHOD core_I_F_ii_comparison(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii(c) comparison operators")
+        int32 a = 3
+        int32 b = 4
+        r->expectBool("3 < 4", a < b, TRUE)
+        r->expectBool("3 >= 4", a >= b, FALSE)
+        r->expectBool("3 != 4", a != b, TRUE)
+        float64 x = 0.1
+        float64 y = 0.2
+        float64 z = 0.3
+        r->expectBool("0.1 + 0.2 == 0.3 is FALSE (exact IEEE)", x + y == z, FALSE)
+        float64 pz = 0.0
+        float64 nz = -0.0
+        r->expectBool("0.0 == -0.0 is TRUE", pz == nz, TRUE)
+        r->expectBool("... and BEQUALS tells them apart", pz BEQUALS nz, FALSE)
+    }
+
+    // I.F.ii(c.iii) — the bitwise operators are keywords.
+    METHOD core_I_F_ii_bitwise(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii(c.iii) bitwise keywords and shifts")
+        int32 a = 12
+        int32 b = 10
+        r->expectInt("12 BAND 10", a BAND b, 8)
+        r->expectInt("12 BOR 10", a BOR b, 14)
+        r->expectInt("12 BXOR 10", a BXOR b, 6)
+        r->expectInt("BNOT 0 is -1", BNOT 0, -1)
+        int32 one = 1
+        r->expectInt("1 LSHIFT 4", one LSHIFT 4, 16)
+        r->expectInt("256 RSHIFT 4", 256 RSHIFT 4, 16)
+    }
+
+    // I.F.ii(a.iii) — overflow PANICs, signed and unsigned; the &-operators
+    // wrap on purpose; division by zero PANICs.
+    METHOD core_I_F_ii_overflowAndWrap(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii(a.iii) overflow PANICs; &+ &- &* wrap on purpose")
+        uint8 top = 255
+        boolean unsignedPanicked = FALSE
+        TRY {
+            uint8 boom = top + 1
+            IF boom == 0 THEN { unsignedPanicked = FALSE }
+        }
+        RECOVER (MathError e) {
+            unsignedPanicked = TRUE
+        }
+        r->expectBool("uint8 255 + 1 PANICs", unsignedPanicked, TRUE)
+        int64 big = 9223372036854775807
+        boolean mulPanicked = FALSE
+        TRY {
+            int64 boom = big * 2
+            IF boom == 0 THEN { mulPanicked = FALSE }
+        }
+        RECOVER (MathError e) {
+            mulPanicked = TRUE
+        }
+        r->expectBool("int64 max * 2 PANICs", mulPanicked, TRUE)
+        uint8 wrapped = top &+ 1
+        r->expectBool("uint8 255 &+ 1 wraps to 0", wrapped == 0, TRUE)
+        int32 lo = -2147483648
+        int32 under = lo &- 1
+        r->expectInt("int32 min &- 1 wraps to max", under, 2147483647)
+        int32 zero = 0
+        boolean divPanicked = FALSE
+        TRY {
+            int32 q = 5 % zero
+            IF q == 0 THEN { divPanicked = FALSE }
+        }
+        RECOVER (MathError e) {
+            divPanicked = TRUE
+        }
+        r->expectBool("5 % 0 PANICs", divPanicked, TRUE)
+    }
+
+    // Ported from smokes_archived/arithmeticSafetySmoke (I.F.ii).
+    METHOD core_I_F_ii_arithmeticSafetySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── (a) the UB cases now PANIC, and the PANIC is catchable ─────────────
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: divide by zero raises MathError")
+        int32 z = 0
+        int32 n = 10
+        boolean divCaught = FALSE
+        TRY {
+            int32 q = n / z
+            printline(("unreachable $1")->format(q))
+        }
+        RECOVER (MathError e) {
+            divCaught = TRUE
+        }
+        r->expectBool("n / 0 raised and was recovered", divCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: modulo by zero raises MathError")
+        boolean modCaught = FALSE
+        TRY {
+            int32 m = n % z
+            printline(("unreachable $1")->format(m))
+        }
+        RECOVER (MathError e) {
+            modCaught = TRUE
+        }
+        r->expectBool("n % 0 raised and was recovered", modCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: INT_MIN / -1 raises MathError (quotient unrepresentable)")
+        int32 mn = -2147483648
+        int32 neg = -1
+        boolean ovfCaught = FALSE
+        TRY {
+            int32 q2 = mn / neg
+            printline(("unreachable $1")->format(q2))
+        }
+        RECOVER (MathError e) {
+            ovfCaught = TRUE
+        }
+        r->expectBool("INT_MIN / -1 raised and was recovered", ovfCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: over-width shift raises MathError")
+        // A RUNTIME count, so the compiler cannot prove it — the check is emitted.
+        // (A CONSTANT count of 40 on an int32 would be rejected at compile time, E2130.)
+        int32 sh = 40
+        int32 v = 255
+        boolean shiftCaught = FALSE
+        TRY {
+            int32 bad = v LSHIFT sh
+            printline(("unreachable $1")->format(bad))
+        }
+        RECOVER (MathError e) {
+            shiftCaught = TRUE
+        }
+        r->expectBool("int32 LSHIFT 40 raised and was recovered", shiftCaught, TRUE)
+
+        // ── (b) prove-or-check did NOT over-reach ──────────────────────────────
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: provably-safe arithmetic still computes (no check emitted)")
+        // Constant, in-range count -> raw infix, zero cost. This is every shift in
+        // SipHash and the byte-FNV hash, which is why the dictionaries pay nothing.
+        int32 okShift = v LSHIFT 4
+        r->expectInt("255 LSHIFT 4 = 4080", okShift, 4080)
+        int64 wide = 5
+        int64 okWide = wide LSHIFT 40
+        r->expectInt("int64 LSHIFT 40 is legal (40 < 64)", okWide, 5497558138880)
+        // Constant, non-zero divisor -> raw infix.
+        int32 okDiv = n / 2
+        r->expectInt("10 / 2 = 5", okDiv, 5)
+        int32 okMod = n % 3
+        r->expectInt("10 % 3 = 1", okMod, 1)
+        // A runtime, non-zero divisor: checked, but must compute normally.
+        int32 two = 2
+        r->expectInt("10 / two = 5 (checked, still correct)", n / two, 5)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: float division by zero is NOT undefined — must stay unchecked")
+        float64 fz = 0.0
+        float64 fone = 1.0
+        float64 divByZeroF = fone / fz
+        r->expectBool("1.0 / 0.0 yields infinity, not a panic", divByZeroF > 0.0, TRUE)
+
+        // ── + - * ^ ! overflow now PANIC and are catchable (the checked-default flip) ──
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: integer + overflow raises MathError")
+        int32 big = 2000000000
+        boolean addCaught = FALSE
+        TRY {
+            int32 s = big + big
+            printline(("unreachable $1")->format(s))
+        }
+        RECOVER (MathError e) {
+            addCaught = TRUE
+        }
+        r->expectBool("2e9 + 2e9 raised and was recovered", addCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: integer - underflow raises MathError")
+        int32 one = 1
+        boolean subCaught = FALSE
+        TRY {
+            int32 d = mn - one
+            printline(("unreachable $1")->format(d))
+        }
+        RECOVER (MathError e) {
+            subCaught = TRUE
+        }
+        r->expectBool("INT_MIN - 1 raised and was recovered", subCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: integer * overflow raises MathError")
+        int32 hundredK = 100000
+        boolean mulCaught = FALSE
+        TRY {
+            int32 p = hundredK * hundredK
+            printline(("unreachable $1")->format(p))
+        }
+        RECOVER (MathError e) {
+            mulCaught = TRUE
+        }
+        r->expectBool("100000 * 100000 raised and was recovered", mulCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: integer ^ overflow raises MathError")
+        int32 ten = 10
+        boolean powCaught = FALSE
+        TRY {
+            int32 pw = ten ^ 20
+            printline(("unreachable $1")->format(pw))
+        }
+        RECOVER (MathError e) {
+            powCaught = TRUE
+        }
+        r->expectBool("10 ^ 20 (int32) raised and was recovered", powCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: integer ! overflow raises MathError")
+        int32 thirteen = 13
+        boolean factCaught = FALSE
+        TRY {
+            int32 fac = thirteen!
+            printline(("unreachable $1")->format(fac))
+        }
+        RECOVER (MathError e) {
+            factCaught = TRUE
+        }
+        r->expectBool("13! (int32) raised and was recovered", factCaught, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: the wrapping operators &+ &- &* do NOT panic")
+        int32 imax = 2147483647
+        r->expectBool("imax &+ 1 wraps to negative, no panic", (imax &+ one) < 0, TRUE)
+        r->expectBool("imax &* 2 wraps, no panic", (imax &* 2) < 0, TRUE)
+
+        r->beginSection("I.F.ii arithmeticSafetySmoke: identity + - * still compute (prove-or-check did not over-reach)")
+        r->expectInt("n + 0 = 10 (identity, raw)", n + 0, 10)
+        r->expectInt("n * 1 = 10 (identity, raw)", n * 1, 10)
+    }
+
+    // Ported from smokes_archived/bitEqualsSmoke (I.F.ii).
+    METHOD core_I_F_ii_bitEqualsSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii bitEqualsSmoke: checks")
+
+        // ── ordinary values: the two must AGREE ─────────────────────────────
+        float64 a = 1.5
+        float64 b = 1.5
+        float64 c = 2.5
+        r->expectBool("a == b", a == b, TRUE)
+        r->expectBool("a BEQUALS b", a BEQUALS b, TRUE)
+        r->expectBool("a BNEQUALS b", a BNEQUALS b, FALSE)
+        r->expectBool("a BNEQUALS c", a BNEQUALS c, TRUE)
+
+        // ── 0.0 vs -0.0: == says equal, BEQUALS must not ────────────────────
+        float64 zero = 0.0
+        float64 minusOne = 0.0 - 1.0
+        float64 negZero = zero * minusOne          // -0.0, computed
+        r->expectBool("0.0 == -0.0", zero == negZero, TRUE)      // IEEE: they compare equal
+        r->expectBool("0.0 BEQUALS -0.0", zero BEQUALS negZero, FALSE)     // bits: sign differs
+        r->expectBool("zero BNEQUALS negZero", zero BNEQUALS negZero, TRUE)
+
+        // ── NaN vs NaN: == says not equal, BEQUALS must ─────────────────────
+        float64 nan1 = zero / zero                 // NaN, computed
+        float64 nan2 = zero / zero
+        r->expectBool("NaN == NaN", nan1 == nan2, FALSE)             // IEEE: NaN != NaN
+        r->expectBool("NaN BEQUALS the same NaN", nan1 BEQUALS nan2, TRUE)    // bits: identical
+        r->expectBool("nan1 BNEQUALS nan2", nan1 BNEQUALS nan2, FALSE)
+    }
+
+    // Ported from smokes_archived/bitRotateSmoke (I.F.ii).
+    METHOD core_I_F_ii_bitRotateSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii bitRotateSmoke: checks")
+
+        // ── ASHIFT: arithmetic, sign-filled ─────────────────────────────────
+        int32 pos = 16
+        r->expectBool("(pos ASHIFT 2) != 4", (pos ASHIFT 2) != 4, FALSE)
+
+        int32 neg = 0 - 16
+        r->expectBool("(neg ASHIFT 2) != (0 - 4)", (neg ASHIFT 2) != (0 - 4), FALSE)
+
+        // Sign-filled keeps the sign. If ASHIFT were quietly emitting a logical
+        // shift, this fails.
+        r->expectBool("(neg ASHIFT 2) >= 0", (neg ASHIFT 2) >= 0, FALSE)
+
+        // THE CONTRAST CANNOT BE ASSERTED YET. I.F.ii(c.iii) calls RSHIFT
+        // "logical, ZERO-FILLED", so `(0-16) RSHIFT 2` should be 1073741820 —
+        // but it evaluates to -4, identical to ASHIFT. RSHIFT is emitting an
+        // arithmetic shift on signed operands, so the two keywords are
+        // indistinguishable. Filed as gh #161; restore the assertion below when
+        // it lands:
+        //     IF (neg RSHIFT 2) <= 0 THEN { ok = FALSE }
+
+        // ── LROTATE / RROTATE — UNSIGNED operands only ──────────────────────
+        // These lower to std::rotl/std::rotr, which are unsigned-only in C++20,
+        // so a signed operand fails as a RAW CLANG ERROR ("no matching function
+        // for call to 'rotl'") rather than an Envzn diagnostic. The constitution
+        // lists the rotates beside the shifts with no such restriction and uses
+        // int32 in its examples — filed as gh #162.
+        uint32 one = 1
+        r->expectBool("(one LROTATE 1) != 2", (one LROTATE 1) != 2, FALSE)
+
+        uint32 two = 2
+        r->expectBool("(two RROTATE 1) != 1", (two RROTATE 1) != 1, FALSE)
+
+        // A rotate loses no bits — that is what separates it from a shift — so
+        // rotating out and back is the identity, whatever the word width.
+        uint32 pattern = 305419896
+        uint32 rotated = pattern LROTATE 8
+        r->expectBool("(rotated RROTATE 8) != pattern", (rotated RROTATE 8) != pattern, FALSE)
+
+        uint32 back = pattern RROTATE 12
+        r->expectBool("(back LROTATE 12) != pattern", (back LROTATE 12) != pattern, FALSE)
+    }
+
+    // Ported from smokes_archived/bitwiseTypeSmoke (I.F.ii).
+    METHOD core_I_F_ii_bitwiseTypeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii bitwiseTypeSmoke")
+        int32 a = 0b1100
+        int32 b = 0b1010
+
+        int32 andResult = a BAND b
+        int32 orResult  = a BOR b
+        int32 xorResult = a BXOR b
+        int32 lshift    = a LSHIFT 1
+        int32 rshift    = a RSHIFT 1
+        int32 notVal    = BNOT a
+
+        r->beginSection("I.F.ii bitwiseTypeSmoke: checks")
+        r->expectBool("andResult != 0b1000", andResult != 0b1000, FALSE)
+        r->expectBool("orResult  != 0b1110", orResult  != 0b1110, FALSE)
+        r->expectBool("xorResult != 0b0110", xorResult != 0b0110, FALSE)
+        r->expectBool("lshift    != 0b11000", lshift    != 0b11000, FALSE)
+        r->expectBool("rshift    != 0b110", rshift    != 0b110, FALSE)
+    }
+
+    // Char in, char out — the offset conforms to the declared return type.
+    METHOD charOffsetShiftBy(char c, int32 n) RETURNS char {
+        char result = c + n
+        RETURN (result)
+    }
+
+    // Two code points in, a count out — the distance is an int32.
+    METHOD charOffsetDistance(char a, char b) RETURNS int32 {
+        int32 result = a - b
+        RETURN (result)
+    }
+
+    // Ported from smokes_archived/charOffsetSmoke (I.F.ii).
+    METHOD core_I_F_ii_charOffsetSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── 1. the offset: a code point moved by an integer ─────────────
+        r->beginSection("I.F.ii charOffsetSmoke: offset: char +/- integer")
+        int32 seven = 7
+        char digit = '0' + seven
+        r->expectBool("'0' + 7 == '7'", digit == '7', TRUE)
+        char back = digit - seven
+        r->expectBool("'7' - 7 == '0'", back == '0', TRUE)
+        // The integer may sit on the LEFT of a `+`: addition is commutative
+        // in Envzn even though the shim's first argument is the code point.
+        char fromLeft = seven + '0'
+        r->expectBool("7 + '0' == '7'", fromLeft == '7', TRUE)
+        // A literal partner adopts the offset, as any literal adopts its slot.
+        char nextLetter = 'a' + 1
+        r->expectBool("'a' + 1 == 'b'", nextLetter == 'b', TRUE)
+
+        // ── 2. the case shift — the kernel's own idiom ──────────────────
+        // `c - 0x20` types its hex partner `binary` by the fit rules; I.D's
+        // literal-adoption rule makes it an integer offset, not an octet
+        // meeting a code point (which would be E2139).
+        r->beginSection("I.F.ii charOffsetSmoke: case shift: c -/+ 0x20")
+        char lower = 'q'
+        char upper = lower - 0x20
+        r->expectBool("'q' - 0x20 == 'Q'", upper == 'Q', TRUE)
+        char lowerAgain = upper + 0x20
+        r->expectBool("'Q' + 0x20 == 'q'", lowerAgain == 'q', TRUE)
+
+        // ── 3. the distance: how far apart two code points are ─────────
+        r->beginSection("I.F.ii charOffsetSmoke: distance: char - char")
+        int32 span = 'z' - 'a'
+        r->expectInt("'z' - 'a' == 25", span, 25)
+        // The distance is SIGNED — a code point may sit before its partner.
+        int32 backwards = 'a' - 'z'
+        r->expectInt("'a' - 'z' == -25", backwards, -25)
+        // The digit-decoding idiom every codec in the kernel is written in.
+        char nine = '9'
+        int32 nineValue = nine - '0'
+        r->expectInt("'9' - '0' == 9", nineValue, 9)
+
+        // ── 4. the narrower char widths carry the same offset ──────────
+        r->beginSection("I.F.ii charOffsetSmoke: char8 and char16 offsets")
+        // Each width has its OWN shim family, checked against its OWN
+        // code-unit range (char8 0x00..0xFF, char16 0x0000..0xFFFF) — a
+        // narrow offset is never computed at 32 bits and narrowed after,
+        // which would truncate silently instead of raising.
+        char8 asciiZero = '0'
+        char8 asciiSeven = asciiZero + seven
+        r->expectBool("char8 '0' + 7 == '7'", asciiSeven == '7', TRUE)
+        char16 bmpA = 'A'
+        char16 bmpB = bmpA + 1
+        r->expectBool("char16 'A' + 1 == 'B'", bmpB == 'B', TRUE)
+
+        // ── 5. the ceiling: the largest IN-RANGE offset ────────────────
+        // One below U+10FFFF, offset by one, lands exactly on the maximum
+        // scalar value — no truncation, no wrap. One MORE than this would
+        // raise the MathError PANIC, which is what the shim exists for and
+        // what a smoke cannot catch.
+        r->beginSection("I.F.ii charOffsetSmoke: the code-unit ceiling")
+        char nearMax = '\U0010FFFE'
+        char atMax = nearMax + 1
+        r->expectBool("U+10FFFE + 1 == U+10FFFF", atMax == '\U0010FFFF', TRUE)
+        int32 toCeiling = '\U0010FFFF' - '\U0010FFFE'
+        r->expectInt("U+10FFFF - U+10FFFE == 1", toCeiling, 1)
+
+        // ── 6. an offset across a call boundary ────────────────────────
+        r->beginSection("I.F.ii charOffsetSmoke: offset through a method")
+        char shifted = charOffsetShiftBy('m', 2)
+        r->expectBool("charOffsetShiftBy('m', 2) == 'o'", shifted == 'o', TRUE)
+        int32 apart = charOffsetDistance('c', 'a')
+        r->expectInt("charOffsetDistance('c','a') == 2", apart, 2)
+    }
+
+    // Ported from smokes_archived/factorialSmoke (I.F.ii).
+    METHOD core_I_F_ii_factorialSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii factorialSmoke: checks")
+
+        int64 g = 5!                    // 120
+        r->expectBool("g == 120", g == 120, TRUE)
+        int64 h = 0!                    // 1 (empty product)
+        r->expectBool("h == 1", h == 1, TRUE)
+        int64 one = 1!                  // 1
+        r->expectBool("one == 1", one == 1, TRUE)
+        int32 i = 3! ^ 2                // (3!)^2 == 36
+        r->expectBool("i == 36", i == 36, TRUE)
+
+        // Wide factorials: operand type drives the compute width.
+        int64 n20 = 20
+        int64 r20 = n20!                // 2432902008176640000 (fits int64)
+        r->expectBool("r20 == 2432902008176640000", r20 == 2432902008176640000, TRUE)
+
+        int128 n25 = 25
+        int128 r25 = n25!               // 15511210043330985984000000
+        int128 exp25 = 15511210043330985984000000
+        r->expectBool("r25 == exp25", r25 == exp25, TRUE)
+    }
+
+    // Ported from smokes_archived/floatBitcastSmoke (I.F.ii).
+    METHOD core_I_F_ii_floatBitcastSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii floatBitcastSmoke: BEQUALS compares bit patterns")
+        // Same value via implicit int→float conversion.
+        float64 a = 5
+        float64 b = 5
+
+        // Different float values via different int sources.
+        float64 c = 7
+
+        r->expectBool("5.0 BEQUALS 5.0", a BEQUALS b, TRUE)
+        r->expectBool("5.0 BEQUALS 7.0", a BEQUALS c, FALSE)
+        r->expectBool("a BEQUALS itself", a BEQUALS a, TRUE)
+    }
+
+    // Ported from smokes_archived/floatModuloSmoke (I.F.ii).
+    METHOD core_I_F_ii_floatModuloSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii floatModuloSmoke")
+        // ── float64, the ordinary case ──
+        float64 a = 7.5
+        float64 b = 2.0
+        r->expectFloat("f64  7.5 % 2.0", a % b, 1.5, 0.0000001)
+
+        // ── SIGN OF THE DIVIDEND. A floor-based remainder gives +0.5 here;
+        //    fmod gives -1.5. This is the assertion that has teeth.
+        float64 negA = 0.0 - 7.5
+        r->expectFloat("f64 -7.5 % 2.0", negA % b, 0.0 - 1.5, 0.0000001)
+
+        // ── a negative DIVISOR does not change the sign of the result ──
+        float64 negB = 0.0 - 2.0
+        r->expectFloat("f64  7.5 % -2.0", a % negB, 1.5, 0.0000001)
+
+        // ── exact division leaves zero ──
+        float64 six = 6.0
+        r->expectFloat("f64  6.0 % 2.0", six % 2.0, 0.0, 0.0000001)
+
+        // ── a divisor larger than the dividend returns the dividend ──
+        float64 small = 1.5
+        r->expectFloat("f64  1.5 % 4.0", small % 4.0, 1.5, 0.0000001)
+
+        // ── float32 takes its own precision (fmodf), not a promotion ──
+        float32 p = 7.5
+        float32 q = 2.0
+        float64 r32 = (p % q) INTO float64
+        r->expectFloat("f32  7.5 % 2.0", r32, 1.5, 0.0000001)
+
+        // ── the integer path is untouched by the float lowering ──
+        int32 i = 7
+        int32 j = 2
+        r->expectInt("i32    7 % 2", i % j, 1)
+    }
+
+    METHOD incTypeBumpAndReturn(int32 startValue) RETURNS int32 {
+        int32 i = startValue
+        i++       // postfix on a local lvalue — analyzer should accept
+        ++i       // prefix on a local lvalue
+        i--       // decrement on a local lvalue
+        RETURN (i)
+    }
+
+    // Ported from smokes_archived/incTypeSmoke (I.F.ii).
+    METHOD core_I_F_ii_incTypeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii incTypeSmoke: ++ in a method keeps the variable's type")
+        r->expectInt("bumpAndReturn(5)", incTypeBumpAndReturn(5), 6)
+    }
+
+    // Ported from smokes_archived/powerSmoke (I.F.ii).
+    METHOD core_I_F_ii_powerSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii powerSmoke: checks")
+
+        int32 a = 2 ^ 10                 // 1024 (literal exponent -> int)
+        r->expectBool("a == 1024", a == 1024, TRUE)
+        int32 c = -2 ^ 2                 // -(2^2) == -4
+        r->expectBool("c == -4", c == -4, TRUE)
+        int32 d = 2 * 3 ^ 2              // 2*(3^2) == 18
+        r->expectBool("d == 18", d == 18, TRUE)
+
+        float64 b = 2 ^ 3 ^ 2            // right-assoc 2^(3^2) == 512.0 (computed exp -> float)
+        r->expectBool("b == 512.0", b == 512.0, TRUE)
+        float64 e = 2 ^ -1              // 0.5
+        r->expectBool("e == 0.5", e == 0.5, TRUE)
+        float64 f = 2.0 ^ 0.5          // ~1.41421356
+        r->expectBool("(f > 1.41) AND (f < 1.42)", (f > 1.41) AND (f < 1.42), TRUE)
+
+        int128 k = 2
+        int128 m = k ^ 100              // 2^100
+        int128 exp100 = 1267650600228229401496703205376
+        r->expectBool("m == exp100", m == exp100, TRUE)
+    }
+
+    // Ported from smokes_archived/shiftSemanticsSmoke (I.F.ii).
+    METHOD core_I_F_ii_shiftSemanticsSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii shiftSemanticsSmoke")
+        int32 neg = 0 - 16
+        int32 two = 2
+
+        // The distinction, on a negative operand.
+        r->expectInt("RSHIFT is logical (const count)",  neg RSHIFT 2,   1073741820)
+        r->expectInt("ASHIFT is arithmetic (const count)", neg ASHIFT 2,  0 - 4)
+        r->expectInt("RSHIFT is logical (var count)",    neg RSHIFT two, 1073741820)
+        r->expectInt("ASHIFT is arithmetic (var count)", neg ASHIFT two, 0 - 4)
+
+        // On a NON-NEGATIVE operand the two agree — the case that hid the bug.
+        int32 pos = 16
+        r->expectInt("RSHIFT on positive", pos RSHIFT 2, 4)
+        r->expectInt("ASHIFT on positive", pos ASHIFT 2, 4)
+        r->expectInt("LSHIFT unaffected",  pos LSHIFT 2, 64)
+
+        // Unsigned: `>>` already zero-fills, so the fix must NOT disturb it.
+        // Asserted as a boolean because evTest carries no unsigned expectation
+        // and `uint32 INTO int64` is not a registered conversion (E2086).
+        uint32 u = 4294967280
+        uint32 uexp = 1073741820
+        r->expectBool("RSHIFT on uint32", (u RSHIFT 2) == uexp, TRUE)
+
+        // 64-bit signed takes the same path at a different width.
+        int64 big = 0 - 16
+        r->expectInt("RSHIFT on int64", big RSHIFT 2, 4611686018427387900)
+    }
+
+    // Ported from smokes_archived/wrappingArithSmoke (I.F.ii).
+    METHOD core_I_F_ii_wrappingArithSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii wrappingArithSmoke")
+        int32  i3 = 3
+        int32  i4 = 4
+        int32  i10 = 10
+        int32  i1 = 1
+        int32  imax32 = 2147483647
+        int32  imin32 = -2147483647 - 1
+        int32  big30 = 0x40000000
+        uint32 u0 = 0
+        uint32 u1 = 1
+        uint32 u3 = 3
+        uint32 u4 = 4
+        uint32 u5 = 5
+        uint32 u10 = 10
+        uint32 umax32 = 0xFFFFFFFF
+        uint32 big16 = 0x10000
+        int64  l3 = 3
+        int64  l4 = 4
+        int64  l10 = 10
+        int64  l1 = 1
+        int64  lmax = 9223372036854775807
+        int64  lmin = -9223372036854775807 - 1
+        int64  lp32 = 4294967296
+        uint64 w0 = 0
+        uint64 w1 = 1
+        uint64 w3 = 3
+        uint64 w4 = 4
+        uint64 w5 = 5
+        uint64 w10 = 10
+        uint64 wmax = 0xFFFFFFFFFFFFFFFF
+        uint64 wp32 = 0x100000000
+
+        // ── &+ ──
+        r->expectBool("add i32 normal", (i10 &+ i3) == 13, TRUE)
+        r->expectBool("add i32 wrap",   (imax32 &+ imax32) == -2, TRUE)
+        r->expectBool("add u32 normal", (u5 &+ u3) == 8, TRUE)
+        r->expectBool("add u32 wrap",   (umax32 &+ u1) == u0, TRUE)
+        r->expectBool("add i64 normal", (l10 &+ l3) == 13, TRUE)
+        r->expectBool("add i64 wrap",   (lmax &+ lmax) == -2, TRUE)
+        r->expectBool("add u64 normal", (w5 &+ w3) == 8, TRUE)
+        r->expectBool("add u64 wrap",   (wmax &+ w1) == w0, TRUE)
+
+        // ── &- ──
+        r->expectBool("sub i32 normal", (i10 &- i3) == 7, TRUE)
+        r->expectBool("sub i32 wrap",   (imin32 &- i1) == imax32, TRUE)
+        r->expectBool("sub u32 normal", (u10 &- u3) == 7, TRUE)
+        r->expectBool("sub u32 wrap",   (u0 &- u1) == umax32, TRUE)
+        r->expectBool("sub i64 normal", (l10 &- l3) == 7, TRUE)
+        r->expectBool("sub i64 wrap",   (lmin &- l1) == lmax, TRUE)
+        r->expectBool("sub u64 normal", (w10 &- w3) == 7, TRUE)
+        r->expectBool("sub u64 wrap",   (w0 &- w1) == wmax, TRUE)
+
+        // ── &* ──
+        r->expectBool("mul i32 normal", (i3 &* i4) == 12, TRUE)
+        r->expectBool("mul i32 wrap",   (big30 &* i4) == 0, TRUE)
+        r->expectBool("mul u32 normal", (u3 &* u4) == 12, TRUE)
+        r->expectBool("mul u32 wrap",   (big16 &* big16) == u0, TRUE)
+        r->expectBool("mul i64 normal", (l3 &* l4) == 12, TRUE)
+        r->expectBool("mul i64 wrap",   (lp32 &* lp32) == 0, TRUE)
+        r->expectBool("mul u64 normal", (w3 &* w4) == 12, TRUE)
+        r->expectBool("mul u64 wrap",   (wp32 &* wp32) == w0, TRUE)
+    }
+
+    // Ported from smokes_archived/xorSmoke (I.F.ii).
+    METHOD core_I_F_ii_xorSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.ii xorSmoke: boolean XOR")
+        boolean t = TRUE
+        boolean f = FALSE
+        boolean t2 = TRUE
+        boolean f2 = FALSE
+        r->expectBool("T XOR F", t XOR f, TRUE)
+        r->expectBool("T XOR T", t XOR t2, FALSE)
+        r->expectBool("F XOR F", f XOR f2, FALSE)
+        r->expectBool("F XOR T", f XOR t, TRUE)
+        r->expectBool("left-associative: (T XOR F) XOR T", t XOR f XOR t2, FALSE)
+    }
+
+    // I.F.vi (gh #289): `$:` is a literal colon. A bare `:` right after a
+    // placeholder opens a format spec, and an empty one is E8022 at compile time.
+    METHOD core_I_F_vi_literalColon(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.vi format strings: `$:` is a literal colon after a placeholder")
+        String kv := ("$1$: $2")->format("key", "value")
+        r->expectString("`$1$: $2` keeps the colon", kv, "key: value")
+        String url := ("$1$://$2$:$3/")->format("https", "example.com", 8443)
+        r->expectString("a scheme and a port keep their colons", url, "https://example.com:8443/")
+        String padded := ("[$1$:$2:>4]")->format("n", 7)
+        r->expectString("a real spec still follows `$:`", padded, "[n:   7]")
+        String dollars := ("$$$1")->format(5)
+        r->expectString("`$$` is still a literal dollar", dollars, "$5")
+    }
+}

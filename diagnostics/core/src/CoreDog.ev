@@ -1,0 +1,14 @@
+// diagnostics / core / src/CoreDog.ev — implements CoreAnimal's abstract
+// method (no OVERRIDE: there is nothing concrete to override).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreDog EXTENDS CoreAnimal {
+    INIT() { }
+
+    METHOD legs() RETURNS int32 { RETURN (4) }
+}

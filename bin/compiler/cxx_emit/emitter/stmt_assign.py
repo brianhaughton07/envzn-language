@@ -156,7 +156,15 @@ class StmtAssignMixin(_MixinBase):
                     cells,
                     table="{" + rhs + "}",
                 )
-                return f"{pad}static const String {name}{{{lit}, {len(cells)}}};"
+                # Held in `_ev_forever` (EV_forever.hpp): never destroyed, so no destructor
+                # is registered at exit, where a thread still running could read it (gh #752).
+                # The body reads `name` through the reference, as it read the object.
+                # DEAD-CANDIDATE 2026-12-30 a plain static registers its destructor at exit:
+                #     return f"{pad}static const String {name}{{{lit}, {len(cells)}}};"
+                return (
+                    f"{pad}static const ENVZN::_ev_forever<String> {name}_storage{{{lit}, {len(cells)}}}; "
+                    f"const String& {name} = {name}_storage.v;"
+                )
             rhs = self._emit_constant_value(s.init, t)
             return f"{pad}static constexpr {self._ty(t)} {name} = {rhs};"
         # truly-bare decl (no initializer, VALUE kind) → default-constructed, no

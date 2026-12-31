@@ -152,10 +152,13 @@ def _gap_mutation_key(stmt):
     """Does:    classifies the storage a statement mutates, and how, for the E6048 gap-closer.
     When:    find_loan_violations_full, on every statement; _retained_mutation_key, as its base.
     Expects: stmt: one CFG statement.
-    Returns: (key, "cell") for a self-field assignment (`self.<name>.<chain>`) and for an indexed
-             assignment whose target keys; (`var:<name>`, "owner") for a bare-local assignment (`arr
-             := other` / `arr = other`); None otherwise. A `=@` rebind is a borrow, not a mutation,
-             and is excluded.
+    Returns: (key, "cell") for a field assignment, whatever its root: `self.<name>.<chain>` for a
+             self-field store, `var:<name>.<chain>` for one rooted at a local, a parameter or a
+             REFERENCE local (`xl.h := …`, `t.y := …`, `mr.h := …`), and for an indexed assignment
+             whose target keys; (`var:<name>`, "owner") for a bare-local assignment (`arr := other`
+             / `arr = other`); None otherwise. A `=@` rebind is a borrow, not a mutation, and is
+             excluded. The key is LITERAL: a store through a REFERENCE local is resolved to the
+             place it writes by `_resolve_mutations`, against the live loan state.
     Mutates: nothing.
     Fails:   returns None for every other statement.
     Errors:  never.
@@ -168,9 +171,30 @@ def _gap_mutation_key(stmt):
     a CELL of it dangles (I.J.i(q); ASan-confirmed). The disjointness is preserved deliberately:
     `_invalidates` fires an owner mutation only against a loan on a CELL of that owner, never
     against a loan on the owner itself, which is still Rule 3's.
+
+    A field store rooted anywhere but SELF is the same CELL mutation as a self-field store (gh
+    #730): `xl.h := CREATE B()` frees the old `xl.h` and everything it owns, exactly as `.h := …`
+    does. Keyed only for SELF, a store rooted at an owning local, a parameter or a REFERENCE local
+    was no mutation at all, so a live holder of `xl.h.y` read freed memory (I.I.v(d)). ONE rule:
+    the key is `_source_key` of the crystallized LHS, so the root only chooses the prefix
+    (`self.` / `var:`) and an indexed root keys as its cell. A dynamic index keys to None, the
+    indexed store's C4 residual.
     """
     if isinstance(stmt, ir.IrAssign) and stmt.self_root and stmt.kind != ir.AssignKind.REFBIND:
         return ("self." + ".".join([stmt.name, *stmt.chain]), _MUT_CELL)
+    if (
+        isinstance(stmt, ir.IrAssign)
+        and stmt.chain
+        and isinstance(stmt.name, str)
+        and stmt.kind != ir.AssignKind.REFBIND
+    ):
+        if stmt.lhs_chain is not None:
+            # The crystallized LHS keys the place exactly, an indexed root included
+            # (`arr[#0].f`); a dynamic index keys to None, as an indexed store does (C4).
+            k = _source_key(stmt.lhs_chain)
+            return None if k is None else (k, _MUT_CELL)
+        root = "self." if stmt.binding == ir.Binding.SELF_FIELD else "var:"
+        return (root + ".".join([stmt.name, *stmt.chain]), _MUT_CELL)
     if isinstance(stmt, ir.IrIndexAssign) and stmt.kind != ir.AssignKind.REFBIND:
         k = _source_key(stmt.target)
         return None if k is None else (k, _MUT_CELL)
@@ -261,8 +285,9 @@ def _invalidates_retained(mkey: str, kind: str, loan: str) -> bool:
     """Does:    tests whether mutating a key invalidates a RETAINED borrow of a loan key.
     When:    find_loan_violations_full, against each live retained loan.
     Expects: mkey: the mutated key. kind: "cell" or "owner". loan: the retained loan's key.
-    Returns: for a cell mutation, True only on an exact match; for an owner mutation, True for the
-             owner itself and for any cell or field within it.
+    Returns: for a cell mutation, True on the stored place itself and on every place below it
+             (`_covers`); for an owner mutation, True for the owner itself and for any cell or field
+             within it.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -274,7 +299,7 @@ def _invalidates_retained(mkey: str, kind: str, loan: str) -> bool:
     mutates exactly `var:a`.
     """
     if kind == _MUT_CELL:
-        return loan == mkey
+        return _covers(mkey, loan)
     return loan == mkey or loan.startswith(mkey + "[") or loan.startswith(mkey + ".")
 
 
@@ -283,22 +308,41 @@ def _invalidates(mkey: str, kind: str, loan: str) -> bool:
              loan key.
     When:    find_loan_violations_full, against each live loan.
     Expects: mkey: the mutated key. kind: "cell" or "owner". loan: the loan's key.
-    Returns: CELL: True on an exact match only. OWNER: True for a loan on a cell (`var:arr[...]`) or
-             a field (`var:arr.f`) of it, never for a loan on the owner name itself.
+    Returns: CELL: True on the stored place itself and on every place below it (`_covers`). OWNER:
+             True for a loan on a cell (`var:arr[...]`) or a field (`var:arr.f`) of it, never for a
+             loan on the owner name itself.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
 
-    CELL is exact. Overwriting `arr[0]` invalidates a borrow of `arr[0]` and nothing else; the
-    buffer does not move, so a borrow of `arr[1]` survives. Kept exact so this change adds no new
-    firing on the existing corpus.
+    CELL covers the place and what is below it. Overwriting `arr[0]` invalidates a borrow of
+    `arr[0]` and of anything inside it (`arr[0].f`), and nothing else; the buffer does not move, so
+    a borrow of `arr[1]` survives.
 
     OWNER replaces the storage itself, so every borrow INTO it dies. A loan on the owner name itself
     (`var:arr`) is reference_checker Rule 3's case, and firing it here too would double-report.
     """
     if kind == _MUT_CELL:
-        return loan == mkey
+        return _covers(mkey, loan)
     return loan.startswith(mkey + "[") or loan.startswith(mkey + ".")
+
+
+def _covers(mkey: str, loan: str) -> bool:
+    """Does:    tests whether a CELL store to a key reaches a loan: the loan is on the stored place
+             or on any place below it.
+    When:    _invalidates and _invalidates_retained, for a CELL mutation.
+    Expects: mkey: the stored key. loan: a loan's key.
+    Returns: True when the loan equals mkey or extends it by `.` or `[`; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A store frees the old value and everything it owns (gh #730, I.I.v(d)), so `xl.h := CREATE
+    B()` reaches a holder of `xl.h.y` as surely as one of `xl.h`. A loan ABOVE the store (`mr`'s
+    own borrow of `x.xx` when `mr.h` is written) is not reached: the object it names stays alive.
+    This is the model's S1 release rule on keys (m3-checker-redesign.md §3.2).
+    """
+    return loan == mkey or _inside(loan, mkey)
 
 
 # ── borrows through a CALL, and mutations BY a call ───────────────────────────
@@ -386,6 +430,9 @@ class CallCtx:
     pipes: dict = field(default_factory=dict)
     #: `id(decl) -> frozenset` — `_method_writes`' memo, per build.
     writes_memo: dict = field(default_factory=dict)
+    #: `{(class, member_key): frozenset[ParamBind]}` — the binds each member makes into
+    #: a parameter's REFERENCE field (retention_flow.param_bind_summary, gh #729).
+    param_binds: dict = field(default_factory=dict)
 
 
 def _is_literal(e) -> bool:
@@ -977,14 +1024,49 @@ def _borrow_binding(stmt):
              name is what its scope-exit IrDrop releases.
     Mutates: nothing.
     Fails:   returns None for any other statement, including a self-rooted `=@` (a `.field =@ src`
-             store), which is an escape, not a local borrow.
+             store), which is an escape, not a local borrow, and a `=@` into a field of a local or
+             a parameter (`x.r =@ b`), which binds the FIELD, not `x`: `x` becomes a holder of
+             `b`'s place (_field_bind, gh #729).
     Errors:  never.
     """
     if isinstance(stmt, ir.IrLet) and stmt.kind == ir.AssignKind.REFBIND:
         return (stmt.name, _loan_source_key(stmt.init))
-    if isinstance(stmt, ir.IrAssign) and stmt.kind == ir.AssignKind.REFBIND and not stmt.self_root:
+    if (
+        isinstance(stmt, ir.IrAssign)
+        and stmt.kind == ir.AssignKind.REFBIND
+        and not stmt.self_root
+        and not stmt.chain
+    ):
         return (stmt.name, _loan_source_key(stmt.value))
     return None
+
+
+def _field_bind(stmt):
+    """Does:    reads a `=@` into a REFERENCE field of a local, a parameter or a REFERENCE local
+             (`x.r =@ b`, `st.r =@ t`, any chain depth).
+    When:    _apply_loan.
+    Expects: stmt: one CFG statement.
+    Returns: (holder key, source expression): the key of the bound field (`var:x.r`), literal,
+             for _resolve_place to re-root.
+    Mutates: nothing.
+    Fails:   returns None for any other statement, a self-rooted `.f =@ src` included (the SELF
+             holder is the retention summary's), and for a field the walk cannot key.
+    Errors:  never.
+    """
+    if not (
+        isinstance(stmt, ir.IrAssign)
+        and stmt.kind == ir.AssignKind.REFBIND
+        and not stmt.self_root
+        and stmt.chain
+        and isinstance(stmt.name, str)
+    ):
+        return None
+    if stmt.lhs_chain is not None:
+        key = _loan_source_key(stmt.lhs_chain)
+    else:
+        root = "self." if stmt.binding == ir.Binding.SELF_FIELD else "var:"
+        key = root + ".".join([stmt.name, *stmt.chain])
+    return None if key is None else (key, stmt.value)
 
 
 # ── the loan/liveness lattice ────────────────────────────────────────────────
@@ -1019,9 +1101,16 @@ class LoanState:
     # which is also what makes a per-iteration re-borrow in a loop clean: the drop
     # at the end of the body runs before the back edge.
     derived: dict = field(default_factory=dict)
+    # `slot → (place key, …)` for a holder whose held place is NOT exact: a callee keeps
+    # something at or below the place (gh #729). Invalidated as a derived borrow is.
+    retained_deep: dict = field(default_factory=dict)
+    # `binding → (place key, …)` for a REFERENCE local `=@`'d to DIFFERENT places on the
+    # paths that join here: it names any of them (m3-checker-redesign.md S3, H3). `loans`
+    # keeps one of them, as it always has; a holder bound to the local keeps them all.
+    alts: dict = field(default_factory=dict)
 
     def copy(self) -> "LoanState":
-        """Does:    copies the state, each of its three dicts shallowly.
+        """Does:    copies the state, each of its dicts shallowly.
         When:    _transfer_loans and find_loan_violations_full, before applying statements.
         Expects: nothing.
         Returns: a new LoanState.
@@ -1029,7 +1118,13 @@ class LoanState:
         Fails:   never.
         Errors:  never.
         """
-        return LoanState(dict(self.loans), dict(self.retained), dict(self.derived))
+        return LoanState(
+            dict(self.loans),
+            dict(self.retained),
+            dict(self.derived),
+            dict(self.retained_deep),
+            dict(self.alts),
+        )
 
 
 def merge_loans(states: list) -> LoanState:
@@ -1050,14 +1145,39 @@ def merge_loans(states: list) -> LoanState:
     out: dict = {}
     ret: dict = {}
     der: dict = {}
+    deep: dict = {}
+    alts: dict = {}
     for s in states:
         out.update(s.loans)
-        ret.update(s.retained)
+        for k, v in s.retained.items():
+            # A holder keeps what it was given on ANY path (gh #729): union, not last-wins.
+            ret[k] = _union_keys(ret.get(k), v)
         for k, v in s.derived.items():
             # Union of bases: one path may have derived the binding from `a`,
             # another from `b`; live on either, so both bases hold it.
             der[k] = tuple(dict.fromkeys((*der.get(k, ()), *v)))
-    return LoanState(out, ret, der)
+        for k, v in s.retained_deep.items():
+            deep[k] = tuple(dict.fromkeys((*deep.get(k, ()), *v)))
+        for k, v in s.loans.items():
+            alts[k] = tuple(dict.fromkeys((*alts.get(k, ()), *s.alts.get(k, (v,)))))
+    alts = {k: v for k, v in alts.items() if len(v) > 1}
+    return LoanState(out, ret, der, deep, alts)
+
+
+def _union_keys(a, b):
+    """Does:    unions two retained values (a key, or a tuple of keys).
+    When:    merge_loans and _keep.
+    Expects: a: the value so far, or None. b: the value to add.
+    Returns: b alone when a is None or equal to it; else a tuple of both's keys, in order.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if a is None or a == b:
+        return b
+    ka = a if isinstance(a, tuple) else (a,)
+    kb = b if isinstance(b, tuple) else (b,)
+    return tuple(dict.fromkeys((*ka, *kb)))
 
 
 def _apply_loan(
@@ -1080,11 +1200,21 @@ def _apply_loan(
     binding's is. That is why the retained loan is keyed by the HOLDER and not by the callee or the
     source.
     """
+    be = _borrow_binding(stmt)
+    if be is not None:
+        # `name` is about to move: what other holders reach THROUGH it is re-rooted at the
+        # place it refers to now, before either half of the new binding lands (gh #738).
+        _reroot_dependants(st, be[0])
     if ctx is not None:
         _apply_derived(st, stmt, ctx)
-    b = _borrow_binding(stmt)
+    b = be
     if b is not None and b[1] is not None:
+        if _root_var(b[1]) == b[0]:
+            # `r =@ r.next`: the source names r's OLD referent (gh #734).
+            _rebind_below_self(st, b[0], b[1])
+            return
         st.loans[b[0]] = b[1]
+        st.alts.pop(b[0], None)
         return
     if isinstance(stmt, ir.IrDrop):
         # ONE drop releases both kinds: the holder of a retained borrow is an
@@ -1092,9 +1222,40 @@ def _apply_loan(
         # REFERENCE binding's is. That is why the retained loan is keyed by the
         # HOLDER and not by the callee or the source.
         st.loans.pop(stmt.var, None)
-        st.retained.pop(stmt.var, None)
         st.derived.pop(stmt.var, None)
+        st.alts.pop(stmt.var, None)
+        _release_holder(st, stmt.var)
         return
+    fb = _field_bind(stmt)
+    if fb is not None:
+        # `x.r =@ src`: the object at `x` keeps `src`'s place in its field `r` for as
+        # long as it lives, exactly as `W x := CREATE W(src)` does (gh #729). The bind
+        # REPLACES what that field kept before.
+        _bind_field(st, fb[0], stmt.value, ctx)
+    elif (
+        isinstance(stmt, ir.IrAssign)
+        and not stmt.self_root
+        and not stmt.chain
+        and isinstance(stmt.name, str)
+        and stmt.kind != ir.AssignKind.REFBIND
+        and stmt.binding != ir.Binding.SELF_FIELD
+        and stmt.name not in st.loans
+        and stmt.name not in st.derived
+    ):
+        # `x := …` replaces the object at `x` wholesale: the old one, and every
+        # REFERENCE its fields kept, is gone (the over-strictness guard, gh #729).
+        # Checked against the state BEFORE the statement, so the replacement itself
+        # is still judged against what the old holder kept.
+        _release_holder(st, stmt.name)
+    else:
+        fk = _field_store_key(stmt)
+        if fk is not None:
+            # `x.h := …` replaces the object at `x.h`: every REFERENCE it, and anything
+            # below it, kept is gone with it (gh #732; checked before the statement).
+            _release_place(st, fk)
+    if ctx is not None and ctx.param_binds:
+        _install_param_binds(st, stmt, ctx)
+    _install_create_store(st, stmt, retaining, ctx)
     if retaining:
         deep: frozenset = getattr(retaining, "through_reference", frozenset())
         for holder, key, position in _retained_bindings(stmt, retaining):
@@ -1106,6 +1267,443 @@ def _apply_loan(
                 bases = [st.loans[rv]] if position in deep and rv in st.loans else []
                 bases += list(st.derived.get(rv, ())) if position in deep else []
                 st.retained[holder] = tuple(dict.fromkeys([key, *bases])) if bases else key
+
+
+# How many steps below its root a self-rebound reference's place may be recorded exactly.
+# A walk `WHILE … { c =@ c.next }` adds one `.next` per iteration; past this depth the
+# place is kept as a DERIVED base (somewhere at or below the prefix), so the loop's
+# dataflow reaches a fixed point.
+_REBIND_DEPTH = 8
+
+
+def _key_steps(key: str) -> list:
+    """Does:    splits a place key into its root and the steps below it: `var:a.f[#0]` ->
+             [`var:a`, `.f`, `[#0]`].
+    When:    _rebind_below_self.
+    Expects: key: a place key (an index step carries no `.` or `[` inside its brackets).
+    Returns: the list of pieces; joined, they give the key back.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    out: list = []
+    start = 0
+    for i, ch in enumerate(key):
+        if ch in ".[" and i > start:
+            out.append(key[start:i])
+            start = i
+    out.append(key[start:])
+    return out
+
+
+def _rebind_below_self(st: LoanState, name: str, key: str) -> None:
+    """Does:    records the loan of a REFERENCE local rebound to a place below itself
+             (`cursor =@ cursor.next`), on the place it refers to AFTER the rebind (gh #734).
+    When:    _apply_loan, for a local `=@` whose source key is rooted at the binding itself.
+    Expects: st: the state BEFORE the rebind. name: the binding. key: the source's literal key,
+             rooted at `name`.
+    Returns: nothing.
+    Mutates: st.loans / st.alts: the source re-rooted through every place `name` referred to
+             before (`st.alts` after a join, else `st.loans`), exact; st.derived: a place past
+             _REBIND_DEPTH steps, cut to that depth (a loop-carried walk).
+    Fails:   records no exact loan when `name` had no exact place before (a REFERENCE
+             parameter, a call result): the literal self-rooted key names no place, and the
+             derived half (_apply_derived) carries what the old binding kept.
+    Errors:  never.
+
+    The literal key `var:cursor.next` named the place as WRITTEN, rooted at `cursor` itself; once
+    `cursor` moves it described a place below the reference's own new referent, and a later
+    `cursor.next := node` matched it exactly (a false E6048). Re-rooting is the same resolution
+    _resolve_mutations and _apply_derived do, one hop, through the binding's OWN old place.
+    """
+    exact, wide = _reroot(st, name, key)
+    st.loans.pop(name, None)
+    st.alts.pop(name, None)
+    if exact:
+        st.loans[name] = exact[0]
+        if len(exact) > 1:
+            st.alts[name] = tuple(exact)
+    if wide:
+        st.derived[name] = tuple(dict.fromkeys((*st.derived.get(name, ()), *wide)))
+
+
+def _reroot(st: LoanState, name: str, key: str) -> tuple:
+    """Does:    re-roots a place key written through REFERENCE local `name` at the place(s) `name`
+             refers to NOW, one hop: `var:c.next` with `c =@ head` -> `var:head.next`.
+    When:    _rebind_below_self (the binding's own key) and _reroot_dependants (another holder's
+             key), both against the state BEFORE `name` is rebound.
+    Expects: st: the state before the rebind. name: the REFERENCE local. key: a key rooted at it.
+    Returns: (exact, wide): the re-rooted keys at most _REBIND_DEPTH steps below their root, and
+             the rest cut to that depth (to be kept as DERIVED bases), each de-duplicated in order.
+             Both empty when `name` has no exact place (a REFERENCE parameter, a call result).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    rest = key[len("var:") + len(name) :]
+    prior = st.alts.get(name) or ((st.loans[name],) if name in st.loans else ())
+    exact: list = []
+    wide: list = []
+    for p in dict.fromkeys(p + rest for p in prior):
+        steps = _key_steps(p)
+        if len(steps) - 1 <= _REBIND_DEPTH:
+            exact.append(p)
+        else:
+            wide.append("".join(steps[: _REBIND_DEPTH + 1]))
+    return exact, list(dict.fromkeys(wide))
+
+
+def _reroot_dependants(st: LoanState, name: str) -> None:
+    """Does:    before REFERENCE local `name` is rebound, re-roots every OTHER entry whose key is
+             written through it at the place `name` refers to now (gh #738).
+    When:    _apply_loan, on any local `=@` to `name`, before the new binding (and its derived
+             half) is applied.
+    Expects: st: the state before the rebind. name: the binding about to move.
+    Returns: nothing.
+    Mutates: st.loans / st.alts: another binding's exact keys rooted at `name`, re-rooted
+             (_reroot); one past _REBIND_DEPTH moves to its st.derived. st.derived and
+             st.retained_deep: bases rooted at `name`, re-rooted, plus `name`'s own derived
+             bases. st.retained: holder keys rooted at `name`, re-rooted; past the depth they
+             move to st.retained_deep.
+    Fails:   an exact key through a `name` with no exact place is dropped, never kept literal
+             (gh #734's choice): what it named is carried by the holder's derived half, which
+             _apply_derived seeded from `name`'s bases when the borrow was taken.
+    Errors:  never.
+
+    `keep =@ c.next` records `var:c.next`; once `c =@ c.next` (or `c =@ other`) moves `c`, that
+    literal names a different place, and a store freeing what `keep` refers to no longer meets
+    its exact key. Re-rooted first, `keep` holds `var:head.next` whatever `c` does next.
+    """
+
+    def through(k: str) -> bool:
+        return _root_var(k) == name
+
+    for b in [b for b in st.loans if b != name]:
+        keys = st.alts.get(b) or (st.loans[b],)
+        if not any(through(k) for k in keys):
+            continue
+        exact: list = []
+        wide: list = []
+        for k in keys:
+            if through(k):
+                e, w = _reroot(st, name, k)
+                exact += e
+                wide += w
+            else:
+                exact.append(k)
+        exact = list(dict.fromkeys(exact))
+        st.loans.pop(b)
+        st.alts.pop(b, None)
+        if exact:
+            st.loans[b] = exact[0]
+            if len(exact) > 1:
+                st.alts[b] = tuple(exact)
+        if wide:
+            st.derived[b] = tuple(dict.fromkeys((*st.derived.get(b, ()), *wide)))
+    fallback = tuple(st.derived.get(name, ()))
+    for d in (st.derived, st.retained_deep):
+        for b, bases in list(d.items()):
+            if b == name or not any(through(k) for k in bases):
+                continue
+            out: list = []
+            for k in bases:
+                if through(k):
+                    e, w = _reroot(st, name, k)
+                    out += [*e, *w, *fallback]
+                else:
+                    out.append(k)
+            if out:
+                d[b] = tuple(dict.fromkeys(out))
+            else:
+                del d[b]
+    for slot, v in list(st.retained.items()):
+        keys = v if isinstance(v, tuple) else (v,)
+        if not any(through(k) for k in keys):
+            continue
+        kept: list = []
+        deep: list = []
+        for k in keys:
+            if through(k):
+                e, w = _reroot(st, name, k)
+                kept += e
+                deep += w
+            else:
+                kept.append(k)
+        kept = list(dict.fromkeys(kept))
+        del st.retained[slot]
+        if kept:
+            st.retained[slot] = kept[0] if len(kept) == 1 else tuple(kept)
+        if deep:
+            st.retained_deep[slot] = tuple(dict.fromkeys((*st.retained_deep.get(slot, ()), *deep)))
+
+
+def _slot_root(slot: str) -> str:
+    """Does:    names the local a holder slot lives in: `w.r` -> `w`.
+    When:    _release_holder.
+    Expects: slot: a key of LoanState.retained / retained_deep (a holder name, or a place key
+             without its `var:` prefix).
+    Returns: the text before the first `.` or `[`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    for i, ch in enumerate(slot):
+        if ch in ".[":
+            return slot[:i]
+    return slot
+
+
+def _release_holder(st: LoanState, name: str) -> None:
+    """Does:    ends every holder entry that lives in a local: the local is dropped or replaced.
+    When:    _apply_loan, on an IrDrop and on a wholesale `name := …`.
+    Expects: st: the state. name: the local.
+    Returns: nothing.
+    Mutates: st.retained and st.retained_deep: every slot rooted at `name` is removed.
+    Fails:   never.
+    Errors:  never.
+    """
+    for d in (st.retained, st.retained_deep):
+        for slot in [k for k in d if _slot_root(k) == name]:
+            del d[slot]
+
+
+def _resolve_place(st: LoanState, key: str, depth: int = 0, stack: frozenset = frozenset()) -> list:
+    """Does:    resolves a place key through the REFERENCE locals it is rooted at, to every place
+             it may name.
+    When:    _bind_field and _install_param_binds, for a holder's place and a source's.
+    Expects: st: the loan state before the statement. key: a literal place key.
+    Returns: a list of (key, exact): the key re-rooted through `st.loans` (every place of
+             `st.alts` after a join), hop by hop; a binding whose borrow is only DERIVED gives its
+             bases, inexact. The literal key alone when it is not rooted at a REFERENCE local.
+    Mutates: nothing.
+    Fails:   never: a loop or a chain past _PLACE_DEPTH stops at the key reached.
+    Errors:  never.
+
+    The same re-rooting `_resolve_mutations` does for the mutation side, so the held place and
+    the written place meet on one vocabulary (m3-checker-redesign.md S4: a keeper is storage).
+    """
+    rv = _root_var(key)
+    if rv is None or depth > _PLACE_DEPTH or rv in stack:
+        return [(key, True)]
+    rest = key[len("var:") + len(rv) :]
+    bases = st.alts.get(rv) or ((st.loans[rv],) if rv in st.loans else ())
+    out: list = []
+    for b in bases:
+        out.extend(_resolve_place(st, b + rest, depth + 1, stack | {rv}))
+    if rv in st.derived:
+        out.extend((b, False) for b in st.derived[rv])
+        if not bases:
+            out.append((key, True))
+    return list(dict.fromkeys(out)) or [(key, True)]
+
+
+def _source_places(st: LoanState, expr, ctx: "CallCtx | None", path: str = "") -> list:
+    """Does:    lists the places a holder keeps when it is given `expr` (plus a callee's `path`).
+    When:    _bind_field and _install_param_binds.
+    Expects: st: the loan state. expr: the source expression; None stands for SELF. ctx: the
+             CallCtx, or None. path: a key suffix below the source.
+    Returns: a list of (key, exact); empty for a temporary (E3021's case) or a source nothing
+             can follow.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from _borrow_places propagates.
+    """
+    key = "self" if expr is None else _loan_source_key(expr)
+    if key is not None:
+        return _resolve_place(st, key + path)
+    if ctx is None:
+        return []
+    r = _borrow_places(expr, ctx)
+    if r is None or not r[0]:
+        return []
+    keys, derived = r
+    out: list = []
+    for k in keys:
+        out.extend((p, False) if derived or path else (p, ex) for p, ex in _resolve_place(st, k))
+    return out
+
+
+def _keep(st: LoanState, slot: str, places: list, replace: bool) -> None:
+    """Does:    records the places a holder slot keeps.
+    When:    _bind_field (replacing) and _install_param_binds (adding).
+    Expects: st: the state. slot: the holder slot (`x.r`). places: (key, exact) pairs.
+             replace: True when the bind overwrites the field, so what it kept before ends.
+    Returns: nothing.
+    Mutates: st.retained (exact places) and st.retained_deep (inexact ones) at `slot`.
+    Fails:   records nothing for no places (and, replacing, still ends the old entry).
+    Errors:  never.
+    """
+    if replace:
+        st.retained.pop(slot, None)
+        st.retained_deep.pop(slot, None)
+    exact = tuple(dict.fromkeys(k for k, ex in places if ex))
+    deep = tuple(dict.fromkeys(k for k, ex in places if not ex))
+    if exact:
+        st.retained[slot] = _union_keys(st.retained.get(slot), exact)
+    if deep:
+        st.retained_deep[slot] = tuple(dict.fromkeys((*st.retained_deep.get(slot, ()), *deep)))
+
+
+def _holder_slots(st: LoanState, key: str) -> list:
+    """Does:    names the slots a holder place lives in, resolved through REFERENCE locals.
+    When:    _bind_field and _install_param_binds.
+    Expects: st: the loan state. key: the holder's literal place key (`var:mr.r`).
+    Returns: a list of slots: the resolved key without its `var:` prefix (`w.r` for `mr =@ w`);
+             a place reached only through a DERIVED borrow is prefixed `?`, so no drop ends it
+             (its owner is not known).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    out = []
+    for k, exact in _resolve_place(st, key):
+        slot = k[len("var:") :] if k.startswith("var:") else k
+        out.append(slot if exact else "?" + slot)
+    return list(dict.fromkeys(out))
+
+
+def _bind_field(st: LoanState, holder_key: str, src, ctx: "CallCtx | None") -> None:
+    """Does:    records `x.r =@ src`: the object at `x` keeps `src`'s place in `r`.
+    When:    _apply_loan.
+    Expects: st: the state. holder_key: the bound field's literal key. src: the source
+             expression. ctx: the CallCtx, or None.
+    Returns: nothing.
+    Mutates: st.retained / st.retained_deep at the holder's slot, replacing what it kept.
+    Fails:   never.
+    Errors:  none of its own.
+    """
+    places = _source_places(st, src, ctx)
+    slots = _holder_slots(st, holder_key)
+    for slot in slots:
+        # A holder that resolves to ONE place is rebound there; two (after a join) may each
+        # still keep their old reference, so neither is cleared.
+        _keep(st, slot, places, replace=len(slots) == 1)
+
+
+def _install_param_binds(st: LoanState, stmt, ctx: "CallCtx") -> None:
+    """Does:    installs, at a call or CREATE, the holder entries its callee's binds into a
+             parameter's REFERENCE field make (gh #729; m3-checker-redesign.md §3.4).
+    When:    _apply_loan, after the statement's own effects, when the CallCtx has a summary.
+    Expects: st: the state. stmt: one CFG statement. ctx: the CallCtx.
+    Returns: nothing.
+    Mutates: st.retained / st.retained_deep: the holder argument's place keeps the source
+             argument's place, below it by the callee's path. Added, never replacing: a
+             summary is an over-approximation.
+    Fails:   installs nothing for a temporary holder (it dies with the statement) or source.
+    Errors:  none of its own; an error from the summary readers propagates.
+
+    Installed with the statement's own effects, so the call's exceptional successor carries
+    them too: the CFG splits AFTER a statement that may throw (ir_cfg), which is the run's
+    order, the callee bound before it could PANIC (I.I.v(d), S2).
+    """
+    from .retention_flow import collect_param_bind_sites_in
+
+    for site in collect_param_bind_sites_in(stmt, ctx.param_binds):
+        hkey = "self" if site.holder is None else _loan_source_key(site.holder)
+        if hkey is None:
+            continue
+        places = _source_places(st, site.source, ctx, site.source_path)
+        if not site.exact:
+            places = [(k, False) for k, _ex in places]
+        if not places:
+            continue
+        for slot in _holder_slots(st, hkey + site.holder_path):
+            _keep(st, slot, places, replace=False)
+
+
+def _field_store_key(stmt) -> str | None:
+    """Does:    keys the place a store into a field or a cell replaces (`x.h := …`, `.h := …`,
+             `mr.h := …`, `arr[#0] := …`), literally, as the store's own mutation keys it.
+    When:    _apply_loan (to end the old object's holders) and _create_store.
+    Expects: stmt: one CFG statement.
+    Returns: the key; None for a `=@`, a bare-local store, or anything else.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if not isinstance(stmt, (ir.IrAssign, ir.IrIndexAssign)) or stmt.kind == ir.AssignKind.REFBIND:
+        return None
+    m = _gap_mutation_key(stmt)
+    return m[0] if m is not None and m[1] == _MUT_CELL else None
+
+
+def _create_store(stmt):
+    """Does:    reads a store whose value is a CREATE: `P := CREATE C(args)` with P a field or a
+             cell (form 41 of m3-checker-redesign.md §3.5).
+    When:    _install_create_store.
+    Expects: stmt: one CFG statement.
+    Returns: (P's literal key, the IrCreate); None for any other statement.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    key = _field_store_key(stmt)
+    if key is None:
+        return None
+    val = _peel(getattr(stmt, "value", None))
+    return (key, val) if isinstance(val, ir.IrCreate) else None
+
+
+def _release_place(st: LoanState, key: str) -> None:
+    """Does:    ends every holder entry that lives in the object a field store replaces: the
+             slot at the stored place and every slot below it.
+    When:    _apply_loan, on a store into a field or a cell.
+    Expects: st: the state. key: the stored place's literal key.
+    Returns: nothing.
+    Mutates: st.retained and st.retained_deep.
+    Fails:   releases nothing when the place resolves to more than one slot (after a join either
+             may still hold the old object), as _bind_field replaces only a single slot.
+    Errors:  never.
+    """
+    slots = _holder_slots(st, key)
+    if len(slots) != 1:
+        return
+    s = slots[0]
+    for d in (st.retained, st.retained_deep):
+        for k in [k for k in d if k == s or k.startswith(s + ".") or k.startswith(s + "[")]:
+            del d[k]
+
+
+def _install_create_store(
+    st: LoanState, stmt, retaining: dict | None, ctx: "CallCtx | None"
+) -> None:
+    """Does:    installs what the object a `P := CREATE C(args)` builds keeps, as holder entries on
+             P's slot (gh #732; m3-checker-redesign.md §2.3 defect 4, §3.5 form 41).
+    When:    find_loan_violations_full BEFORE the store's own mutation is checked, and _apply_loan
+             after the old object's entries are released.
+    Expects: st: the state. stmt: one CFG statement. retaining: the retention summary, or None.
+             ctx: the CallCtx, or None.
+    Returns: nothing.
+    Mutates: st.retained / st.retained_deep: P's slot keeps each kept argument's place, resolved
+             through REFERENCE locals; with a CallCtx, the INIT's binds into its other arguments
+             too (_install_param_binds, add-only, so installing again later is a no-op).
+    Fails:   does nothing for a statement that is not a CREATE stored into a field or a cell, or
+             a CREATE whose INIT keeps no argument.
+    Errors:  none of its own.
+
+    The INIT runs before the store frees the old value at P, so its binds are live when the store
+    is checked: `x.h := CREATE B3(x.h.y)` frees the place the new object keeps (E6087), while
+    `x.h := CREATE B3(o.y)` keeps `o.y` for as long as `x.h` holds that object.
+    """
+    cs = _create_store(stmt)
+    if cs is None:
+        return
+    key, node = cs
+    if ctx is not None and ctx.param_binds:
+        _install_param_binds(st, stmt, ctx)
+    if not retaining:
+        return
+    from .retention_flow import _call_lookup
+
+    got, args, _recv, _on_self = _call_lookup(node, retaining)
+    places: list = []
+    for j in sorted(got or ()):
+        if j < len(args):
+            places.extend(_source_places(st, args[j], ctx))
+    if not places:
+        return
+    for slot in _holder_slots(st, key):
+        _keep(st, slot, places, replace=False)
 
 
 def _retained_bindings(stmt, retaining: dict) -> list:
@@ -1178,6 +1776,72 @@ def _root_var(key: str) -> str | None:
     return rest
 
 
+def _resolve_mutations(st: LoanState, m) -> list:
+    """Does:    resolves a mutation's LITERAL key through the REFERENCE locals it is rooted at.
+    When:    find_loan_violations_full, on the gap and retained mutation keys of each statement.
+    Expects: st: the loan state before the statement. m: a (key, kind) pair from
+             _gap_mutation_key or _retained_mutation_key, or None.
+    Returns: a list of (key, kind): empty for None; else the literal key first, then, for each
+             REFERENCE local the key is rooted at, the key re-rooted at the place that local
+             borrows (`mr.h` with `mr =@ x.xx` -> `x.xx.h`), followed hop by hop.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The mutation side resolves through the same alias map the reference side does: `st.loans`,
+    rooted by `_root_var`, which `_apply_derived` consults to give an alias the places of the
+    REFERENCE local it is rooted at. Without it a store `mr.h := …` keys only `var:mr.h` and never
+    meets a holder of `x.xx.h.y` (gh #730; m3-checker-redesign.md §2.3, defect 2). A key with no
+    path below its root (`mr := …`) is a store to the binding itself and is not resolved: owner
+    semantics for a bare-local store are unchanged. A binding whose borrow is only DERIVED (a call
+    result) has no exact place to re-root at and is not resolved here.
+    """
+    if m is None:
+        return []
+    key, kind = m
+    out = [m]
+    seen: set = set()
+    for _ in range(_PLACE_DEPTH):
+        rv = _root_var(key)
+        if rv is None or rv in seen or rv not in st.loans:
+            break
+        rest = key[len("var:") + len(rv) :]
+        if not rest:
+            break
+        seen.add(rv)
+        key = st.loans[rv] + rest
+        out.append((key, kind))
+    return out
+
+
+def _written_through(gaps: list) -> frozenset:
+    """Does:    names the bindings a resolved mutation writes THROUGH: the root of each of its keys
+             that has a path below the root.
+    When:    _stage3_check, to spare those bindings' own DERIVED borrows.
+    Expects: gaps: _resolve_mutations' list.
+    Returns: a frozenset of local names; empty when no key has a path (`mr := …`).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A store `mr.h := …` writes strictly below the place `mr` refers to, so `mr`'s own borrow is
+    never what it frees: the object `mr` names stays alive (S1, m3-checker-redesign.md §3.2). The
+    reference side skips the same binding (`rv == name` in `_apply_derived`). A derived base is
+    "somewhere at or below" a place, so a `:=` written through the binding lands inside its own
+    base and `_invalidates_derived` would fire on it: the walk `WHILE … { cursor =@ cursor.next }`
+    keeps cursor past _REBIND_DEPTH as a derived base, and a later `cursor.next := node` writes
+    inside it (kernel LinkedList.append). An alias `a =@ x.f` of a live `x =@ o.p` inherits
+    `o.p` as a derived base the same way. The exact-loan half no longer needs it (gh #734:
+    a self-rebind's loan is re-rooted, never the literal `var:cursor.next`).
+    """
+    out = set()
+    for key, _kind in gaps:
+        rv = _root_var(key)
+        if rv is not None and len(key) > len("var:") + len(rv):
+            out.add(rv)
+    return frozenset(out)
+
+
 def _apply_derived(st: LoanState, stmt, ctx: "CallCtx") -> None:
     """Does:    records, or replaces, the DERIVED half of a `=@` binding's borrow.
     When:    _apply_loan, when a CallCtx is supplied.
@@ -1200,7 +1864,7 @@ def _apply_derived(st: LoanState, stmt, ctx: "CallCtx") -> None:
     if be is None:
         return
     name, src = be
-    st.derived.pop(name, None)
+    prior = st.derived.pop(name, ())
     r = _borrow_places(src, ctx)
     if r is None or not r[0]:
         return
@@ -1208,7 +1872,12 @@ def _apply_derived(st: LoanState, stmt, ctx: "CallCtx") -> None:
     bases: list = list(keys) if derived else []
     for k in keys:
         rv = _root_var(k)
-        if rv is None or rv == name:
+        if rv is None:
+            continue
+        if rv == name:
+            # `r =@ r.next`: below whatever r borrowed into before (gh #734); its exact
+            # place is re-rooted by _rebind_below_self.
+            bases.extend(prior)
             continue
         if rv in st.loans:
             bases.append(st.loans[rv])
@@ -1460,14 +2129,24 @@ def find_loan_violations_full(
         for idx, stmt in enumerate(block.stmts):
             live = None if liveness is None else liveness.get((bid, idx), frozenset())
             m = _gap_mutation_key(stmt)
-            if m is not None:
-                mkey, kind = m
+            gaps = _resolve_mutations(st, m)
+            if gaps:
                 # Fire once per mutation, naming the borrow it invalidates.
+                # DEAD-CANDIDATE 2026-12-17 — the self-rooted loan key it worked around is fixed
+                # (gh #734); remove after a clean full-suite run. An exact loan is now never
+                # rooted at its own binding, and a store below a loan never reaches it (_covers),
+                # so sparing the written-through binding here changes no verdict. The derived
+                # half (_stage3_check) still needs it.
+                #     through = _written_through(gaps)
                 hit = next(
                     (
                         ln
+                        for mkey, kind in gaps
                         for nm, ln in st.loans.items()
-                        if (live is None or nm in live) and _invalidates(mkey, kind, ln)
+                        if (live is None or nm in live)
+                        # DEAD-CANDIDATE 2026-12-17 (gh #734), see above:
+                        #     and nm not in through
+                        and _invalidates(mkey, kind, ln)
                     ),
                     None,
                 )
@@ -1479,23 +2158,40 @@ def find_loan_violations_full(
             # mutated in this body" test: EIGHT kernel sites (Channel, Future,
             # WorkerPool, WorkerPoolCore) initialise a field and THEN borrow it,
             # and a structural test fires on every one of them.
-            if st.retained and retaining is not None:
-                rm = _retained_mutation_key(stmt, mutators)
-                if rm is not None:
-                    mkey, kind = rm
+            # A CREATE stored into a field runs its INIT before the store frees the old
+            # value: install what the new object keeps first, so the store's own release
+            # is checked against it (gh #732, m3-checker-redesign.md §3.5 form 41).
+            _install_create_store(st, stmt, retaining, ctx)
+            if (st.retained or st.retained_deep) and retaining is not None:
+                rms = _resolve_mutations(st, _retained_mutation_key(stmt, mutators))
+                if rms:
                     hold = next(
                         (
                             (h, ln)
+                            for mkey, kind in rms
                             for h, lns in st.retained.items()
                             for ln in (lns if isinstance(lns, tuple) else (lns,))
                             if _invalidates_retained(mkey, kind, ln)
                         ),
                         None,
                     )
+                    if hold is None:
+                        # A holder of a place it keeps SOMEWHERE at or below a key (a
+                        # callee's inexact summary) is reached as a derived borrow is.
+                        hold = next(
+                            (
+                                (h, ln)
+                                for mkey, kind in rms
+                                for h, lns in st.retained_deep.items()
+                                for ln in lns
+                                if _invalidates_derived(mkey, kind, ln, stmt)
+                            ),
+                            None,
+                        )
                     if hold is not None:
-                        retained_violations.append((stmt, hold[1], hold[0]))
+                        retained_violations.append((stmt, hold[1], hold[0].lstrip("?")))
             if ctx is not None:
-                _stage3_check(st, stmt, m, ctx, violations, call_violations, refusals, live)
+                _stage3_check(st, stmt, gaps, ctx, violations, call_violations, refusals, live)
             _apply_loan(st, stmt, retaining, ctx)
     return violations, retained_violations, call_violations, refusals
 
@@ -1503,7 +2199,7 @@ def find_loan_violations_full(
 def _stage3_check(
     st: LoanState,
     stmt,
-    gap,
+    gaps: list,
     ctx: "CallCtx",
     violations: list,
     call_violations: list,
@@ -1512,8 +2208,8 @@ def _stage3_check(
 ) -> None:
     """Does:    computes the call verdicts for ONE statement, against the live set BEFORE it.
     When:    find_loan_violations_full, on each statement when a CallCtx is supplied.
-    Expects: st: the loan state before the statement. stmt: the statement. gap: its
-             _gap_mutation_key, or None. ctx: the CallCtx. violations: the E6048 list so far.
+    Expects: st: the loan state before the statement. stmt: the statement. gaps: its
+             _gap_mutation_key resolved by _resolve_mutations (empty when it mutates nothing). ctx: the CallCtx. violations: the E6048 list so far.
              call_violations, refusals: the lists it appends to. live: the last-use live names, or
              None for all.
     Returns: nothing.
@@ -1555,12 +2251,12 @@ def _stage3_check(
                     )
                     return
     muts = list(cm)
-    if gap is not None:
-        muts.append(gap)
+    muts.extend(gaps)
     if not muts:
         return
+    through = _written_through(gaps)
     for name, bases in st.derived.items():
-        if name == own or (live is not None and name not in live):
+        if name == own or name in through or (live is not None and name not in live):
             continue
         for base in bases:
             for mkey, kind in muts:
@@ -1682,7 +2378,10 @@ def build_call_ctx(module: "IrModule", deps=()) -> CallCtx:
                     # `Queue EXTENDS Stack[T]` arrives as `Stack<T>` — the base
                     # NAME is what identifies the declaring class (refwalk's note).
                     parents[cn] = nm.split("<", 1)[0]
+    from .retention_flow import param_bind_summary
+
     return CallCtx(
+        param_binds=param_bind_summary((module, *deps)),
         summaries=cached_method_summaries(module),
         deps={
             getattr(d, "name", f"dep{i}"): cached_method_summaries(d) for i, d in enumerate(deps)

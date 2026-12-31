@@ -857,12 +857,14 @@ class ExprOperatorMixin(_MixinBase):
             # where the `const String*` borrow wants a pointer. A float* source keeps
             # its by-value shape (`_emit_conv_source` leaves non-class sources bare).
             src = self._emit_conv_source(e.value)
+            # The fields the INIT takes, in order, as build_ir stated them.
+            coeff, exp = e.parts_fields
             return (
                 "[&]() -> _EvTuple<Decimal128, _EvStatus> { "
                 f"auto __dp = {e.conv_ns}({src}); "
                 "if (_EvGet<1>(__dp).kind == _EvStatus::StatusKind::SUCCESS) { "
                 "DecimalParts __p = _EvGet<0>(__dp); "
-                "return _EvMakeTuple(Decimal128(__p.coefficient, __p.exponent), "
+                f"return _EvMakeTuple(Decimal128(__p.{coeff}, __p.{exp}), "
                 "_STATUS_SUCCESS()); } "
                 "return _EvMakeTuple(Decimal128(), _EvGet<1>(__dp)); }()"
             )

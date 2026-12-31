@@ -1,37 +1,65 @@
-// FrameBuilder.ev — the one mutable, transient way to assemble a frame
-// programmatically (the non-file birth path). It collects columns, then `build()`s
-// once into an immutable `DataFrame` and is spent — it never flows through a
-// transform signature.
+// FrameBuilder.ev — the one mutable, transient way to assemble a frame programmatically.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
+//
+// The non-file birth path. It collects columns, then `build()`s once into an
+// immutable `DataFrame` and is spent — it never flows through a transform
+// signature.
 //
 // Each column self-names (its `IColumn::name()`), so `addColumn` takes only the
 // column: there is no separate name argument to keep in sync with the column's own
 // name. The builder MOVES each column in, and MOVES the whole set out at `build()`.
 MODULE Data
 
+/// Collects columns one at a time and builds them once into an immutable DataFrame.
 CLASS FrameBuilder {
+    // The columns added so far, in order.
     PRIVATE IColumn[] cols
+    // The names added so far, so a repeated name is refused in O(1).
+    PRIVATE NameSet names
 
+    /// Creates a builder with no columns.
+    ///
+    /// Fails:   never.
     INIT() {
+        .names := CREATE NameSet()
     }
 
-    /// Append a column. The builder takes ownership (a plain parameter owns) — the caller's handle
-    /// is spent, matching the column-major, build-once shape.
-    MODIFY METHOD addColumn(IColumn col) {
+    /// Appends a column, taking ownership of it.
+    ///
+    /// A plain parameter owns, so the caller's handle is spent, matching the
+    /// column-major, build-once shape. A frame's column names are unique, so a column
+    /// whose name is already taken is refused, and dropped.
+    ///
+    /// Expects: col's length matches the columns already added; nothing checks it.
+    /// Cost:    O(name length) amortized.
+    /// Fails:   STATUS FAILURE naming the column when one of that name was already added; the
+    ///          builder is unchanged. PANIC DataError when the name table refuses the name.
+    MODIFY METHOD addColumn(IColumn col) RETURNS STATUS {
+        String nm := col->name()
+        IF NOT .names->add(nm) THEN {
+            RETURN (FAILURE(("FrameBuilder: a column named \"$1\" was already added")->format(nm)))
+        }
         .cols[.cols.length] := col
+        RETURN (SUCCESS)
     }
 
     /// How many columns have been added so far.
+    ///
+    /// Fails:   never.
     METHOD columnCount() RETURNS int64 {
         RETURN (.cols.length)
     }
 
-    /// Freeze the collected columns into an immutable `DataFrame`. The builder's
-    /// column set is MOVED into the frame (MODIFY: `.cols` is consumed), so the
-    /// builder is spent after this call.
+    /// Freezes the collected columns into an immutable `DataFrame`.
+    ///
+    /// The builder's column set is MOVED into the frame (MODIFY: `.cols` is consumed),
+    /// so the builder is spent after this call.
+    ///
+    /// Cost:    O(1); the columns move, nothing is copied.
+    /// Fails:   never.
     MODIFY METHOD build() RETURNS DataFrame {
         DataFrame f := CREATE DataFrame(.cols)
         RETURN (f)

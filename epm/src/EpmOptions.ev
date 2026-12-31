@@ -1,4 +1,4 @@
-// EpmOptions.ev
+// EpmOptions.ev — epm's parsed command line.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -8,59 +8,86 @@ MODULE epm
 
 /// epm's command line, as one flat set of fields. The manifest's `entrypoint`
 /// block gives each its help, alias and positional role, and says which commands
-/// take it; the compiler writes the parsing from that (program-entry design §3,
-/// §3b). A field is read only under a command that lists it, so one field serves
-/// every command that takes the same thing (`folder`).
+/// take it; the compiler writes the parsing from that. A field is read only
+/// under a command that lists it, so one field serves every command that takes
+/// the same thing (`folder`).
 CLASS EpmOptions IMPLEMENTS TaskStarterOptions {
+    // The command to run.
     EpmCommand command
 
     // build
+    // `--verbose`: show the compiler's command lines.
     boolean verbose
+    // `--force`: rebuild everything, trusting no timestamp.
     boolean force
+    // `--no-inline`: emit without FINAL-method inlining.
     boolean noInline
+    // `--quiet`: suppress the compiler's info and warning output.
     boolean quiet
+    // `--jobs <n>`: how many workspace members build at once.
     int64 jobs
+    // `--dev`: build with the dev profile.
     boolean dev
+    // `--prod`: build with the prod profile.
     boolean prod
+    // `--optimized`: build with the optimized profile.
     boolean optimized
+    // `--explain`: reserved.
     boolean explain
+    // `--debug`: reserved.
     boolean debug
+    // `--profiler`: reserved.
     boolean profiler
     // `--emit=cxx|llvm`: which emitter evc renders with; also read by `plan`.
-    // One emitter per build, kernel included (design §19, LLVM L3).
+    // One emitter per build, kernel included.
     EmitTarget emit
     // `--entry <Class>`: a single `.ev` file has no manifest, so its entry class is
-    // named here, never inferred (gh #386); a module's comes from its manifest.
+    // named here, never inferred; a module's comes from its manifest.
     String entry
+    // The build target words.
     INTERNAL String[] targets
 
     // plan
+    // `--execute`: run the plan's compile and link steps.
     boolean execute
+    // `--profile <p>`: the profile to plan for.
     String profile
 
     // clean
+    // What to clean: a module folder or a workspace name.
     String subject
+    // `--cache`: remove the downloaded-package cache.
     boolean cache
 
     // add, new, remove
+    // The package to add: `<gitUrl>@<version>`, or a name with `--path`.
     String package
+    // `--path <dir>`: the folder of a local package to add.
     String path
+    // The new module's name, or the dependency to remove.
     String name
+    // `--library`: scaffold a library rather than an executable.
     boolean library
 
     // every command that works on one module
     String folder
 
     // package
+    // `--format`: what to make; tarball is the only one built.
     PackageFormat format
+    // `--json`: print the receipt as JSON.
     boolean json
 
     // externals
+    // `--verify`: also check the artifact's recorded library paths exist.
     boolean verify
 
     // selftest: the hook's name, then its words
     INTERNAL String[] words
 
+    /// Creates the defaults: command build, one job, the cxx emitter, tarball format.
+    ///
+    /// Fails:   never.
     INIT() {
         .command = EpmCommand.epmBUILD
         .jobs = 1

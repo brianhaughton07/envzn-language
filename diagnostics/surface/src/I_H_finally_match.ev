@@ -1,0 +1,205 @@
+// diagnostics / surface / src/I_H_finally_match.ev — Section I.H parts iv to vii: FINALLY, MATCH and compile-time WHEN.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIHFlow {
+    INIT() { }
+
+    // finallyPathsSmoke — behavior-oracle for FINALLY on the paths errorSmoke
+    // does NOT cover: (1) FINALLY on normal (non-throwing) completion, and
+    // (2) FINALLY running while a PANIC PROPAGATES through an inner TRY (whose
+    // RECOVER does not match) out to an outer RECOVER. Case (2) is exactly the
+    // cleanup-landingpad-then-resume path the LLVM EH+drops lowering must preserve.
+    //
+    // Part of the PANIC/EH+drop behavior oracle (PANIC_EH_DROP_DESIGN.md §8):
+    // the transition contract is this smoke's RUNTIME behavior (evTest asserts +
+    // exit), which must stay green after the C++->LLVM backend swap.
+    //
+    // Authored against the shared evTest module (working rule 6).
+    //
+    // Ported from smokes/finallyPathsSmoke.
+    METHOD surf_I_H_iv_finallyPathsSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── (1) FINALLY runs on the normal, non-throwing path ──
+        r->beginSection("finallyPathsSmoke: FINALLY on normal completion")
+        boolean normalBody = FALSE
+        boolean normalFinally = FALSE
+        TRY {
+            normalBody = TRUE
+        }
+        RECOVER (MathError e) {
+            normalBody = FALSE
+        }
+        FINALLY {
+            normalFinally = TRUE
+        }
+        r->expectBool("TRY body ran with no panic", normalBody, TRUE)
+        r->expectBool("FINALLY ran with no panic", normalFinally, TRUE)
+
+        // ── (2) FINALLY runs while a PANIC propagates through to an outer handler ──
+        // Inner RECOVER (FileError) does NOT match the thrown MathError, so the
+        // panic keeps unwinding; the inner FINALLY must still run on the way out.
+        r->beginSection("finallyPathsSmoke: FINALLY during unwind (propagate-through)")
+        boolean innerFinally = FALSE
+        boolean outerCaught = FALSE
+        TRY {
+            TRY {
+                PANIC MathError("propagate")
+            }
+            RECOVER (FileError e) {
+                innerFinally = FALSE
+            }
+            FINALLY {
+                innerFinally = TRUE
+            }
+        }
+        RECOVER (MathError e) {
+            outerCaught = TRUE
+        }
+        r->expectBool("inner FINALLY ran during unwind", innerFinally, TRUE)
+        r->expectBool("outer RECOVER caught propagated MathError", outerCaught, TRUE)
+    }
+
+    // tryFinallyOnlySmoke — behavior-oracle for TRY + FINALLY with NO RECOVER (a
+    // valid form per parser.py:6224). Distinct from finallyPathsSmoke, which uses a
+    // non-matching RECOVER: here the TRY has no RECOVER at all, so a PANIC in the body
+    // runs the FINALLY on the way out and then propagates unhandled to an OUTER
+    // RECOVER — the cleanup-landingpad-then-resume path with an empty catch set.
+    //
+    // Part of the PANIC/EH+drop behavior oracle (PANIC_EH_DROP_DESIGN.md §8).
+    // Authored against the shared evTest module (working rule 6).
+    //
+    // Ported from smokes/tryFinallyOnlySmoke.
+    METHOD surf_I_H_iv_tryFinallyOnlySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── TRY + FINALLY (no RECOVER) on the normal, non-throwing path ──
+        r->beginSection("tryFinallyOnlySmoke: TRY+FINALLY (no RECOVER) on normal completion")
+        boolean ran1 = FALSE
+        boolean fin1 = FALSE
+        TRY {
+            ran1 = TRUE
+        }
+        FINALLY {
+            fin1 = TRUE
+        }
+        r->expectBool("TRY body ran", ran1, TRUE)
+        r->expectBool("FINALLY ran with no RECOVER present", fin1, TRUE)
+
+        // ── TRY + FINALLY (no RECOVER), body PANICs: FINALLY runs during unwind,
+        //    then the panic propagates to an OUTER RECOVER ──
+        r->beginSection("tryFinallyOnlySmoke: TRY+FINALLY (no RECOVER): FINALLY runs, panic propagates")
+        boolean fin2 = FALSE
+        boolean outerCaught = FALSE
+        TRY {
+            TRY {
+                PANIC MathError("boom")
+            }
+            FINALLY {
+                fin2 = TRUE
+            }
+        }
+        RECOVER (MathError e) {
+            outerCaught = TRUE
+        }
+        r->expectBool("inner FINALLY (no RECOVER) ran during unwind", fin2, TRUE)
+        r->expectBool("panic propagated to outer RECOVER", outerCaught, TRUE)
+    }
+
+    /// Dispatch on the member type — the reason GROUP exists.
+    METHOD groupMatchMeasure(REFERENCE Shape sh) RETURNS int32 {
+        int32 out = 0
+        MATCH (sh) {
+            WHEN Circle c: { out = c->radius() }
+            WHEN Square q: { out = q->side() }
+        }
+        RETURN (out)
+    }
+
+    // groupMatchSmoke — MATCH over a GROUP, closed polymorphism (I.H.v(a)).
+    //
+    // COVERS: I.H.v.a, I.K.ii.a
+    //
+    // A GROUP existed in the corpus (smokes_archived/serdeGroupSmoke declares
+    // `GROUP Shape { Circle, Square }`) but was only ever SERIALIZED — nothing had
+    // ever matched on one, so the only way to consume a GROUP by case had no runtime
+    // coverage at all.
+    //
+    // The arm form is the one I.H.v(a) specifies, with a BIND NAME per arm:
+    //     WHEN Circle c:    { … c->radius() … }
+    // The bind is what makes the arm a type test rather than a value comparison —
+    // it routes to MatchSubject.GROUP and lowers to a `std::get_if<T>` chain. The
+    // bind-less spelling `WHEN Circle:` is the ENUM arm form and on a GROUP subject
+    // emits invalid C++ instead of a diagnostic (gh #163), as does `WHEN IS Circle:`
+    // from I.K.iii(c). Neither is used here.
+    //
+    // Ported from smokes/groupMatchSmoke.
+    METHOD surf_I_H_v_groupMatchSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("groupMatchSmoke")
+
+        Shape a := CREATE Circle(7)
+        Shape b := CREATE Square(5)
+
+        // Each alternative selects its own arm, and the bind reaches the
+        // member's own methods — not a shared interface.
+        r->expectBool(".groupMatchMeasure(a) != 7", .groupMatchMeasure(a) != 7, FALSE)
+        r->expectBool(".groupMatchMeasure(b) != 5", .groupMatchMeasure(b) != 5, FALSE)
+
+        // The arms are exhaustive over the closed set, so no default is needed
+        // (and a DEFAULT arm is in fact rejected here — gh #164).
+        Shape c := CREATE Circle(0)
+        r->expectBool(".groupMatchMeasure(c) != 0", .groupMatchMeasure(c) != 0, FALSE)
+    }
+
+    METHOD buildModePostureCode() RETURNS int32 {
+        WHEN Build IS DEBUG {
+            RETURN (1)
+        }
+        ELSE {
+            RETURN (2)
+        }
+    }
+
+    // buildModeSmoke — #5 WHEN Build IS conditional compilation. The smoke suite
+    // builds in DEBUG posture (no -prod), so the DEBUG arm is the live one; the
+    // RELEASE arm is removed before analysis and never emitted. Proves the
+    // matching arm is selected and a `WHEN Build IS DEBUG`-guarded computation runs.
+    //
+    // Ported from smokes/buildModeSmoke.
+    METHOD surf_I_H_vi_buildModeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("buildModeSmoke (built --optimized: only the DEBUG arm is ever checked here): build-mode conditional compilation")
+        // smoke builds DEBUG → the DEBUG arm (1) is live
+        r->expectInt("WHEN Build IS DEBUG arm selected", .buildModePostureCode(), 1)
+    }
+
+
+    //
+    // Ported from smokes/whenIsTypeSmoke.
+    METHOD surf_I_H_vi_whenIsTypeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("whenIsTypeSmoke")
+        Classifier[int32] ci := CREATE Classifier[int32]()
+        Classifier[String] cs := CREATE Classifier[String]()
+        Classifier[float64] cf := CREATE Classifier[float64]()
+        r->expectInt("int32 takes the WHEN T IS int32 arm", ci->kind(), 1)
+        r->expectInt("String takes the WHEN T IS String arm", cs->kind(), 2)
+        r->expectInt("int32 is numeric and not a String", ci->numericNonString(), 1)
+        r->expectInt("String is not numeric", cs->numericNonString(), 0)
+        r->expectInt("int32's width tag", ci->widthTag(), 32)
+        r->expectInt("float64's width tag", cf->widthTag(), 640)
+        r->expectInt("String has no width tag", cs->widthTag(), 0)
+
+        // `WHEN T IS Inoperative` tests the kernel's GROUP Inoperative { opaque }.
+        // A GROUP is same-module for `IS` in V1 (E1105), so the test reaches it
+        // through the kernel's own use: Box.clone() takes the Inoperative arm for
+        // an `opaque` and the DUPLICATE arm for anything else.
+        r->beginSection("whenIsTypeSmoke: Box.clone() through WHEN T IS Inoperative")
+        Box[opaque] boxed := CREATE Box[opaque](opaque[int32]->wrap(45))
+        Box[opaque] boxedCopy := boxed->clone()
+        REFERENCE opaque inside =@ boxedCopy->value()
+        r->expectBool("an opaque Box clones through the Inoperative arm", inside->loaded(), TRUE)
+        Box[int32] plain := CREATE Box[int32](7)
+        Box[int32] plainCopy := plain->clone()
+        r->expectInt("an int32 Box clones through the DUPLICATE arm", plainCopy->valueClone(), 7)
+    }
+}

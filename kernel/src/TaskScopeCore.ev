@@ -1,0 +1,123 @@
+/*
+ TaskScopeCore.ev — the TaskScopeCore class, the live count and first failure behind a TaskScope.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The live-task count and the first failure behind one CONCURRENT block's TaskScope. The
+/// scope owns it, and every running task's TaskRun co-owns it, so it cannot be freed under a
+/// task that is still finishing.
+///
+/// One Lock guards the count and the failure; `done` is signalled when the count reaches 0.
+/// A failure is the UNSAFE.HANDLE of a captured panic. Only the first is kept: a sibling is
+/// never cancelled, so every task runs to completion and the scope raises the first failure
+/// after the join (I.L.i(b), D6(b)).
+SHARED INTERNAL CLASS TaskScopeCore IMPLEMENTS Shareable {
+
+    // Guards .live and .failure; .done waits on it.
+    PRIVATE Lock lock
+
+    // Signalled when .live reaches 0; wakes awaitAll.
+    PRIVATE ThreadCondition done
+
+    // Tasks counted by taskStarted and not yet by taskFinished.
+    PRIVATE int32 live
+
+    // The first failure's captured panic; EMPTY when none.
+    PRIVATE UNSAFE.HANDLE failure
+
+
+    /// Creates a core with no live task and no failure.
+    INIT() {
+        .live = 0
+        .failure = EMPTY
+        .lock := CREATE Lock()
+        .done := CREATE ThreadCondition(.lock)
+    }
+
+
+    CLEANUP {
+        // Nothing to do: TaskScope has taken or abandoned the failure before the last share drops.
+    }
+
+
+    /// Counts one more live task; TaskScope.spawn calls it before the task's thread starts.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD taskStarted() {
+        SYNCHRONIZED .lock {
+            .live = .live + 1
+        }
+    }
+
+
+    /// Counts one task finished, waking awaitAll when it was the last. A task's TaskRun calls
+    /// it as its last act on the task's captures.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD taskFinished() {
+        SYNCHRONIZED .lock {
+            .live = .live - 1
+            IF .live == 0 THEN {
+                .done->notifyAll()
+            }
+        }
+    }
+
+
+    /// Keeps panic as the scope's failure when it is the first.
+    ///
+    /// Returns: TRUE when panic is kept; FALSE when a failure is already held, and the caller
+    ///          releases panic.
+    /// Fails:   never.
+    MODIFY METHOD recordFailure(UNSAFE.HANDLE panic) RETURNS boolean {
+        SYNCHRONIZED .lock {
+            IF .failure IS VALID THEN {
+                RETURN (FALSE)
+            }
+            .failure = panic
+            RETURN (TRUE)
+        }
+    }
+
+
+    /// Waits until every counted task has finished. A join never raises, even while the
+    /// program is stopping: the scope's tasks hold references into the frame that is
+    /// joining them, so it must not unwind until they have all ended (gh #753). The tasks
+    /// themselves raise ProgramStop at their own waits, which is what ends them.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD awaitAll() {
+        SYNCHRONIZED .lock {
+            WHILE .live > 0 DO {
+                .done->waitThrough()
+            }
+        }
+    }
+
+
+    /// Moves the kept failure out, leaving none.
+    ///
+    /// Returns: the first failure's captured panic; EMPTY when no task failed.
+    /// Fails:   never.
+    MODIFY METHOD takeFailure() RETURNS UNSAFE.HANDLE {
+        SYNCHRONIZED .lock {
+            UNSAFE.HANDLE taken = .failure
+            .failure = EMPTY
+            RETURN (taken)
+        }
+    }
+
+
+    /// A short type tag for logs and debug output: "TaskScopeCore".
+    ///
+    /// Fails:   never.
+    METHOD shareableKind() RETURNS String {
+        RETURN ("TaskScopeCore")
+    }
+}

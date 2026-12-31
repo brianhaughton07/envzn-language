@@ -1,0 +1,30 @@
+// Holder.ev — a type the surf_I_I_v_d_moveLocalIntoField case uses, ported from smokes/a1_I_I_v_d_moveLocalIntoField.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Hosts the example from Constitution I.I.v(d) line 2467. `attach()` is MODIFY
+// because it writes a field; `.held` is class-typed so INIT must assign it on
+// every path (cheat sheet §Classes — "no silent EMPTY").
+MODULE surface
+
+CLASS Holder {
+    PRIVATE MoveLocalIntoFieldWidget held
+
+    INIT() {
+        .held := CREATE MoveLocalIntoFieldWidget(0)
+    }
+
+    // ── the example, verbatim ───────────────────────────────────────────────
+    MODIFY METHOD attach() RETURNS VOID {
+        MoveLocalIntoFieldWidget local := CREATE MoveLocalIntoFieldWidget(42)  // dies at method exit
+        // .held =@ local                    // ERROR E3040 — the field outlives this local
+        .held := local                     // OK — move the local INTO the instance's ownership instead
+    }
+    // ── end verbatim ────────────────────────────────────────────────────────
+
+    METHOD heldId() RETURNS int32 {
+        RETURN (.held->identifier())
+    }
+}

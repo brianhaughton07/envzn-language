@@ -1,0 +1,55 @@
+// diagnostics / foreignscalar / src/Main.ev — a FOREIGN_TYPE scalar, end to end.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A C typedef whose width is the platform's, named by its C type
+// (docs/specifications-drafted/foreign-scalar-type-design.md §6, L5). Its own module,
+// because it binds `poll`, `stat` and `write` with signatures of its own, and E2097
+// allows one Envzn signature per C symbol per module. It is the run that proves on
+// each machine, Darwin and glibc alike, that the platform's width is the one used.
+//
+// THE FILTER. `foreignscalar <clause>` runs the case only when its clause is inside
+// that clause, or contains it, as in surface's driver.
+//
+// DEPENDENCIES: evTest. Nothing else.
+
+MODULE foreignscalar
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF DiagnosticsOptions {
+    // TRUE when `outer` is `inner` or a clause that contains it, at a dot.
+    METHOD contains(REFERENCE String outer, REFERENCE String inner) RETURNS boolean {
+        IF inner->equals(outer) THEN { RETURN (TRUE) }
+        String withDot := ("$1.")->format(outer)
+        RETURN (inner->startsWith(withDot))
+    }
+
+    // Does this run include the clause class for `clause`?
+    METHOD runs(REFERENCE DiagnosticsOptions options, REFERENCE String clause) RETURNS boolean {
+        IF options.clause->isEmpty() THEN { RETURN (TRUE) }
+        IF contains(options.clause, clause) THEN { RETURN (TRUE) }
+        RETURN (contains(clause, options.clause))
+    }
+
+    METHOD start(REFERENCE DiagnosticsOptions options) RETURNS STATUS {
+        printline("diagnostics: level 3 (surface, foreignscalar)")
+        evTest::TestRunner r := CREATE()
+
+        IF runs(options, "I.I.viii") THEN {
+            SurfIIForeignScalar scalars := CREATE SurfIIForeignScalar()
+            scalars->surf_I_I_viii_pollCount(r)
+            scalars->surf_I_I_viii_statFields(r)
+            scalars->surf_I_I_viii_clock(r)
+            scalars->surf_I_I_viii_timeval(r)
+            scalars->surf_I_I_viii_termios(r)
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("diagnostics level 3 (foreignscalar) failed"))
+        }
+        printline("foreignscalar ok")
+        RETURN (SUCCESS)
+    }
+}

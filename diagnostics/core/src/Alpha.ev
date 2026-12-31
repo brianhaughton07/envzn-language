@@ -1,0 +1,15 @@
+// diagnostics / core / src/Alpha.ev — ported from smokes_archived/ctorPanicOrderSmoke/Alpha.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+CLASS Alpha {
+    int32 v
+    INIT(int32 x) {
+        IF x < 0 THEN { PANIC ZError("negative") }
+        .v = x
+    }
+    METHOD value() RETURNS int32 { RETURN (.v) }
+}

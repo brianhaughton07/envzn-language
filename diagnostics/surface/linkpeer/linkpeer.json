@@ -1,0 +1,6 @@
+{
+  "name": "linkpeer",
+  "version": "2.11.0+1a",
+  "target": "shared_library",
+  "dependencies": []
+}

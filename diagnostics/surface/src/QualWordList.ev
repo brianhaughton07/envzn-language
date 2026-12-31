@@ -1,0 +1,16 @@
+// diagnostics / surface / src/QualWordList.ev — a CONCRETE instantiation as the base, module-qualified (I.K.ii).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS QualWordList EXTENDS ENVZN::LinkedList[String] {
+    INIT() { }
+
+    OVERRIDE METHOD clone() RETURNS QualWordList {
+        QualWordList r := CREATE QualWordList()
+        RETURN (r)
+    }
+}

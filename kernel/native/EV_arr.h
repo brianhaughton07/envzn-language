@@ -148,6 +148,19 @@ int  ev_arr_copy_to_bytes(const EvArr* src, EvArr* dst, int64_t n,
    Panics:  out of memory only. */
 int  ev_arr_append_range_bytes(EvArr* dst, const EvArr* src, size_t esz, size_t ealign);
 
+/* Does:    appends the bytes of src's elements `off ..< off + n` to `dst`.
+   When:    appendRange(other, off, n) for a blittable element; grows on the
+            ordinary schedule.
+   Expects: dst, src: live arrays; they may be the same. off, n: any values
+            (checked against src's length). esz, ealign: the element's.
+   Returns: 0 done without growth, 1 grown, -1 refused.
+   Frees:   dst's old block when it moves.
+   Fails:   -1 for NULL, a window outside src, a length overflow, or past the
+            byte ceiling.
+   Panics:  out of memory only. */
+int  ev_arr_append_window_bytes(EvArr* dst, const EvArr* src, int64_t off, int64_t n,
+                                size_t esz, size_t ealign);
+
 /* Does:    removes slot `i`: slides the tail down one, zeroes the vacated last slot.
    When:    remove(i) after the caller has already released element `i`.
    Expects: a: a live array. i: any index (checked). esz: the element's.

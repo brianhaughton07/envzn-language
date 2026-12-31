@@ -1,0 +1,24 @@
+// AutoAddress.ev — a nested AUTO codec type (serde plan Phase 11, I.P).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS AutoAddress IMPLEMENTS Serializable, Reconstructable {
+    String city
+    int64 zip
+
+    INIT() {
+        .city = ""
+        .zip = 0
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+}

@@ -1,4 +1,4 @@
-// diagnostics / src/Tally.ev — the L1 harness: record a verdict, report a total.
+// Tally.ev — the L1 harness: record a verdict, report a total.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -8,19 +8,30 @@
 
 MODULE diagnostics
 
-// The whole harness. It is a class of its own because TaskStarter declares
-// `start()` NON-MUTATING, so Main cannot carry a running count in its own
-// fields. A local Tally sidesteps that without weakening anything: the tally
-// is owned by the call, not by the program.
+/// The whole harness: counts passed and failed cases and prints a total.
+///
+/// It is a class of its own because TaskStarter declares `start()`
+/// NON-MUTATING, so Main cannot carry a running count in its own fields. A
+/// local Tally sidesteps that without weakening anything: the tally is owned
+/// by the call, not by the program.
 CLASS Tally {
+    // Cases recorded as passing.
     INTERNAL int32 passed
+    // Cases recorded as failing.
     INTERNAL int32 failed
 
+    /// Creates a tally with no cases recorded.
+    ///
+    /// Fails:   never.
     INIT() {
         .passed = 0
         .failed = 0
     }
 
+    /// Records one case's verdict; a failing case also prints "  FAIL  <name>".
+    ///
+    /// Cost:    O(1), plus the print on failure.
+    /// Fails:   PANIC MathError when a count overflows int32.
     MODIFY METHOD record(REFERENCE String name, boolean ok) {
         IF ok THEN {
             .passed = .passed + 1
@@ -31,6 +42,10 @@ CLASS Tally {
         }
     }
 
+    /// Prints the passed and failed counts.
+    ///
+    /// Returns: TRUE when no case failed.
+    /// Fails:   never.
     METHOD report() RETURNS boolean {
         printline(("  $1 passed, $2 failed")->format(.passed, .failed))
         RETURN (.failed == 0)

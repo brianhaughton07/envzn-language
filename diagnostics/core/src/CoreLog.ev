@@ -1,0 +1,33 @@
+// diagnostics / core / src/CoreLog.ev — the sink a CLEANUP writes to.
+//
+// A SHARED CLASS monitor, as in level 1: a plain REFERENCE field is EMPTY
+// inside CLEANUP (E2076), so the one field form that survives teardown is a
+// SHARED MUTABLE REFERENCE to a monitor (I.I.(c)). Each note shifts the log a
+// decimal place and adds its id, so the value records both how many objects
+// ended and in what order.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+SHARED CLASS CoreLog IMPLEMENTS Shareable {
+    PRIVATE int32 log
+
+    INIT() {
+        .log = 0
+    }
+
+    MODIFY METHOD note(int32 id) {
+        .log = .log * 10 + id
+    }
+
+    METHOD shareableKind() RETURNS String {
+        RETURN ("CoreLog")
+    }
+
+    METHOD value() RETURNS int32 {
+        RETURN (.log)
+    }
+}

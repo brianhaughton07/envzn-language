@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0602] toolchain:setup-failed: toolchain set-up failed
+  in tc/epm/build-config.json
+  'python3 <case>/tc/epm/tools/evbuild.py config --json' exited 1: evbuild: cxx '/opt/llvm-missing/bin/clang++' does not exist (build-config.json "toolchains")
+
+  Example:    epm build  (build-config.json names a clang that is not installed)
+  Corrected:  fix what the detail names, then run epm build again
+  See: epm/CLAUDE.md §`tools/` — Python helpers other parts of the tree call

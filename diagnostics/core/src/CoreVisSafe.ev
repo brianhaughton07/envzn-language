@@ -1,0 +1,13 @@
+// CoreVisSafe.ev — the subclass in the I.K.iii visibility case: it may reach its
+// parent's PROTECTED members, never its PRIVATE ones (E6009 / E6088, battery).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+CLASS CoreVisSafe EXTENDS CoreVisVault {
+    INIT(int64 s) { SUPER(s) }
+
+    METHOD inherited() RETURNS int64 { RETURN (.family() + .shared) }
+}

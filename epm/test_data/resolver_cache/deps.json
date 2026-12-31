@@ -1,0 +1,9 @@
+{
+  "_comment": "Cache lookup fixture. A remote dependency is installed to cache/<name>@<tag>, the tag being the concrete one the range resolved to. foo (^1.0.0, no lock entry): the highest cached tag in range, v1.2.0, not v2.0.0. baz (^1.0.0, locked to v1.1.0 in base/epm.lock): the locked tag, not the newer v1.3.0. qux (^1.0.0, a tag with no leading v): 1.0.0. gone (^1.0.0, nothing cached): not found.",
+  "dependencies": [
+    { "name": "foo",  "version": "^1.0.0", "git": "https://github.com/example/foo" },
+    { "name": "baz",  "version": "^1.0.0", "git": "https://github.com/example/baz" },
+    { "name": "qux",  "version": "^1.0.0", "git": "https://github.com/example/qux" },
+    { "name": "gone", "version": "^1.0.0", "git": "https://github.com/example/gone" }
+  ]
+}

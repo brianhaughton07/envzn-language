@@ -247,8 +247,10 @@ class ResolvedType:
     symbol: str | None = field(default=None, compare=False)
     # `backing` — the kernel value class a value-class-backed primitive is laid
     # out as: `TypeId("Number", module="ENVZN")` on `number`, `Complex` on
-    # `complex`, `Decimal128` on `decimal128`. None everywhere else (translate
-    # request primitive_backing, ask 2).
+    # `complex`, `Decimal128` on `decimal128` (translate request primitive_backing,
+    # ask 2). On a runtime-extent N-D array (NDARRAY), the `NativeNdArray[<elem>]`
+    # instance it is (translate request derived_e2_nd_instance); see _nd_instance.
+    # None everywhere else.
     backing: TypeId | None = field(default=None, compare=False)
 
     # ── two-axis blittability STAMP (see evir/blittability.py) ───────────────
@@ -283,8 +285,9 @@ class ResolvedType:
         Returns: nothing.
         Mutates: self.symbol: the type symbol (common/method_symbol.type_symbol) for a declared
                  CLASS, VALUE_CLASS, STRUCT, INTERFACE or ENUM, else None. self.backing: the kernel
-                 value class (`TypeId(name, module="ENVZN")`) for a value-class-backed primitive,
-                 else None. Both are written through the frozen wall with `object.__setattr__`.
+                 value class (`TypeId(name, module="ENVZN")`) for a value-class-backed primitive;
+                 the `NativeNdArray[<elem>]` instance for a runtime-extent N-D array
+                 (translate/REQUEST_derived_e2_nd_instance.md); else None. Both are written through the frozen wall with `object.__setattr__`.
         Fails:   never.
         Errors:  never.
         """
@@ -300,6 +303,8 @@ class ResolvedType:
             backing_name = primitives.backing_class(self.decl.name)
             if backing_name is not None:
                 backing = TypeId(backing_name, None, KERNEL_MODULE)
+        elif self.kind is TypeKind.NDARRAY and self.args:
+            backing = _nd_instance(self.args[0])
         object.__setattr__(self, "symbol", symbol)
         object.__setattr__(self, "backing", backing)
 
@@ -417,6 +422,34 @@ BOOLEAN = prim("boolean")
 CHAR32 = prim("char32")
 VOID = ResolvedType(TypeKind.VOID, TypeId("void", None, LANGUAGE_MODULE))
 STATUS = ResolvedType(TypeKind.STATUS, TypeId("STATUS", None, LANGUAGE_MODULE))
+
+
+def _nd_instance(elem: ResolvedType) -> TypeId:
+    """Does:    names the kernel instance a runtime-extent N-D array of `elem` is:
+             `ENVZN:NativeNdArray[<elem symbol>]`, as the instance class's own TypeId.
+    When:    ResolvedType.__post_init__, for each NDARRAY.
+    Expects: elem: the element's ResolvedType.
+    Returns: the instance's TypeId: `name` is the instance's symbol, which names it in every
+             module (symbol coalescing puts the template's home, the kernel, in it); `module` is
+             the kernel. A module that instantiates it for itself holds the class under its own
+             module, so a reader joins on `name`. An `UNSAFE` handle element is named whole
+             (`UNSAFE.HANDLE`), as the analyzer names the instance.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from type_symbol propagates.
+    """
+    from compiler.common import primitives
+    from compiler.common.method_symbol import type_symbol
+
+    name = getattr(elem.decl, "name", "") or ""
+    inner = type_symbol(elem)
+    if (
+        elem.kind is TypeKind.PRIMITIVE
+        and name in primitives.UNSAFE_PRIMITIVE_TYPES
+        and Adjective.UNSAFE in elem.adjectives
+    ):
+        inner = f"UNSAFE.{name}"
+    return TypeId(f"{KERNEL_MODULE}:NativeNdArray[{inner}]", None, KERNEL_MODULE)
 
 
 def array_of(elem: ResolvedType) -> ResolvedType:

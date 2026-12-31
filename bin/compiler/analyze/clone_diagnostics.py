@@ -33,6 +33,10 @@
 #   Cloneable set. Built-in `String->clone()` is exempt. Receivers whose
 #   type can't be statically resolved are skipped (MVP scope).
 #
+#   `_validate_clone_call_sites` raises E6058 (a copy of a class that is
+#   not Cloneable; situations "duplicate" and "field-return") and E3055 (a
+#   DUPLICATE of an `opaque`, which is move-only, I.D.v (c)).
+#
 #   `_CLONEABLE_BUILTINS` is the implicit floor — every active primitive
 #   plus STATUS — and is re-exported for `analyze/driver.py`'s
 #   `populate_cloneable` pass. `_COLLECTION_CLASSES` is the
@@ -89,7 +93,15 @@ from compiler.analyze.support import (
     _iter_method_calls,
     _iter_vardecls,
 )
-from compiler.common.ast_nodes import VarRef, FieldAccess, SelfRef, DuplicateExpr
+from compiler.common.ast_nodes import (
+    VarRef,
+    FieldAccess,
+    SelfRef,
+    DuplicateExpr,
+    LambdaExpr,
+    MethodDecl,
+    ReturnStmt,
+)
 from compiler.common.supertype_edges import interface_names
 from compiler.analyze.acceptance.proof import proven_type
 from compiler.common import template_names
@@ -552,7 +564,12 @@ def _validate_clone_call_sites(
              pass. A DUPLICATE in a template instance's body is not refused by its
              resolved type: the call that reaches it is that rule's to judge.
     Errors:  E6058, fatal, so the build fails, in the class's own file; a DUPLICATE reports
-             with situation "duplicate". With no CES engine, a ValueError.
+             with situation "duplicate", and a by-value `RETURN (.field)` of an owning class
+             with situation "field-return". E3055, fatal, for a DUPLICATE whose operand is
+             an `opaque` (Constitution I.D.v (c): move-only, `clone()` its only copy), in
+             code the module wrote; a DUPLICATE of a type parameter that may be `opaque` is
+             E2178's, at the template's definition (qualifier_licence). With no CES engine,
+             a ValueError.
 
     Every executable body is walked off the node index: METHOD, INIT,
     CONVERSIONS operator and CLEANUP — the list this replaced stopped at INIT + METHOD, and
@@ -627,6 +644,26 @@ def _validate_clone_call_sites(
         # lowers to `_ev_duplicate`, which calls `->clone()` on an owning handle.
         # Same receiver resolution, same exemptions, same code.
         for dup in _iter_duplicates(mbody):
+            # `opaque` is move-only (I.D.v (c)): clone() is its only copy, so a
+            # DUPLICATE of one is refused, not lowered as a bit copy that leaves
+            # two owners of one box. In a template instance's body the DUPLICATE
+            # is the generic body's, which E2178 judges at the definition.
+            if _duplicates_opaque(program, dup.value) and not template_names.is_instance_name(
+                c.name
+            ):
+                if ces._ces:
+                    ces._ces.report_fatal(
+                        3055,
+                        getattr(c, "source_file", "") or src,
+                        getattr(dup, "line", 0) or 0,
+                        getattr(dup, "col", 0) or 0,
+                        at=dup,
+                    )
+                raise ValueError(
+                    f"class '{c.name}' / {mname}: `DUPLICATE` of an `opaque`, which is "
+                    f"move-only; use `->clone()`, the only copy of an opaque. "
+                    f"See ENVZN_CONSTITUTION.md §I.D.v."
+                )
             # any operand, by its resolved type — an element, a chained
             # field, a call's result, a dependency's class.
             verdict = _duplicate_verdict(program, dup.value, cloneable_classes, primitive_cloners)
@@ -671,6 +708,84 @@ def _validate_clone_call_sites(
                 f"METHOD clone() {{ }}), or move the value instead of copying it. "
                 f"See ENVZN_CONSTITUTION.md §Cloneable Interface."
             )
+        # `RETURN (.field)` from a method that returns the field's class by value
+        # leaves the field where it is and hands back a copy of it. That copy is a
+        # deep copy like DUPLICATE's, so it needs the class's clone(); a class
+        # without one had no copy the language could name, and the C++ backend
+        # quietly used the copy constructor C++ writes for itself, which LLVM does
+        # not have (translate/REQUEST_synthesized_clone, item 2). It is refused,
+        # under the same code and by the same verdict as DUPLICATE: the language
+        # never inserts a copy the class does not declare (I.G(d)).
+        if not _returns_by_value(owner) or template_names.is_instance_name(c.name):
+            continue
+        for ret in _iter_returns(mbody):
+            v = ret.expr
+            if not (isinstance(v, FieldAccess) and isinstance(v.obj, SelfRef)):
+                continue
+            if _duplicate_verdict(program, v, cloneable_classes, primitive_cloners) is not False:
+                continue
+            type_name = _named(proven_type(program, v)).name
+            if ces._ces:
+                ces._ces.report_fatal(
+                    6058,
+                    getattr(c, "source_file", "") or src,
+                    getattr(ret, "line", 0) or 0,
+                    0,
+                    at=ret,
+                    situation="field-return",
+                )
+            raise ValueError(
+                f"class '{c.name}' / {mname}: `RETURN (.{v.field})` copies a "
+                f"`{type_name}`, which does not implement Cloneable. Add IMPLEMENTS "
+                f"Cloneable to `{type_name}` (plus AUTO METHOD clone() {{ }}), return "
+                f"a REFERENCE to the field, or move it out with `:=`. "
+                f"See ENVZN_CONSTITUTION.md §Cloneable Interface."
+            )
+
+
+def _returns_by_value(owner) -> bool:
+    """Does:    tests whether an executable body is a METHOD that returns one value by value.
+    When:    _validate_clone_call_sites, before judging its `RETURN (.field)` statements.
+    Expects: owner: the body's owner (a MethodDecl, an InitDecl, a CLEANUP, an operator).
+    Returns: True for a MethodDecl whose single return is neither a REFERENCE nor a pipe-XOR
+             or multi-value shape; False for anything else.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if not isinstance(owner, MethodDecl):
+        return False
+    rt = owner.return_type
+    return not (
+        rt is None
+        or owner.returns_is_reference
+        or owner.returns_is_mutable_reference
+        or getattr(rt, "is_reference", False)
+        or owner.return_is_pipe
+        or owner.extra_returns
+    )
+
+
+def _iter_returns(obj):
+    """Does:    yields every ReturnStmt of a body, leaving out a lambda's own returns.
+    When:    _validate_clone_call_sites, once per method body that returns by value.
+    Expects: obj: any AST value: a node, a list, a scalar or None.
+    Returns: a generator of ReturnStmts in source order; none from inside a LambdaExpr, whose
+             RETURN answers the lambda, not the method.
+    Mutates: nothing.
+    Fails:   yields nothing for a scalar or None.
+    Errors:  never.
+    """
+    if isinstance(obj, ReturnStmt):
+        yield obj
+    if isinstance(obj, (str, int, float, bool, LambdaExpr)) or obj is None:
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_returns(item)
+    elif is_dataclass(obj):
+        for f in dc_fields(obj):
+            yield from _iter_returns(getattr(obj, f.name))
 
 
 _NOT_CLONEABLE = object()
@@ -737,7 +852,8 @@ def _copy_verdict(program, resolved, cloneable_classes, primitive_cloners):
     When:    _duplicate_verdict, and itself for an array's element.
     Expects: program: the Program, for its symbol tables. resolved: a proven ResolvedType.
              cloneable_classes, primitive_cloners: as for _duplicate_verdict.
-    Returns: True for a primitive, enum, STRUCT or VALUE CLASS; for an array whose element is
+    Returns: None for `opaque`, which has no DUPLICATE (E3055 refuses one directly). True
+             for any other primitive, an enum, STRUCT or VALUE CLASS; for an array whose element is
              True; for an interface that is or EXTENDS Cloneable (I.K.iv(c)); for an
              always-present container, a Cloneable class or a primitive cloner; and for a
              class the tables mark VALUE. False for any other class the tables find. None for
@@ -747,11 +863,15 @@ def _copy_verdict(program, resolved, cloneable_classes, primitive_cloners):
     Fails:   returns None as above.
     Errors:  never.
     """
-    from compiler.common.resolved_type import TypeKind
+    from compiler.common.resolved_type import TypeKind, is_move_only_value
 
     if resolved.kind in (TypeKind.ARRAY, TypeKind.FIXED_ARRAY) and resolved.args:
         element = _copy_verdict(program, resolved.args[0], cloneable_classes, primitive_cloners)
         return True if element is True else None
+    if is_move_only_value(resolved):
+        # `opaque` has no DUPLICATE (I.D.v (c)): E3055 refuses one directly, and an
+        # array of them is not this rule's to prove.
+        return None
     if resolved.kind in (TypeKind.PRIMITIVE, TypeKind.ENUM, TypeKind.STRUCT, TypeKind.VALUE_CLASS):
         return True
     if resolved.kind is TypeKind.INTERFACE and resolved.decl is not None:
@@ -797,6 +917,22 @@ def _interface_is_cloneable(program, decl) -> bool:
     ancestors = build_type_hierarchy(tables).interface_ancestors(key)
     names = {key[0]} | {ancestor[0] for ancestor in ancestors}
     return any(name.rsplit(":", 1)[-1].split("[", 1)[0] == "Cloneable" for name in names)
+
+
+def _duplicates_opaque(program, value) -> bool:
+    """Does:    tests whether a DUPLICATE's operand is an `opaque`, by its resolved type.
+    When:    _validate_clone_call_sites, before judging each DUPLICATE (E3055).
+    Expects: program: the Program. value: the DUPLICATE's operand.
+    Returns: True when the operand's proven type, or the referent of a REFERENCE to it, is a
+             move-only primitive (`opaque`, I.D.v (c)); False otherwise, an unproven type,
+             an array of opaque and a type parameter included (E2178 judges T).
+    Mutates: nothing.
+    Fails:   returns False as above.
+    Errors:  never.
+    """
+    from compiler.common.resolved_type import is_move_only_value
+
+    return is_move_only_value(_strip(proven_type(program, value)))
 
 
 def _vouch_duplicate(program, dup) -> None:

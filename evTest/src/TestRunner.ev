@@ -6,47 +6,69 @@
 //
 // evTest is the standardized test harness. It counts passes/failures, sections
 // output, runs value-based `expect*` checks, and prints a summary — the
-// counting / sectioning / reporting layer that `ASSERT` (Constitution §27)
+// counting / sectioning / reporting layer that `ASSERT`
 // deliberately does NOT provide (ASSERT only writes stderr and continues). A
 // test class takes a `TestRunner runner`, calls `expect*` per probe, and the
 // entry point prints its `ok` line only when `anyFailures()` is FALSE.
 //
-// Pure Envzn, zero dependencies. Supersedes the per-smoke copied TestRunner
-// (the ~9 in-tree copies are migrated to import this module as a later step).
+// Pure Envzn, zero dependencies.
 
 MODULE evTest
 
+/// Counts passing and failing checks, prints one line per check, and prints
+/// a summary at the end. A test passes it around and calls `expect*` per probe.
 CLASS TestRunner {
+    // Checks that passed so far.
     INTERNAL int32 passed
+    // Checks that failed so far.
     INTERNAL int32 failed
+    // The name given to the latest beginSection.
     INTERNAL String currentSection
 
+    /// Creates a runner with no checks counted and no section.
+    ///
+    /// Fails:   never.
     INIT() {
         .passed = 0
         .failed = 0
         .currentSection = ""
     }
 
+    /// Starts a named section: records name and prints a `--- name ---` line.
+    ///
+    /// Cost:    O(length of name).
+    /// Fails:   never.
     MODIFY METHOD beginSection(REFERENCE String name) {
         .currentSection := name->clone()
         printline(("\n--- $1 ---")->format(name))
     }
 
+    /// Counts one passing check and prints `PASS label`.
+    ///
+    /// Fails:   PANIC MathError when the pass count overflows int32.
     MODIFY METHOD pass(REFERENCE String label) {
         .passed = .passed + 1
         printline(("  PASS $1")->format(label))
     }
 
+    /// Counts one failing check and prints `FAIL label: detail`.
+    ///
+    /// Fails:   PANIC MathError when the fail count overflows int32.
     MODIFY METHOD fail(REFERENCE String label, REFERENCE String detail) {
         .failed = .failed + 1
         printline(("  FAIL $1$: $2")->format(label, detail))
     }
 
+    /// Passes when actual equals expected; otherwise fails with both values.
+    ///
     /// Widened to int64 on 2026-08-24. `expectInt` and `expectInt64` had
     /// BYTE-IDENTICAL bodies and existed only because the two widths could not
     /// share a signature. With `.length` / `.size()` returning int64 the narrow
     /// form could no longer take the values tests actually compare, and an int32
     /// argument widens into this one implicitly — so one method serves both.
+    ///
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectInt(REFERENCE String label, int64 actual, int64 expected) {
         IF actual == expected THEN {
             pass(label)
@@ -57,6 +79,10 @@ CLASS TestRunner {
         }
     }
 
+    /// Passes when actual equals expected; otherwise fails with both values.
+    ///
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectBool(REFERENCE String label, boolean actual, boolean expected) {
         IF actual == expected THEN {
             pass(label)
@@ -67,6 +93,12 @@ CLASS TestRunner {
         }
     }
 
+    /// Passes when actual has the same text as expected; otherwise fails with
+    /// both strings quoted.
+    ///
+    /// Cost:    O(n), n the length of the shorter string.
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectString(REFERENCE String label, REFERENCE String actual, REFERENCE String expected) {
         IF actual->equals(expected) THEN {
             pass(label)
@@ -76,6 +108,10 @@ CLASS TestRunner {
         }
     }
 
+    /// Passes when s is SUCCESS.
+    ///
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectStatusSuccess(REFERENCE String label, STATUS s) {
         IF s IS SUCCESS THEN {
             pass(label)
@@ -85,6 +121,10 @@ CLASS TestRunner {
         }
     }
 
+    /// Passes when s is FAILURE.
+    ///
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectStatusFailure(REFERENCE String label, STATUS s) {
         IF s IS FAILURE THEN {
             pass(label)
@@ -94,6 +134,10 @@ CLASS TestRunner {
         }
     }
 
+    /// Passes when s is PARTIAL_SUCCESS.
+    ///
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectStatusPartial(REFERENCE String label, STATUS s) {
         IF s IS PARTIAL_SUCCESS THEN {
             pass(label)
@@ -103,6 +147,11 @@ CLASS TestRunner {
         }
     }
 
+    /// Passes when actual is within tolerance of expected (inclusive).
+    ///
+    /// Expects: tolerance >= 0; a negative tolerance makes every check fail.
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectFloat(REFERENCE String label, float64 actual, float64 expected, float64 tolerance) {
         float64 diff = actual - expected
         IF diff < 0.0 THEN {
@@ -119,10 +168,14 @@ CLASS TestRunner {
         }
     }
 
-    // Presence assertion for a possibly-EMPTY class-typed value. Envzn has no
-    // method-level generics and no universal class base, so this cannot accept
-    // an arbitrary handle directly; the caller passes the result of the
-    // `IS VALID` test — `r->expectValid("badge", badge IS VALID)`.
+    /// Passes when present is TRUE: a presence check for a possibly-EMPTY value.
+    ///
+    /// Envzn has no method-level generics and no universal class base, so this
+    /// cannot accept an arbitrary handle directly; the caller passes the result
+    /// of the `IS VALID` test — `r->expectValid("badge", badge IS VALID)`.
+    ///
+    /// Fails:   never for a mismatch, which is counted, not raised; PANIC
+    ///          MathError as pass and fail when a count overflows int32.
     MODIFY METHOD expectValid(REFERENCE String label, boolean present) {
         IF present THEN {
             pass(label)
@@ -132,6 +185,9 @@ CLASS TestRunner {
         }
     }
 
+    /// Prints the totals line: passed, failed and their sum.
+    ///
+    /// Fails:   PANIC MathError when passed + failed overflows int32.
     METHOD summary() {
         int32 total = .passed + .failed
         printline(("\n=== $1 passed, $2 failed (total $3) ===")->format(
@@ -140,6 +196,9 @@ CLASS TestRunner {
             total INTO String))
     }
 
+    /// Whether any check has failed.
+    ///
+    /// Fails:   never.
     METHOD anyFailures() RETURNS boolean {
         RETURN (.failed > 0)
     }

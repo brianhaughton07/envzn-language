@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0717] package:tool-failed: a macOS developer tool failed
+  in hi/dist/hi-1.0.0-aarch64-apple-darwin/bin/hi
+  strip exited 3: strip: stand-in failure on <case>/hi/dist/hi-1.0.0-aarch64-apple-darwin/bin/hi
+
+  Example:    epm package  (the developer tools are missing)
+  Corrected:  xcode-select --install && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.4 Steps

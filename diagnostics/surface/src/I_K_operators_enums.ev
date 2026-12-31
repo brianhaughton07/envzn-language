@@ -1,0 +1,213 @@
+// diagnostics / surface / src/I_K_operators_enums.ev — Section I.K parts iv, vii and viii: operator interfaces, Cloneable, enums and nested types.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIKOperators {
+    INIT() { }
+
+    // autoCloneFinalSmoke — Bug #148 regression.
+    //
+    // The regression value is primarily that this COMPILES with inlining on
+    // (run_smokes default): a FINAL Cloneable class's AUTO clone() must not be
+    // inlined (its AST body is empty). The runtime checks confirm the
+    // out-of-line synthesized clone() actually deep-copies the fields.
+    //
+    // Ported from smokes/autoCloneFinalSmoke.
+    METHOD surf_I_K_iv_autoCloneFinalSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("autoCloneFinalSmoke: AUTO clone() on a FINAL class is not inlined (Bug #148)")
+
+        Val vi := CREATE Val(42)
+        Val ci := vi->clone()
+        r->expectInt("int payload cloned", ci->getI(), 42)
+
+        Val vs := CREATE Val("hi")
+        Val cs := vs->clone()
+        r->expectBool("kind cloned (K_STR)", cs->getKind() == Kind.K_STR, TRUE)
+    }
+
+
+    //
+    // Ported from smokes/autoCloneUnsetFieldSmoke.
+    METHOD surf_I_K_iv_autoCloneUnsetFieldSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("autoCloneUnsetFieldSmoke: AUTO clone() over a String field an INIT leaves unset (Bug #154 / #293)")
+
+        // Unset path: INIT(int64) leaves .s EMPTY. clone() must NOT segfault.
+        AutoCloneUnsetFieldVal vUnset := CREATE AutoCloneUnsetFieldVal(42)
+        AutoCloneUnsetFieldVal cUnset := vUnset->clone()
+        r->expectInt("unset clone preserves int", cUnset->getI(), 42)
+        r->expectBool("unset clone kind", cUnset->getKind() == Kind.K_INT, TRUE)
+        // Bug #293: an unset String field is "" (present), NOT EMPTY — the read
+        // materialises it lazily, so clone() copies "" instead of crashing.
+        r->expectBool("unset String field is \"\" (never EMPTY)", cUnset->isSEmpty(), TRUE)
+        r->expectString("unset String field clones as \"\"", cUnset->getS(), "")
+
+        // Set path: the guard's present-branch still deep-copies the String.
+        AutoCloneUnsetFieldVal vSet := CREATE AutoCloneUnsetFieldVal("hello")
+        AutoCloneUnsetFieldVal cSet := vSet->clone()
+        r->expectBool("set clone kind", cSet->getKind() == Kind.K_STR, TRUE)
+        r->expectBool("set String field survives the clone", cSet->isSEmpty(), FALSE)
+        r->expectString("set String field deep-copies", cSet->getS(), "hello")
+    }
+
+    // classOperatorSmoke — class arithmetic operator overloading (+ - * /).
+    //
+    // Ported from smokes/classOperatorSmoke.
+    METHOD surf_I_K_iv_classOperatorSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("classOperatorSmoke: class operator + - * /")
+        Scalar a := CREATE(12.0)
+        Scalar b := CREATE(4.0)
+        Scalar sum := a + b
+        Scalar dif := a - b
+        Scalar prod := a * b
+        Scalar quot := a / b
+        r->expectFloat("a + b", sum->val(), 16.0, 0.0)
+        r->expectFloat("a - b", dif->val(), 8.0, 0.0)
+        r->expectFloat("a * b", prod->val(), 48.0, 0.0)
+        r->expectFloat("a / b", quot->val(), 3.0, 0.0)
+    }
+
+    // classOrdering — `operator <` on a handle (non-VALUE) class, with the other
+    // three orderings derived from it (gh #399: these compared the C++ handles).
+    METHOD surf_I_K_iv_classOrderingSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("classOrdering: operator < on a handle class, > <= >= derived")
+        Scalar a := CREATE(1.0)
+        Scalar b := CREATE(2.0)
+        Scalar c := CREATE(2.0)
+        r->expectBool("a < b", a < b, TRUE)
+        r->expectBool("b < a", b < a, FALSE)
+        r->expectBool("b > a", b > a, TRUE)
+        r->expectBool("a > b", a > b, FALSE)
+        r->expectBool("b <= c (equal)", b <= c, TRUE)
+        r->expectBool("b <= a", b <= a, FALSE)
+        r->expectBool("b >= c (equal)", b >= c, TRUE)
+        r->expectBool("a >= b", a >= b, FALSE)
+        // The operand is read, not consumed: both are still live.
+        r->expectFloat("a still readable", a->val(), 1.0, 0.0)
+        r->expectFloat("b still readable", b->val(), 2.0, 0.0)
+    }
+
+
+    //
+    // Ported from smokes/cloneableIfaceArraySmoke.
+    METHOD surf_I_K_iv_cloneableIfaceArraySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("cloneableIfaceArraySmoke: single-object clone through a Cloneable-extending interface")
+        CloneableIfaceArraySquare sq := CREATE CloneableIfaceArraySquare(5)
+        CloneableIfaceArrayShape s := sq->clone()
+        r->expectInt("cloned single element via interface clone()", s->sides(), 5)
+
+        r->beginSection("cloneableIfaceArraySmoke: Array[interface] clone-adoption")
+        Array[CloneableIfaceArrayShape] shapes := CREATE Array[CloneableIfaceArrayShape]()
+        shapes->append(sq)
+        shapes->append(CREATE CloneableIfaceArraySquare(3))
+        Array[CloneableIfaceArrayShape] copy := shapes->clone()
+        r->expectInt("cloned array length preserved", copy->size(), 2)
+        r->expectInt("cloned array element 0 deep-copied", copy[0]->sides(), 5)
+        r->expectInt("cloned array element 1 deep-copied", copy[1]->sides(), 3)
+    }
+
+    // cloneInheritanceSmoke — verifies that with Phase 3 the
+    // AUTO-synthesised clone() copies inherited fields too. Sets species
+    // (from Animal) AND breed (from Dog), clones, checks both.
+    //
+    // Ported from smokes/cloneInheritanceSmoke.
+    METHOD surf_I_K_iv_cloneInheritanceSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("cloneInheritanceSmoke")
+        Dog rex := CREATE Dog()
+        rex->setSpecies("Canis familiaris")
+        rex->setBreed("Border Collie")
+
+        Dog twin := rex->clone()
+
+        // Both inherited and own fields should round-trip.
+        r->expectString("the inherited field survives the clone", twin->getSpecies(), "Canis familiaris")
+        r->expectString("the subclass's own field survives the clone", twin->getBreed(), "Border Collie")
+    }
+
+    // cloneSmoke — drives the AUTO clone() round-trip for a
+    // simple class (ClonePerson) and a class with a class-typed array field
+    // (Team). Verifies the deep copy preserves field values across both
+    // the primitive/String path and the class-array path.
+    //
+    // Ported from smokes/cloneSmoke.
+    METHOD surf_I_K_iv_cloneSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("cloneSmoke")
+        // Simple: clone a ClonePerson. Construct + setters (V1 single-INIT).
+        ClonePerson alice := CREATE ClonePerson()
+        alice->setName("Alice")
+        alice->setAge(30)
+        ClonePerson aliceCopy := alice->clone()
+        r->expectString("a cloned Person keeps its name", aliceCopy->getName(), "Alice")
+        r->expectInt("a cloned Person keeps its age", aliceCopy->getAge(), 30)
+
+        // Class-array: clone a Team with two members. addMember()
+        // exercises the self-method-call statement form (`.members->
+        // append(p)`), which now parses cleanly.
+        Team original := CREATE Team()
+        original->setName("Engineering")
+        ClonePerson bob := CREATE ClonePerson()
+        bob->setName("Bob")
+        bob->setAge(25)
+        original->addMember(bob)
+        ClonePerson carol := CREATE ClonePerson()
+        carol->setName("Carol")
+        carol->setAge(28)
+        original->addMember(carol)
+        Team teamCopy := original->clone()
+        r->expectInt("a cloned Team has both members", teamCopy->size(), 2)
+        r->expectString("member 0 is cloned", teamCopy->memberName(0), "Bob")
+        r->expectString("member 1 is cloned", teamCopy->memberName(1), "Carol")
+
+        // Phase 2 / GROUP Collectable — Stack[int32] field passes the
+        // cascade check; AUTO clone synthesizes a default copy of the
+        // underlying std::stack<int32>.
+        Counter ctr := CREATE Counter()
+        ctr->push(7)
+        Counter ctrCopy := ctr->clone()
+        r->expectInt("a cloned Stack field keeps its top", ctrCopy->getLatest(), 7)
+    }
+
+    // handCloneSmoke — drives the hand-written clone(). The
+    // Phase 1 call-site wrap returns a fresh `unique_ptr<HandCloneCounter>`;
+    // Phase 2 makes the body's `RETURN (result)` lower to
+    // `return result.release();` so clang accepts the raw-pointer
+    // return signature.
+    //
+    // Ported from smokes/handCloneSmoke.
+    METHOD surf_I_K_iv_handCloneSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("handCloneSmoke")
+        HandCloneCounter original := CREATE HandCloneCounter()
+        original->bump()
+        original->bump()
+        original->bump()
+
+        HandCloneCounter copied := original->clone()
+        copied->bump()
+
+        // original should still read 3; copy reads 4.
+        r->expectInt("the original is untouched by the copy's bump", original->value(), 3)
+        r->expectInt("the copy is independent of the original", copied->value(), 4)
+    }
+
+    // nestedTypeSmoke — driver for the PRIVATE nested ENUM /
+    // STRUCT smoke (2026-05-25 feature). Also exercises the four
+    // enum-value rules:
+    //   (a) all implicit         → 1, 2, 3
+    //   (b) first-only explicit  → cascade from there
+    //   (c) all explicit
+    //   (d) mixed implicit/explicit
+    //
+    // PRIVATE nested types stay invisible to external code; Codec
+    // (sibling file Codec.ev) self-tests them internally and reports a
+    // boolean. Main just calls selfTest() and prints ok/fail.
+    //
+    // Ported from smokes/nestedTypeSmoke.
+    METHOD surf_I_K_viii_nestedTypeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("nestedTypeSmoke")
+        Codec c := CREATE Codec()
+        r->expectBool("the PRIVATE nested ENUM works inside its class", c->selfTest(), TRUE)
+    }
+}

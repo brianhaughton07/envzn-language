@@ -1,11 +1,16 @@
-// DataSink.ev — the write side of the Strategy pair (DESIGN §7.2), the symmetric
-// mirror of DataSource: read lives on the source, write on the sink.
+// DataSink.ev — the write side of the Strategy pair, the mirror of DataSource.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
+//
+// The symmetric mirror of DataSource: read lives on the source, write on the sink.
 MODULE Data
 
+/// A destination a DataFrame can be written to, one implementer per format.
 INTERFACE DataSink {
+    /// Writes every row of f to the destination.
+    ///
+    /// Fails:   STATUS FAILURE when the destination cannot be written.
     METHOD write(REFERENCE DataFrame f) RETURNS STATUS
 }

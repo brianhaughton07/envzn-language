@@ -1,0 +1,112 @@
+// diagnostics / core / src/I_G_assignment.ev — Section I.G, statements and
+// assignment: '=' binds a value, ':=' binds ownership, '=@' binds a reference.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIG {
+    INIT() { }
+
+    // I.G(b)(c.i) — '=' copies a value: the two bindings are independent.
+    METHOD core_I_G_valueCopy(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G '=' copies a value")
+        int32 a = 5
+        int32 b = a
+        b = b + 1
+        r->expectInt("the source keeps its value", a, 5)
+        r->expectInt("the copy changed alone", b, 6)
+    }
+
+    // I.G(d) — ':=' from an owning field moves the object and leaves the field
+    // EMPTY.
+    METHOD core_I_G_moveFromField(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G(d) a move out of a field leaves it EMPTY")
+        CoreSlot slot := CREATE CoreSlot(11)
+        r->expectBool("the field holds an object", slot->holds(), TRUE)
+        IF slot->take() THEN {
+            CoreItem taken := $=
+            r->expectInt("the mover owns the object", taken->value(), 11)
+        }
+        ELSE {
+            r->fail("the mover owns the object", "take() found the field EMPTY")
+        }
+        r->expectBool("the field is EMPTY after the move", slot->holds(), FALSE)
+    }
+
+    // I.G(d) — ':=' from a local moves the object; the new owner sees it whole.
+    METHOD core_I_G_moveFromLocal(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G(d) a move from a local transfers the object")
+        CoreItem first := CREATE CoreItem(21)
+        CoreItem second := first
+        r->expectInt("the new owner holds the object", second->value(), 21)
+    }
+
+    // I.G(d) — a copy is explicit, and independent of its source.
+    METHOD core_I_G_explicitCopy(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G(d) DUPLICATE and clone() copy, never share")
+        CoreItem original := CREATE CoreItem(3)
+        CoreItem dup := DUPLICATE original
+        CoreItem cloned := original->clone()
+        dup->set(30)
+        cloned->set(300)
+        r->expectInt("the source is untouched", original->value(), 3)
+        r->expectInt("the DUPLICATE changed alone", dup->value(), 30)
+        r->expectInt("the clone changed alone", cloned->value(), 300)
+    }
+
+    // I.G(b)(c.ii) — '=@' binds a reference to a place: a write through a
+    // MUTABLE REFERENCE is seen by the owner.
+    METHOD core_I_G_referenceBind(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G '=@' binds a reference to the same object")
+        CoreItem owner := CREATE CoreItem(1)
+        {
+            MUTABLE REFERENCE CoreItem alias =@ owner
+            alias->set(99)
+        }
+        r->expectInt("the owner sees the write made through the reference", owner->value(), 99)
+    }
+
+    // I.G(e) — an anonymous block scopes its locals; RETURN inside one leaves
+    // the method.
+    METHOD blockReturn() RETURNS int32 {
+        {
+            int32 inner = 4
+            RETURN (inner)
+        }
+    }
+
+    METHOD core_I_G_anonymousBlock(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G(e) an anonymous block scopes, and RETURN leaves the method")
+        int32 outside = 1
+        {
+            int32 local = 10
+            outside = outside + local
+        }
+        r->expectInt("the block ran in order", outside, 11)
+        r->expectInt("RETURN inside a block returns from the method", blockReturn(), 4)
+    }
+
+    // Ported from smokes_archived/chainAssignSmoke (I.G).
+    METHOD core_I_G_chainAssignSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G chainAssignSmoke: assignment through a field chain")
+        Outer o := CREATE Outer()
+        o->bumpInner(5)
+        r->expectInt(".inner.v = .inner.v + 5 wrote through the chain", o->getValue(), 12)
+    }
+
+    // Ported from smokes_archived/referenceBindSmoke (I.G).
+    METHOD core_I_G_referenceBindSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.G referenceBindSmoke: positive: =@ reference-bind to a place")
+        int32[] arr
+        arr[0] = 30
+        arr[1] = 31
+        REFERENCE int32 re =@ arr[0]
+        r->expectInt("=@ to an array subscript", re, 30)
+        Cell c := CREATE Cell(7)
+        REFERENCE Cell rc =@ c
+        r->expectInt("=@ to a class instance", rc->peek(), 7)
+    }
+}

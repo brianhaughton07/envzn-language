@@ -451,6 +451,9 @@ class ForeignReturn(Enum):
     # the value is a `C.*` width
     CSTRING = auto()  # a `const char *` into a `String`; NULL -> ""; `freer` owns it
     CSTRING_ARRAY = auto()  # a NULL-terminated `const char **` into `String[]`; `freer` per item
+    # DEAD-CANDIDATE 2026-12-12 — never produced: a Dictionary return crosses as
+    # CSTRING_ARRAY and is built in ordinary EvIR (analyze/foreign_marshal.py,
+    # I.N(h.xi)). Kept declared until the deletion commit so the enum is unchanged.
     CSTRING_DICT = auto()  # a NULL-terminated key/value `const char **` into the Dictionary
     # class `IrForeignBind.marshal_impl` names; `freer` per item
     ELEMENT_REF = auto()  # a generic bind's `RETURNS [MUTABLE] REFERENCE T`: C's `void *`
@@ -903,6 +906,12 @@ class IrUnary(IrExpr):
     type: ResolvedType | None = None
     span: Span = Span()
     value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
+    # The analyzer PROVED this integer `++` / `--` cannot leave its type's range, so a
+    # backend may step without the overflow check (I.F.ii(a.iii) prove-or-check, the same
+    # verdict IrBinary.overflow_proven carries for `+ - *`). PRODUCER: analyze/loop_elision,
+    # for the step of a counted loop under `i < n` (`UnaryExpr.unchecked`), transcribed by
+    # build_ir. A real hashed field, not `transient`, for the reason IrBinary's is (#705).
+    overflow_proven: bool = False
 
 
 @dataclass(frozen=True)
@@ -1168,6 +1177,15 @@ class IrConvert(IrExpr):
     type: ResolvedType | None = None
     span: Span = Span()
     value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
+    # A compiler-assembled conversion INTO decimal128 (conv_fn DECIMAL_PARSE_FN) states
+    # what it is built from, so no backend derives it (translate/REQUEST_derived_e7_decimal_parse.md):
+    # the parts helper's symbol (it returns `(DecimalParts | STATUS)`), the symbol of the
+    # Decimal128 INIT the success value is built with, and the DecimalParts fields passed
+    # to it, in order. stamp_symbols sets the symbols, build_ir the fields; each stays
+    # None / () on every other conversion.
+    parts_symbol: str | None = None
+    init_symbol: str | None = None
+    parts_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1293,6 +1311,47 @@ class IrLambda(IrExpr):
     type: ResolvedType | None = None
     span: Span = Span()
     value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
+    # THE OUTLINED FUNCTION, STATED (translate/REQUEST_derived_e4_lambda_creation.md).
+    # A backend with no closures of its own writes a lambda as a function plus an
+    # environment, and needs all four facts; the C++ emitter reads none of them
+    # (`[&]` and `auto&&` let clang infer them), so its output does not move.
+    #
+    # `param_types`: one IrParam per name in `params`, in order, each typed as the
+    # LAMBDA parameter it is passed to invokes it (the receiving method's body, or the
+    # signature a dependency exported), after monomorphization, and each REFERENCE:
+    # the algorithm lends the lambda each value (I.F.v(c)). PRODUCER: build_ir
+    # (`_lower_LambdaExpr`), from the analyzer's `lambda_signatures`.
+    param_types: tuple["IrParam", ...] = ()
+    # The type the callee owes back, from the same signature. The analyzer admits a
+    # body only when its result is exactly this type (I.F.v(b.ii), E7032; a literal
+    # takes it), so nothing is converted: the outlined function returns what its
+    # caller invokes it with. An owed type the analyzer cannot read is E7030, so None
+    # only on a lambda no signature reached (a template's own, unlowered body).
+    return_type: ResolvedType | None = None
+    # Each binding the body reads from the enclosing frame, by reference, in the order
+    # the environment is laid out: first read first (pre-order over the body, `self`
+    # in its place), a nested lambda's captures from this frame included where it
+    # stands. PRODUCER: build_ir (`_lower_LambdaExpr`).
+    captures: tuple["IrCapture", ...] = ()
+    # The outlined function's symbol (II.D(c)): `<type>._lambda<n>(<params>)->(<returns>)`,
+    # `<type>` the enclosing type's symbol and `n` counted per concrete type in
+    # declaration order, pre-order, an outer lambda before the lambdas inside it.
+    # PRODUCER: build_ir/stamp_symbols.
+    symbol: str | None = None
+
+
+@dataclass(frozen=True)
+class IrCapture:
+    """One binding a lambda reads from its enclosing frame (IrLambda.captures), held by
+    reference: a V1 lambda cannot outlive the call it is passed to (I.F.v(c)), so the
+    enclosing frame outlives every read. `is_self` marks the enclosing object, reached
+    by a field read or a method call on it; its `name` is `self` and `binding` LOCAL is
+    unused."""
+
+    name: str
+    type: ResolvedType | None = None
+    binding: Binding = Binding.LOCAL
+    is_self: bool = False
 
 
 @dataclass(frozen=True)
@@ -1689,8 +1748,10 @@ class IrPipeWhile(IrStmt):
 @dataclass(frozen=True)
 class IrWhenImplements(IrStmt):
     """`if constexpr (std::is_base_of_v<Iface, T>) {…} else {…}`. Per instantiation
-    one arm is dead — `dead_arm` is advisory in V2 (constexpr discards it), and
-    load-bearing for monomorphization."""
+    one arm is dead. On a class type parameter the monomorphizer decides it and
+    splices the live arm into each instance, so no instance body carries this node
+    for one; a body that still does is either a template (emitted by no backend) or
+    a WHEN on a VALUE subject, whose decided arm is `live_arm`."""
 
     type_param: str
     # The type tested against: a declared type's TypeId — or, in a body still
@@ -1732,6 +1793,24 @@ class IrWhenImplements(IrStmt):
     # side is an INTERFACE (that narrow stays `dynamic_cast`).
     # PRODUCER: `build_ir/lower_stmt._when_class_lens`.
     class_lens: bool = False
+    # The narrow SUBJECT as a read, when it is a VALUE (`WHEN a IS LnD`, a local or a
+    # parameter), carrying its binding and type as every other read does: the object
+    # a runtime test inspects is reached through it (a class parameter, an interface
+    # pair's object word, a reference local's slot). None when the subject is a class
+    # type parameter, which names a type, not a value.
+    # PRODUCER: `build_ir/lower_stmt._lower_WhenImplementsStmt`.
+    subject: IrExpr | None = None
+    # A `static` WHEN on a VALUE subject whose test the compiler decides from the
+    # subject's static type (`WHEN x IS int32` with `int32 x`): "then" or "else", the
+    # arm that runs, `negated` already applied. None when the test is runtime, when
+    # the subject is a type parameter (the monomorphizer splices those), and when the
+    # test is not one of the type facts decided here (see `_when_live_arm`). Every
+    # static WHEN in a body a backend emits carries it: the analyzer refuses the other
+    # static tests on a value (E1104, E1105), and a non-primitive subject tested
+    # against a primitive or a built-in GROUP is decided too ("else" unless the group
+    # names its type). C++ still emits `if constexpr` and ignores it. PRODUCER:
+    # `build_ir/lower_stmt._when_live_arm`.
+    live_arm: str | None = None
 
 
 # ── loops (the 8-loop zoo + WHILE collapsed; form retains exact shape) ───────
@@ -1769,6 +1848,13 @@ class IrLoop(IrStmt):
     counter_type: ResolvedType | None = None
     iterable: IrExpr | None = None  # FOR_IN/FOR_EACH/LOOP_ITER
     iter_kind: ContainerKind | None = None  # FOR_IN: which iteration protocol
+    # FOR_IN over a class collection: the OWNED iterator `iterator()` builds, a temporary
+    # of the loop — its name (unique in the module) and type. drop_insertion drops it
+    # after the loop, ahead of every jump out of it, and in every pad inside it
+    # (translate/REQUEST_for_in_protocol.md). None for every other loop, and for a FOR_IN
+    # whose `iterator()` cannot be found (a generic body over a type parameter).
+    iter_temp: str | None = None
+    iter_type: ResolvedType | None = None
     label: str | None = None  # `LABEL <name>` on this loop
     index_var: str | None = None  # FOR_IN + `WITH INDEX i` (LOOP)
     # None for every plain FOR/IN — that is what
@@ -1801,12 +1887,18 @@ class MatchSubject(Enum):
 
 @dataclass(frozen=True)
 class IrMatchArm:
-    # one of: a bound type (GROUP/OPTIONAL/WEAK), a value pattern, or a condition
+    # one of: a bound type (GROUP/OPTIONAL/WEAK), a value pattern, or a condition.
+    # A STATUS arm with a bind carries both a pattern (its IrStatusLit) and a bind_type
+    # (`String`, the message the arm builds from the STATUS's bytes).
     bind_type: ResolvedType | None = None
     bind_name: str | None = None
     pattern: IrExpr | None = None  # VALUE form
     cond: IrExpr | None = None  # CONDITION form
     body: tuple[IrStmt, ...] = ()
+    # STATUS arm only: whether `body` READS `bind_name` (named anywhere in the body, a lambda's
+    # included), computed as IrRecover.bind_read is. A read binding is an owned String local of the
+    # arm: drop_insertion stands it in the arm's frame, so its drops are stated on every exit.
+    bind_read: bool = False
 
 
 @dataclass(frozen=True)
@@ -1829,6 +1921,10 @@ class IrRecover:
     # lowering that binds an unread name would fetch a payload that is not there.
     bind_read: bool = False
     span: Span = Span()  # the RECOVER clause — a catch pad's lines
+    # The binding's static type (`MathError` for `RECOVER (MathError e)`), set only when
+    # `bind_read`: the handler then owns the Error as a local, and drop_insertion drops it
+    # on every way out (translate/REQUEST_recover_binding_drop.md). None otherwise.
+    bind_type: ResolvedType | None = None
 
 
 @dataclass(frozen=True)
@@ -1868,11 +1964,16 @@ class IrReportUncaught(IrStmt):
     """The program entry's report of a failure nothing caught, on stderr. With
     `error` set: `text`, the Error's message, then a newline. Without: `text` alone
     (it carries its own newline). Built only inside the handlers of `IrMain` and
-    `IrThreadEntry`, so the wording is the compiler's, once, for every backend."""
+    `IrThreadEntry`, so the wording is the compiler's, once, for every backend.
+
+    `message` is the read of the Error's message field (`Error.msg`, a `char[]`) off `error`,
+    so no backend spells the field (translate/REQUEST_derived_e3_report_field.md). It is None
+    exactly when `error` is None."""
 
     text: str
     error: IrExpr | None = None
     span: Span = Span()
+    message: IrExpr | None = None
 
 
 @dataclass(frozen=True)
@@ -2084,7 +2185,9 @@ class IrDrop(IrStmt):
     # `_drop` for an owned heap object. None when it calls nothing — a borrow's
     # release, a native array (the substrate frees it), a value, a struct's storage
     # marker — and None with `drop_dispatch` for an INTERFACE value, whose teardown
-    # is its concrete class's, reached through its descriptor.
+    # is its concrete class's, reached through its descriptor. `drop_dispatch` is also
+    # set for a RECOVER's binding: a `RECOVER (Error e)` may hold a `MathError`, so its
+    # teardown goes through the object's tag, never the static type's `_drop`.
     drop_symbol: str | None = None
     drop_dispatch: bool = False
 
@@ -2153,6 +2256,18 @@ class IrCleanupPad:
     # The TRY also has a catch-all handler (`IrTry.catch_all`): no exception leaves
     # this row unhandled, so `on_no_match` is only reached by nothing.
     catch_all: bool = False
+    # THE FINALLY HALF. Set only on a row whose unwind stops at the BODY or a RECOVER
+    # body of a TRY that has a FINALLY: the `try_id` of that TRY, whose FINALLY body
+    # the unwind runs after `drops` — on a catching row, only when no clause matches
+    # (drops, test the clauses, no match: the FINALLY, then `then_pad`). A row inside
+    # the FINALLY body itself states neither: its own TRY does not re-run it. Under
+    # C++ the FINALLY is a scope guard and unwinding runs it; under LLVM only this
+    # row can say so.
+    finally_try_id: int | None = None
+    # Where the unwind goes after that FINALLY: the enclosing IrTry statement's own
+    # pad, or None to resume out of the function — the role `on_no_match` plays for a
+    # catch that does not match, and the same value on a catching row.
+    then_pad: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2179,7 +2294,14 @@ class IrMain:
       catch_all          { <IrReportUncaught "uncaught non-Envzn exception\n">  RETURN (1) }
 
     Drops and `cleanup_pads` are stamped like any body's. `takes_options` repeats
-    which shape the body has, so a reader of the entry need not look inside it."""
+    which shape the body has, so a reader of the entry need not look inside it.
+
+    A backend lowers the two reports as the program stop's recorded reason rather than
+    writing them, and a caught ProgramStop only begins stopping. After the IrTry, and so
+    after the entry object is dropped, main finishes the stop (graceful-exit design, P8):
+    when stopping, it waits for the kernel threads to the stop deadline, writes the first
+    reason once, with "(and <n> more)" when later failures were counted, and returns
+    its exit code; otherwise it returns the body's code."""
 
     entry: TypeId
     stack_bytes: int
@@ -2203,8 +2325,11 @@ class IrThreadEntry:
         RECOVER (Error e)  { <IrReportUncaught "uncaught Envzn error: " e> }
         catch_all          { <IrReportUncaught "uncaught non-Envzn exception\n"> }
 
-    after either report the process exits with `exit_code` (`main`'s 1): a panic that
-    escapes a thread's root is unrecoverable, and must not unwind into C."""
+    a panic that escapes a thread's root must not unwind into C, and no thread but main
+    ends the process (graceful-exit design, P2). So the report is RECORDED, not written:
+    the failure becomes the program stop's reason, with `exit_code` (`main`'s 1) as the
+    code main returns when it is the first, and the thread ends. A ProgramStop (a
+    consequence of a stop already begun) ends the thread with nothing recorded."""
 
     symbol: str
     param: str
@@ -2278,6 +2403,11 @@ class IrField:
     # spelling the preprocessor leaves alone.
     symbol: str | None = None  # a FOREIGN BIND constant's `_ev_fbc_<name>`
     span: Span = Span()
+    # An ALWAYS-PRESENT field (its type a member of the kernel's GROUP Text, I.E(e.i)):
+    # the symbol of the no-argument INIT that builds the empty value an unassigned read
+    # sees. Set exactly when the field is always present
+    # (translate/REQUEST_derived_e6_always_present.md). PRODUCER: build_ir/stamp_symbols.
+    empty_init: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2476,6 +2606,14 @@ class IrClass:
     drop_symbol: str | None = None
     type_hash: int | None = None
     backs: str | None = None
+    # `cleanup_symbol`: this class's own CLEANUP body as a function on `self`,
+    # `<symbol>._cleanup(void)->(void)`, set exactly when `cleanup` is non-empty.
+    # `cleanup_chain`: the `cleanup_symbol` of every class of the EXTENDS chain that
+    # declares one, most-derived first: the order teardown runs them on the one flat
+    # object; () when none does (translate/REQUEST_derived_e1_cleanup_symbol.md).
+    # PRODUCER: `build_ir/stamp_symbols._type_facts`.
+    cleanup_symbol: str | None = None
+    cleanup_chain: tuple[str, ...] = ()
     # `lens_closure`: every interface this class has TRANSITIVELY — its own
     # IMPLEMENTS, every EXTENDS ancestor's, and every such interface's parent
     # interfaces — once each (keyed by type symbol), declaration order, depth-first.
@@ -2669,8 +2807,8 @@ class IrForeignBind:
     extra_returns: tuple[IrParam, ...] = ()
     sets_errno_sentinel: IrExpr | None = None
     owned_return: str | None = None
-    # The class a Dictionary return is marshalled into, decided by the
-    # analyzer (`analyze/foreign_marshal.py`) — an instance when monomorphized.
+    # DEAD-CANDIDATE 2026-12-12 — always None: a Dictionary return is built in ordinary
+    # EvIR (I.N(h.xi)). Kept declared until the deletion commit so the schema is unchanged.
     marshal_impl: ResolvedType | None = None
     # The C prototype the analyzer checked the binding against (the module's
     # `c-catalog.json`): one C type per parameter, and the C return type. Empty /

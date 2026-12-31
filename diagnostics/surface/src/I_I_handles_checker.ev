@@ -1,0 +1,481 @@
+// diagnostics / surface / src/I_I_handles_checker.ev — None.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIIHandles {
+    INIT() { }
+
+    // a1_I_I_ix_c_tightenBorrow — a borrow may be tightened, not loosened (I.I.ix(c)).
+    //
+    // COVERS: I.I.ix.c
+    //
+    // Verbatim from Constitution Article I, line 2638. The rule is one-directional:
+    // a WRITABLE borrow may be narrowed to a read-only one, but a read-only borrow
+    // may not be widened to writable — that would manufacture permission the holder
+    // never had. Only the permitted direction can be shown by a smoke; the rejection
+    // (E6067) is the battery's.
+    //
+    // Context added: `mutableShelf` and `i`, which the block does not declare.
+    // `frozenShelf` appears only in the commented line and so is not needed.
+    //
+    // Ported from smokes/a1_I_I_ix_c_tightenBorrow.
+    METHOD surf_I_I_ix_c_tightenBorrow(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_I_ix_c_tightenBorrow")
+        Array[TightenBorrowWidget] mutableShelf := CREATE Array[TightenBorrowWidget]()
+        $? := mutableShelf->append(CREATE TightenBorrowWidget(5))
+        int32 i = 0
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        REFERENCE TightenBorrowWidget ro =@ mutableShelf[i]      // OK — tighten a MUTABLE REFERENCE result to REFERENCE
+        // MUTABLE REFERENCE TightenBorrowWidget mw =@ frozenShelf[i]  // ERROR E6067 — loosening a read-only borrow to writable
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The tightened borrow observes the element it was taken from.
+        r->expectBool("ro->identifier() != 5", ro->identifier() != 5, FALSE)
+    }
+
+    // a1_I_I_v_a_manyImmutableRefs — shared-XOR-mutable (I.I.v(a)).
+    //
+    // COVERS: I.I.v.a
+    //
+    // Verbatim from Constitution Article I, line 2440. The rule is the classic
+    // aliasing discipline: MANY immutable borrows may coexist, but a mutable one may
+    // not join them. This smoke proves the permitted half — two live references to
+    // the same element — and leaves the rejected half commented, as the article does.
+    //
+    // Context added: `data`, which the block does not declare.
+    //
+    // Ported from smokes/a1_I_I_v_a_manyImmutableRefs.
+    METHOD surf_I_I_v_a_manyImmutableRefs(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_I_v_a_manyImmutableRefs")
+        int32[] data = [11, 22, 33]
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        REFERENCE int32 a =@ data[0]
+        REFERENCE int32 b =@ data[0]           // OK — many immutable references may coexist
+        // MUTABLE REFERENCE int32 m =@ data[0] // ERROR — a mutable reference may not coexist with them
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // Both borrows are live at once and observe the same element.
+        r->expectBool("a != 11", a != 11, FALSE)
+        r->expectBool("b != 11", b != 11, FALSE)
+        r->expectBool("a != b", a != b, FALSE)
+    }
+
+    // a1_I_I_v_d_moveLocalIntoField — move a local into a field (I.I.v(d)).
+    //
+    // COVERS: I.I.v.d
+    //
+    // The example is in Holder.ev, verbatim. The rule answers a question every
+    // ownership system has to: a method-local dies at method exit, so a FIELD may not
+    // borrow it (`=@` would leave the field pointing at freed storage — E3040). The
+    // remedy is not to borrow harder but to move the local into the instance's
+    // ownership, which is what `:=` does.
+    //
+    // The commented `=@` line is left exactly as the article prints it; that
+    // rejection belongs to the battery. What a smoke can prove is the positive half,
+    // and it is worth proving: the moved-in value must still be readable AFTER the
+    // method that created it has returned. If the move were really a borrow, this
+    // read would be of a dead local.
+    //
+    // Ported from smokes/a1_I_I_v_d_moveLocalIntoField.
+    METHOD surf_I_I_v_d_moveLocalIntoField(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_I_v_d_moveLocalIntoField")
+
+        Holder h := CREATE Holder()
+        r->expectBool("h->heldId() != 0", h->heldId() != 0, FALSE)   // INIT's widget
+
+        h->attach()                                   // creates a local and moves it in
+
+        // The local that `attach` created is long gone; the value survives because
+        // ownership moved into the instance rather than being borrowed from a frame.
+        r->expectBool("h->heldId() != 42", h->heldId() != 42, FALSE)
+    }
+
+    // ── the example's modes, verbatim in shape ─────────────────────────
+    METHOD paramModesRead(REFERENCE ParamModesWidget w) RETURNS int32 {                  // a read-only borrow (was the old plain row)
+        RETURN (w->identifier())
+    }
+
+    METHOD paramModesObserve(REFERENCE ParamModesWidget w) RETURNS int32 {     // read-only; a mutating call through w is a compile error
+        RETURN (w->identifier())
+    }
+
+    METHOD paramModesEdit(MUTABLE REFERENCE ParamModesWidget w) RETURNS int32 { // read + write + any method; exclusive for the call
+        w->retag(99)
+        RETURN (w->identifier())
+    }
+
+    // Takes ownership. It does NOT write an instance field, and that is forced
+    // rather than chosen: writing one would make this MODIFY, `start` would have
+    // to be MODIFY to call it, and a MODIFY `start` no longer matches
+    // TaskStarter's declared signature — Main stays abstract and clang rejects
+    // the emit. So an entry class cannot mutate its own fields from `start`.
+    METHOD paramModesStore(ParamModesWidget w) RETURNS int32 {            // takes ownership
+        RETURN (w->identifier())
+    }
+
+    // a1_I_I_vi_a_paramModes — the parameter modes (I.I.vi(a)).
+    //
+    // COVERS: I.I.vi.a
+    //
+    // Verbatim in shape from Constitution Article I.I.vi(a). Three ways to receive
+    // an object — the whole ownership story at a call boundary:
+    //
+    //   plain              takes ownership; the caller's handle is poisoned after
+    //   REFERENCE          read-only; a mutating call through it is rejected
+    //   MUTABLE REFERENCE  read + write, exclusive for the call
+    //
+    // (`MOVE` was a fourth, explicit spelling of "plain"; retired 2026-10-01.)
+    //
+    // The block prints these as bodiless signatures, so they are hosted on a class
+    // here — which is exactly what the survey could not do when it wrapped the
+    // fragment into a method body, and why the block was mis-scored as a rejection.
+    //
+    // THREE THINGS THIS SMOKE HAD TO OBEY, all of them the language being right and
+    // worth recording rather than silently working around:
+    //
+    //   * `edit`/`store` RETURN a value instead of VOID. Envzn has no bare
+    //     statement-call that discards a return — neither `.m(x)` nor `SELF->m(x)`
+    //     parses in statement position — so the calls sit in expression position.
+    //   * The REFERENCE borrow is taken and finished BEFORE the MUTABLE REFERENCE is
+    //     created. Overlapping them is E6047 (shared-XOR-mutable), which is the very
+    //     rule I.I.v(a) states — pinned positively by a1_I_I_v_a_manyImmutableRefs.
+    //   * No instance field is written. A method that writes one must be MODIFY,
+    //     `start` would then have to be MODIFY to call it, and a MODIFY `start` no
+    //     longer matches TaskStarter's signature — Main stays abstract. An entry
+    //     class therefore cannot mutate its own fields from `start`.
+    //
+    // The commented `w->use()` is left exactly as the article has it: using a handle
+    // after it is moved is a REJECTION, which belongs to the battery, never a smoke.
+    //
+    // Ported from smokes/a1_I_I_vi_a_paramModes.
+    METHOD surf_I_I_vi_a_paramModes(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_I_vi_a_paramModes")
+
+        ParamModesWidget a := CREATE ParamModesWidget(1)
+
+        // REFERENCE — reads through the handle, takes nothing.
+        r->expectBool(".paramModesRead(a) != 1", .paramModesRead(a) != 1, FALSE)
+
+        // REFERENCE — read-only borrow.
+        REFERENCE ParamModesWidget ra =@ a
+        r->expectBool(".paramModesObserve(ra) != 1", .paramModesObserve(ra) != 1, FALSE)
+
+        // MUTABLE REFERENCE — exclusive for the call, and the write lands on the
+        // ORIGINAL rather than on a copy.
+        //
+        // NOTE — this borrows a DIFFERENT widget on purpose. Taking `ma =@ a`
+        // here, after `ra`'s last use above, is still rejected as E6047
+        // (shared-XOR-mutable). I.I.iv(d) says a borrow's lifetime ends at its
+        // LAST USE, and a1_I_I_iv_d_referenceLifetime pins that behaviour for
+        // borrow-vs-container-mutation — but the shared-XOR-mutable check
+        // evidently holds `ra` alive to the end of its scope instead. Whether
+        // that is intended conservatism or an inconsistency between the two rules
+        // is a question for the compiler owner; it is recorded here rather than
+        // hidden behind a rewrite that happens to pass.
+        ParamModesWidget b := CREATE ParamModesWidget(2)
+        MUTABLE REFERENCE ParamModesWidget mb =@ b
+        r->expectBool(".paramModesEdit(mb) != 99", .paramModesEdit(mb) != 99, FALSE)
+        r->expectBool("b->identifier() != 99", b->identifier() != 99, FALSE)
+
+        // plain — ownership transfers; the value survives on the far side.
+        ParamModesWidget w := CREATE ParamModesWidget(7)
+        int32 moved = .paramModesStore(w)                            // w consumed here
+        // w->use()                             // ERROR — w is poisoned after the call
+        r->expectBool("moved != 7", moved != 7, FALSE)   // the value survived the move
+    }
+
+    // handleSelfAnchoredSmoke — verifies SELF-anchored
+    // REFERENCE-returning methods are accepted post-Phase-5.
+    //
+    // Ported from smokes/handleSelfAnchoredSmoke.
+    METHOD surf_I_I_ii_handleSelfAnchoredSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("handleSelfAnchoredSmoke")
+        AnchorBox box := CREATE AnchorBox()
+        box->setInner(42)
+        // Bind a handle from a REFERENCE-returning SELF-anchored
+        // method call. The handle's guarantor is `box`, which
+        // outlives this expression. Phase 5 should accept the bind;
+        // reading-through-handle is deferred to L-8 part 2.
+        REFERENCE int32 v =@ box->value()
+        // The rule is that the bind is ACCEPTED; reading through the handle was
+        // deferred in the smoke, and the read is the observable proof it bound.
+        r->expectInt("a handle bound from a self-anchored REFERENCE return reads through", v, 42)
+    }
+
+    // The obligation passes to the caller: the holder may leave, the source is theirs.
+    METHOD refLifetimeWrap(REFERENCE String s) RETURNS Peek {
+        Peek p := CREATE Peek(s)
+        RETURN (p)
+    }
+
+    METHOD refLifetimeLenOf(REFERENCE Peek p) RETURNS int64 {
+        RETURN (p->len())
+    }
+
+
+    //
+    // Ported from smokes/refLifetimeSmoke.
+    METHOD surf_I_I_v_refLifetimeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("refLifetimeSmoke: REFERENCE LIFETIMES — a source that outlives its holder")
+
+        String owner = "owner"
+        Peek p := CREATE Peek(owner)
+        r->expectInt("holder declared after its owner, used in scope", p->len(), 5)
+        r->expectInt("holder passed down as REFERENCE", refLifetimeLenOf(p), 5)
+
+        Peek w := refLifetimeWrap(owner)
+        r->expectInt("holder returned over a parameter, caller's source outlives it",
+                     w->len(), 5)
+
+        Crate c := CREATE Crate(CREATE Peek(owner))
+        r->expectInt("holder owned by a local object, owner declared first", c->len(), 5)
+
+        Keeper k := CREATE Keeper()
+        r->expectInt("holder field declared after its owner field", k->keptLen(), 6)
+        Peek a := k->peekAnchor()
+        r->expectInt("holder over SELF, receiver kept alive", a->len(), 6)
+
+        String text = "hello world"
+        StringView v := text->view(0, 5)
+        r->expectInt("view over a local, used in scope", v->length(), 5)
+
+        Array[int32] nums := CREATE Array[int32]()
+        nums->append(1)
+        nums->append(2)
+        nums->append(3)
+        int64 sum = 0
+        FOR n IN nums {
+            sum = sum + n
+        }
+        r->expectInt("FOR-IN over a local", sum, 6)
+
+        int64 count = 0
+        {
+            ArrayIterator[int32] it := nums->iterator()
+            WHILE it->hasNext() DO {
+                IF it->next() THEN { count = count + 1 }
+            }
+        }
+        r->expectInt("iterator over a local, used in its own block", count, 3)
+    }
+
+    // The remedy E3044 names: materialise the slice, return owned storage.
+    METHOD viewEscapeHatchHatch() RETURNS char32[] {
+        String local := "HELLO WORLD"
+        RETURN (local->view(0, 5)->copy())
+    }
+
+    // A view over a PARAM returned out: the caller's storage outlives the call,
+    // so this cannot dangle and is deliberately NOT rejected.
+    METHOD viewEscapeHatchWindowOf(REFERENCE String s) RETURNS StringView {
+        RETURN (s->view(0, 2))
+    }
+
+    // A view used and dropped inside its scope — the ordinary case.
+    METHOD viewEscapeHatchCountWindow() RETURNS int64 {
+        String local := "HELLO WORLD"
+        StringView v := local->view(0, 5)
+        RETURN (v->length())
+    }
+
+    // viewEscapeHatchSmoke — everything E3044 must NOT reject (I.J.i(d), gh #256).
+    //
+    // The COMPANION to negatives/viewOfLocalReturned. A rule forbidding a view from
+    // escaping is only useful if the remedy it names still compiles, and `->copy()`
+    // is that remedy — I.J.i(d) calls it the deliberate escape hatch back to owned
+    // storage.
+    //
+    // This smoke exists because the first cut of E3044 rejected all three shapes
+    // below. `_find_borrow_accesses` searches a WHOLE expression, which is right for
+    // arming the mutation lock and wrong for deciding what escapes: the value
+    // leaving `hatch()` is an owning `char32[]` and the view is a step on the way to
+    // it. Matching the TOP-LEVEL shape is what separates them.
+    //
+    // The three methods are compile-time payload — E3044 fires while ANALYSING a
+    // method body, so each is checked whether or not it is called, and a regression
+    // is a build failure. The assertions below pin the runtime half: that the copy
+    // really is independent owned storage rather than a window that still aliases.
+    //
+    // Ported from smokes/viewEscapeHatchSmoke.
+    METHOD surf_I_I_v_viewEscapeHatchSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("viewEscapeHatchSmoke: the ->copy() escape hatch yields owned storage")
+        String local := "HELLO WORLD"
+        char32[] owned := local->view(0, 5)->copy()
+        r->expectInt("copy() length is the window length", owned.length, 5)
+        r->expectBool("copy()[0] is 'H'", owned[0] == 'H', TRUE)
+        r->expectBool("copy()[4] is 'O'", owned[4] == 'O', TRUE)
+
+        r->beginSection("viewEscapeHatchSmoke: a view read inside its own scope")
+        StringView win := local->view(0, 5)
+        r->expectInt("view length", win->length(), 5)
+
+        r->beginSection("viewEscapeHatchSmoke: a sub-window is bounds-checked against its parent")
+        StringView sub := win->view(1, 3)
+        r->expectInt("sub-window length", sub->length(), 3)
+    }
+
+    // A BORROWED interface param — not owned, not moved, not rebound.
+    METHOD borrowParamDrive(MUTABLE REFERENCE Tally t) RETURNS STATUS {
+        RETURN (t->bump())
+    }
+
+    // Bug #292 — the acid test. A CONCRETE class passed straight to an INTERFACE
+    // param. Before the borrow-pointer ABI this emitted C++ clang rejected:
+    //   no viable conversion from '_ev_unique<BorrowParamCounter>' to 'const _ev_unique<Tally>&'
+    // The workaround was to bind through an interface-typed local and then recover
+    // the concrete type. This probe does NO such dance.
+    //
+    // Ported from smokes/borrowParamSmoke.
+    METHOD surf_I_I_vi_borrowParamSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("borrowParamSmoke")
+        BorrowParamCounter c := CREATE BorrowParamCounter()
+
+        // THE BUG: a concrete BorrowParamCounter, straight into a Tally param.
+        STATUS a = .borrowParamDrive(c)
+        STATUS b = .borrowParamDrive(c)
+        r->expectStatusSuccess("the first borrowed call succeeds", a)
+        r->expectStatusSuccess("the second borrowed call succeeds", b)
+        r->expectInt("the borrowed param reached the real object", c->value(), 2)
+    }
+
+    // modeFlipSmoke — drives the L-8 OWNING → HANDLE mode flip.
+    //
+    // Ported from smokes/modeFlipSmoke.
+    METHOD surf_I_I_vi_modeFlipSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("modeFlipSmoke")
+        // OWNING phase: a freshly-created counter, used directly.
+        ModeFlipCounter local := CREATE ModeFlipCounter()
+        local->bump()
+        local->bump()
+        int32 ownedCount = local->value()
+
+        // Mode flip: switch `local` to a non-owning handle pointing at
+        // the holder's stored counter. The original unique_ptr drops at
+        // method scope exit; subsequent reads redirect to `local__h`.
+        ModeFlipHolder holder := CREATE ModeFlipHolder()
+        local =@ holder->storedRef()
+        local->bump()
+        local->bump()
+        local->bump()
+        int32 handleCount = local->value()
+
+        r->expectInt("the owning phase counted its own bumps", ownedCount, 2)
+        r->expectInt("after the flip, bumps reach the holder's counter", handleCount, 3)
+    }
+
+
+    //
+    // Ported from smokes/mutableRefTypeParamSmoke.
+    METHOD surf_I_I_vi_mutableRefTypeParamSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("mutableRefTypeParamSmoke: MUTABLE REFERENCE T, object instantiation")
+        Driver[MutableRefTypeParamWidget] d := CREATE Driver[MutableRefTypeParamWidget]()
+        MutableRefTypeParamWidget w := CREATE MutableRefTypeParamWidget()
+        r->expectInt("owned argument: the callee's writes", d->twice(w), 2)
+        r->expectInt("... land on the caller's object", w->count(), 2)
+        MUTABLE REFERENCE MutableRefTypeParamWidget mw =@ w
+        r->expectInt("a =@ mutable reference local", d->twice(mw), 4)
+        r->expectInt("a forwarded mutable borrow", d->forward(w), 6)
+        r->expectInt("the caller's object saw every write", w->count(), 6)
+        r->beginSection("mutableRefTypeParamSmoke: MUTABLE REFERENCE T, primitive instantiation")
+        Acc[int64] acc := CREATE Acc[int64]()
+        int64 slot = 1
+        r->expectInt("the callee read its own write", acc->store(slot, 42), 42)
+        r->expectInt("the write landed on the caller's variable", slot, 42)
+    }
+
+    /// Mutates `out` in place — appends three characters. Returns
+    /// nothing; the caller's `out` is what changes.
+    METHOD mutateBorrowAppendThreeChars(MUTABLE REFERENCE DynamicString out) {
+        out->append('a')
+        out->append('b')
+        out->append('c')
+    }
+
+    /// Build the decimal digits of `value` into `out`. The point of
+    /// the test is the mutation-through-parameter — not algorithmic
+    /// efficiency.
+    METHOD mutateBorrowAppendDigits(MUTABLE REFERENCE DynamicString out, uint32 value) {
+        DynamicString tmp := CREATE DynamicString()
+        uint32 m = value
+        IF m == 0 THEN {
+            out->append('0')
+            RETURN
+        }
+        WHILE m > 0 DO {
+            char d = 0x30 + (m % 10)
+            tmp->prepend(d)
+            m = m / 10
+        }
+        out->append(tmp->toString())
+    }
+
+    // mutateBorrowSmoke — verifies that a plain class-typed parameter
+    // (specifically the value-class DynamicString) is a mutable callee-
+    // scoped borrow per §9.6: the callee may mutate via methods, the
+    // caller's lvalue is what gets mutated, no copy ctor invoked.
+    //
+    // This pattern was broken before the MOVE-keyword work: a helper
+    // like `appendDigits(DynamicString out, ...)` that mutated `out` via
+    // `out->append(...)` triggered a clang error
+    //     "call to implicitly-deleted copy constructor of 'DynamicString'"
+    // because the emitter lowered the parameter as by-value and the
+    // storage of the day forbade copy. (That storage was a small-buffer
+    // optimisation; SBO was removed from the language on 2026-08-22, and
+    // DynamicString stopped being a value class on 2026-08-24 — the
+    // history is kept because it is what the regression pins.) After the
+    // value-class
+    // param lowering was fixed to `T&` (§17), this pattern works as the
+    // constitution always promised it should.
+    //
+    // Ported from smokes/mutateBorrowSmoke.
+    METHOD surf_I_I_vi_mutateBorrowSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("mutateBorrowSmoke")
+
+        // ── Test 1: helper mutates the caller's DynamicString in place ──
+        DynamicString builder := CREATE DynamicString()
+        builder->append("hello ")
+        mutateBorrowAppendThreeChars(builder)
+        String s1 := builder->toString()
+        r->expectBool("s1->equals(\"hello abc\")", s1->equals("hello abc"), TRUE)
+
+        // ── Test 2: caller can keep using the same DynamicString
+        //    across multiple mutating-helper calls ──
+        mutateBorrowAppendThreeChars(builder)
+        String s2 := builder->toString()
+        r->expectBool("s2->equals(\"hello abcabc\")", s2->equals("hello abcabc"), TRUE)
+
+        // ── Test 3: mutate via a more substantive helper that walks digits ──
+        DynamicString num := CREATE DynamicString()
+        mutateBorrowAppendDigits(num, 42)
+        String s3 := num->toString()
+        r->expectBool("s3->equals(\"42\")", s3->equals("42"), TRUE)
+
+        mutateBorrowAppendDigits(num, 1234)
+        String s4 := num->toString()
+        r->expectBool("s4->equals(\"421234\")", s4->equals("421234"), TRUE)
+    }
+
+
+    //
+    // Ported from smokes/paramModeSmoke.
+    METHOD surf_I_I_vi_paramModeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("paramModeSmoke: Shape Matrix positive: param-mode auto-borrow (no call-site =@ marker, I.I.vi.a)")
+        int32 counter = 42
+        Sink s := CREATE Sink()
+        r->expectInt("value -> REFERENCE param (auto-borrow)", s->readRef(counter), 42)
+        ParamModeWidget wd := CREATE ParamModeWidget(7)
+        r->expectInt("class -> REFERENCE param (auto-borrow)", s->readClassRef(wd), 7)
+        int32[] arr
+        arr[0] = 9
+        r->expectInt("array -> REFERENCE param (auto-borrow)", s->readArrRef(arr), 9)
+        s->bumpMut(wd)
+        r->expectInt("owned -> MUTABLE REFERENCE param + MODIFY through it", wd->ident(), 8)
+        r->expectInt("plain primitive param is a copy", s->moveP(counter), 42)
+    }
+}

@@ -1,5 +1,9 @@
 // ModuleWorker.ev — the body of one build task.
 //
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
 // Every worker in a wave runs THIS SAME code and differs only in which item it
 // pulls off the work channel. That is not a stylistic choice: a `PARALLEL` body
 // captures the enclosing scope BY REFERENCE, so a loop variable, a per-iteration
@@ -13,30 +17,43 @@
 //     the worker is a separate class reached through an explicit receiver;
 //   * a bare void call is not a statement, so `claim` returns a count and is
 //     called in expression position.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
 
 MODULE epm
 
+/// The shared body every task of a parallel build wave runs: it holds the
+/// wave's items and the build settings, and claim() builds items taken from a
+/// work channel.
 CLASS ModuleWorker {
     // Set once before the wave launches and never written during it, so every
     // field here is read-only to every worker. That is the whole concurrency
     // argument: the only mutable state a task touches is the two channels, which
     // are the kernel's to synchronise.
+    // Each item's module folder.
     INTERNAL String[] folders
+    // Each item's module name.
     INTERNAL String[] names
+    // Whether each item's library is staged.
     INTERNAL boolean[] stages
+    // The `.epmrc` compiler setting.
     INTERNAL String compilerSetting
+    // The path of the running epm.
     INTERNAL String selfPath
+    // Whether to build with the optimized profile.
     INTERNAL boolean optimize
+    // Whether to emit in release posture.
     INTERNAL boolean release
+    // Whether to rebuild whatever the timestamps say.
     INTERNAL boolean force
+    // Whether to pass `--no-inline` to the compiler.
     INTERNAL boolean noInline
+    // Whether to pass `--quiet` to the compiler.
     INTERNAL boolean quiet
+    // The emitter evc renders with.
     INTERNAL String emit
 
+    /// Creates a worker with the build settings every item in the wave shares and no items.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String compilerSetting, REFERENCE String selfPath, boolean optimize, boolean release, boolean force,
          boolean noInline, REFERENCE String emit, boolean quiet) {
         .compilerSetting := DUPLICATE compilerSetting
@@ -49,19 +66,33 @@ CLASS ModuleWorker {
         .quiet = quiet
     }
 
+    /// Adds one item: a module folder, its name, and whether its library is staged.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addItem(REFERENCE String folder, REFERENCE String name, boolean stage) {
         .folders[.folders.length] := folder->clone()
         .names[.names.length] := name->clone()
         .stages[.stages.length] = stage
     }
 
+    /// The number of items added.
+    ///
+    /// Fails:   never.
     METHOD itemCount() RETURNS int64 { RETURN (.folders.length) }
 
-    /// Pull items until the work channel closes, building each one.
+    /// Builds work items until the work channel closes.
     ///
-    /// Returns how many it took, which the caller discards — the value exists so
-    /// the call has a value to bind, because a bare void call is not a statement
-    /// and a `PARALLEL` body can hold nothing else.
+    /// Pulls items until the work channel closes, building each one with a
+    /// fresh Builder and sending its BuildOutcome on `out`.
+    ///
+    /// Expects: every index on `work` is in 0 ..< itemCount().
+    /// Returns: how many it took, which the caller discards — the value exists so
+    ///          the call has a value to bind, because a bare void call is not a
+    ///          statement and a `PARALLEL` body can hold nothing else.
+    /// Cost:    one module build per item taken.
+    /// Fails:   PANIC IndexOutOfBoundsError when an index on `work` is outside
+    ///          0 ..< itemCount(); a failed build is its outcome's exit code, and a
+    ///          failed send is ignored.
     METHOD claim(MUTABLE REFERENCE Channel[int64] work, MUTABLE REFERENCE Channel[BuildOutcome] out) RETURNS int64 {
         int64 taken = 0
         WHILE work->receive() DO {
@@ -77,8 +108,12 @@ CLASS ModuleWorker {
             int32 rc = 0
             rc = b->buildDev(.folders[i], .stages[i], .optimize, .release)
             String[] steps := b->stepLines()
+            // Everything the build has to say, the failure report included, so
+            // it prints with this module's output, in member order.
+            String said := b->diagnostics()
             BuildOutcome o := CREATE(i, .names[i], rc,
-                                     b.lastCompilerOut, b.lastCompilerErr, b.lastMessage, steps)
+                                     b.lastCompilerOut, said, b.lastMessage, steps)
+            IF b->hasFailure() THEN { o->setFailure(b.failure) }
             $? := out->send(o)
             taken = taken + 1
         }

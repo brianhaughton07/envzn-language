@@ -239,6 +239,18 @@ def substitute_typeref(t, binding: dict, undecided: list):
         params
     )
 
+    # A LAMBDA parameter's exported signature (`LAMBDA(T) -> boolean`, I.F.v) is written
+    # in the template's parameters too; an instance states it in what they are bound to.
+    lpts = getattr(t, "lambda_param_types", None) or []
+    lrt = getattr(t, "lambda_return_type", None)
+    if lpts or lrt is not None:
+        new_lpts = [substitute_typeref(x, binding, undecided) for x in lpts]
+        new_lrt = substitute_typeref(lrt, binding, undecided) if lrt is not None else None
+        if any(a is not b for a, b in zip(new_lpts, lpts)) or new_lrt is not lrt:
+            return _replace(
+                t, params=list(new_params), lambda_param_types=new_lpts, lambda_return_type=new_lrt
+            )
+
     bound = binding.get(getattr(t, "name", None))
     if bound is None:
         if changed_params:

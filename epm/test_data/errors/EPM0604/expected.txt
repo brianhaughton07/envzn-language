@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0604] toolchain:no-compiler: can't find the Envzn compiler
+  in the environment, EV_COMPILER
+  looked in $EV_COMPILER (not set), beside epm (.away), bin/evc above ., then $PATH
+
+  Example:    env -u EV_COMPILER /tmp/epm build
+  Corrected:  export EV_COMPILER=$ENVZN_ROOT/bin/evc
+  See: epm/README.md §Finding the compiler

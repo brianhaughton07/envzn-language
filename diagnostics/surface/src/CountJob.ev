@@ -1,0 +1,21 @@
+// CountJob.ev — a WorkerPool job for the surf_I_L_vi_awaitIdleAfterJobs case:
+// it adds one to the JobCounter it shares with the case.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS CountJob IMPLEMENTS TaskStarter {
+    PRIVATE SHARED MUTABLE REFERENCE JobCounter counter
+
+    INIT(MUTABLE REFERENCE JobCounter counter) {
+        .counter =@ counter
+    }
+
+    METHOD start() RETURNS STATUS {
+        .counter->bump()
+        RETURN (SUCCESS)
+    }
+}

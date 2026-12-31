@@ -1,0 +1,112 @@
+// diagnostics / core / src/I_I_ownership.ev — Part I.I.i, ownership: an object
+// ends when its owner does, observed through CLEANUP, never by reading memory.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIIOwnership {
+    INIT() { }
+
+    // I.I.i — an owned object ends when its owning local leaves scope.
+    METHOD core_I_I_i_ownerScopeEnds(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.I.i an object ends with the scope that owns it")
+        CoreLog log := CREATE CoreLog()
+        {
+            CoreGuard g := CREATE CoreGuard(1, log)
+            r->expectInt("alive inside its scope", log->value(), 0)
+        }
+        r->expectInt("ended at the closing brace", log->value(), 1)
+    }
+
+    // I.I.i — an object owned by a field ends with the object that owns it.
+    METHOD core_I_I_i_fieldEndsWithOwner(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.I.i a field's object ends with its owner")
+        CoreLog log := CREATE CoreLog()
+        {
+            CoreOwner o := CREATE CoreOwner(2, log)
+        }
+        r->expectInt("the owned field's object ended with its owner", log->value(), 2)
+    }
+
+    // I.I.i, I.G(d) — a move hands the object to a new owner, and it ends
+    // once, where the new owner ends.
+    METHOD core_I_I_i_moveChangesWhereItEnds(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.I.i a moved object ends with its new owner, once")
+        CoreLog log := CREATE CoreLog()
+        CoreGuard outer := CREATE CoreGuard(3, log)
+        {
+            CoreGuard inner := outer
+        }
+        r->expectInt("it ended where the new owner's scope closed", log->value(), 3)
+        {
+            CoreGuard later := CREATE CoreGuard(4, log)
+        }
+        r->expectInt("and ended exactly once", log->value(), 34)
+    }
+
+    // I.I.i — objects in one scope end in reverse order of construction.
+    METHOD core_I_I_i_reverseOrder(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.I.i objects end in reverse construction order")
+        CoreLog log := CREATE CoreLog()
+        {
+            CoreGuard a := CREATE CoreGuard(1, log)
+            CoreGuard b := CREATE CoreGuard(2, log)
+            CoreGuard c := CREATE CoreGuard(3, log)
+        }
+        r->expectInt("c, then b, then a", log->value(), 321)
+    }
+
+    // Ported from smokes_archived/cleanupNormalExitSmoke (I.I.i).
+    METHOD core_I_I_i_cleanupNormalExitSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.I.i cleanupNormalExitSmoke: CLEANUP on normal scope exit (reverse order)")
+
+        printline("before-block")
+        {
+            Guard g1 := CREATE Guard(1)
+            Guard g2 := CREATE Guard(2)
+            printline("inside-block")
+        }
+        printline("after-block")
+        r->expectBool("reached code after the block closed normally", TRUE, TRUE)
+    }
+
+    // Ported from smokes_archived/consumeSmoke (I.I.i).
+    METHOD core_I_I_i_consumeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.I.i consumeSmoke: checks")
+
+        // ── Test 1: append a DynamicString built from one piece ──
+        DynamicString builder := CREATE DynamicString()
+        builder->append("hello ")
+        DynamicString chunk := CREATE DynamicString()
+        chunk->append("world")
+        builder->append(chunk)               // move — chunk is now poisoned
+        // chunk MUST NOT be used here. The analyzer rejects any
+        // VarRef to chunk after this point.
+
+        String result := builder->toString()
+        r->expectBool("result->equals(\"hello world\")", result->equals("hello world"), TRUE)
+
+        // ── Test 2: append two chunks in sequence ──
+        DynamicString out := CREATE DynamicString()
+        DynamicString a := CREATE DynamicString()
+        a->append("foo")
+        out->append(a)                       // move — a poisoned
+        DynamicString b := CREATE DynamicString()
+        b->append("bar")
+        out->append(b)                       // move — b poisoned
+        String s2 := out->toString()
+        r->expectBool("s2->equals(\"foobar\")", s2->equals("foobar"), TRUE)
+
+        // ── Test 3: prepend(DynamicString) ──
+        DynamicString tail := CREATE DynamicString()
+        tail->append("world")
+        DynamicString head := CREATE DynamicString()
+        head->append("hello ")
+        tail->prepend(head)                  // move — head poisoned
+        String s3 := tail->toString()
+        r->expectBool("s3->equals(\"hello world\")", s3->equals("hello world"), TRUE)
+    }
+}

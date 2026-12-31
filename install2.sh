@@ -14,7 +14,7 @@
 #
 # This is step 2, and it runs three commands in this order and no other:
 #
-#     make bootstrap                    the toolchain: kernel, Networking, epm
+#     gmake bootstrap                   the toolchain: kernel, Networking, Json, epm
 #     epm build envzn                   the packages
 #     bin/run_diagnostics.sh --level 1  prove the LANGUAGE works here
 #
@@ -31,9 +31,8 @@
 # `python3 bin/evc kernel` and then reached for a .dylib that nothing was ever
 # going to produce — it reported success having installed zero files.
 #
-# AUTHORED in envzn-internals as public-assets/install2.sh and PROMOTED to the
-# root of envzn-language by public-sync.sh. Edit it there, never in the public
-# repo (public repos are derived views).
+# Generated into this repository from the project's internal tree; changes are
+# made there, never here.
 #
 # Flags:
 #   --prefix DIR   install root                 (default: $HOME/.envzn)
@@ -96,7 +95,7 @@ print_version
 OS="$(uname -s)"
 # THE TREE THIS SCRIPT BUILDS is the nearest folder, at or above the script, that
 # IS an Envzn tree (envzn-workspace.json and kernel/). Not simply the script's own
-# folder: in the public repo that is the root, but in envzn-internals the scripts
+# folder: in the public repo that is the root, but in the internal tree the scripts
 # live in public-assets/, one level down, and taking their folder built the wrong
 # tree (2026-10-08). A symlink to the script at the root resolves to the root.
 envzn_tree_root() {

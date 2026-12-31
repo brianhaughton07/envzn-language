@@ -35,6 +35,7 @@ from compiler.common.resolved_type import (
 )
 from .errors import IrBuildError
 from .index_guards import guard, guarded_array
+from .lambda_captures import lambda_captures
 from .support import _PIPE_SLOT_KIND, _STATUS_KIND, _container_kind, _span
 from compiler.common.type_resolution import resolve_typeref
 from compiler.common.supertype_edges import class_parent_ref, qualified_edge_name
@@ -856,8 +857,9 @@ class ExprLoweringMixin:
             # owner was the primitive, which declares no methods, so `method_id` fell
             # back to an undeclared MethodId and the symbol read `number.kind(void)->
             # (void)` instead of `ENVZN:Number.kind(void)->(ENVZN:NumberKind)`
-            if recv.type is not None and recv.type.head.backing is not None:
-                owner = recv.type.head.backing
+            _h = recv.type.head if recv.type is not None else None
+            if _h is not None and _h.kind is TypeKind.PRIMITIVE and _h.backing is not None:
+                owner = _h.backing
             _na = self._native_array_owner(recv.type)
             if _na is not None:
                 owner = _na
@@ -1961,7 +1963,14 @@ class ExprLoweringMixin:
                 if e.op == "#"
                 else getattr(operand, "type", None)
             )
-        return ir.IrUnary(op=e.op, operand=operand, type=t, span=_span(e))
+        # Transcribe the analyzer's overflow verdict for `++` / `--`, as IrBinary does.
+        return ir.IrUnary(
+            op=e.op,
+            operand=operand,
+            type=t,
+            span=_span(e),
+            overflow_proven=getattr(e, "unchecked", False),
+        )
 
     def _lower_LayoutOfExpr(self, e, ctx=None):
         """Does:    lowers a layout query over a type.
@@ -2534,7 +2543,7 @@ class ExprLoweringMixin:
                 "uint128": "NumberToDecimal::uint128Parts",
             }.get(src_tok or "")
             if _parts_helper is not None:
-                from compiler.common.conversions import DECIMAL_PARSE_FN
+                from compiler.common.conversions import DECIMAL_PARSE_FN, DECIMAL_PARTS_FIELDS
 
                 # `_parts_helper` names a KERNEL host (`NumberToDecimal`,
                 # kernel/src/NumberToDecimal.ev, `MODULE ENVZN`) chosen by this
@@ -2549,6 +2558,7 @@ class ExprLoweringMixin:
                     fallible=True,
                     type=target,
                     span=_span(e),
+                    parts_fields=DECIMAL_PARTS_FIELDS,
                 )
             #   int* → exact widen `Decimal128((__int128)v, 0)`, the same IrCreate
             #   the implicit widen-in emits. TOTAL (every integer fits exactly).
@@ -2677,32 +2687,92 @@ class ExprLoweringMixin:
 
     # lambda / pipe / raw C++ ------------------------------------------------
     def _lower_LambdaExpr(self, e, ctx=None):
-        """Does:    lowers a LAMBDA, a block body or an expression body.
+        """Does:    lowers a LAMBDA, a block body or an expression body, stating the outlined
+                 function a backend without closures writes for it.
         When:    lower_expr, through _EXPR_DISPATCH.
         Expects: e: a LambdaExpr. ctx: the slot type, used when the analyzer left it unknown.
-        Returns: an IrLambda with the parameters as written and either the lowered, flattened
-                 statements (`is_block`) or the lowered body expression.
-        Mutates: nothing of its own; lowering the body's statements runs lower_stmt.
+        Returns: an IrLambda with the parameters as written; either the lowered, flattened
+                 statements (`is_block`) or the lowered body expression; `param_types` and
+                 `return_type` from _lambda_signature; and `captures` from lambda_captures.
+                 The symbol is stamped later (stamp_symbols).
+        Mutates: nothing lasting. Lowering a block body binds its locals in self._scope, and
+                 the body is lowered with the parameters in self._lambda_outer; both are
+                 restored afterwards, so a body's local does not leak into the frame a later
+                 lambda reads.
         Fails:   never.
         Errors:  none of its own; an error lowering the body propagates.
         """
-        if e.is_block and isinstance(e.body, list):
-            body_stmts = self._flat(self.lower_stmt(s) for s in e.body)
-            return ir.IrLambda(
-                params=tuple(e.params),
-                body_stmts=body_stmts,
-                is_block=True,
-                type=self._etype(e, ctx),
-                span=_span(e),
-            )
-        body_expr = self.lower_expr(e.body)
+        param_types, return_type = self._lambda_signature(e)
+        outer = {**self._scope, **self._lambda_outer}  # the frame the lambda is written in
+        saved_scope, saved_outer = dict(self._scope), self._lambda_outer
+        self._lambda_outer = {**saved_outer, **{p.name: p.type for p in param_types}}
+        try:
+            if e.is_block and isinstance(e.body, list):
+                body_stmts = self._flat(self.lower_stmt(s) for s in e.body)
+                body_expr = None
+            else:
+                body_stmts = ()
+                body_expr = self.lower_expr(e.body)
+        finally:
+            self._scope, self._lambda_outer = saved_scope, saved_outer
+        captures = lambda_captures(
+            tuple(e.params), body_stmts if body_expr is None else body_expr, outer, self._self_type
+        )
         return ir.IrLambda(
             params=tuple(e.params),
             body_expr=body_expr,
-            is_block=False,
+            body_stmts=body_stmts,
+            is_block=body_expr is None,
             type=self._etype(e, ctx),
             span=_span(e),
+            param_types=param_types,
+            return_type=return_type,
+            captures=captures,
         )
+
+    def _lambda_signature(self, e):
+        """Does:    reads a lambda's parameter types and owed return type from the signature
+                 the analyzer recorded for it.
+        When:    _lower_LambdaExpr.
+        Expects: e: a LambdaExpr; self._lambda_signatures holds its nid when the analyzer
+                 typed it against a LAMBDA parameter.
+        Returns: (param_types, return_type): one IrParam per name in `e.params`, each a
+                 REFERENCE (RefShape.IMMUT) to the signature's type, because the algorithm
+                 lends the lambda each value (I.F.v(c)); and the owed type resolved. ((), None)
+                 when no signature was recorded or its arity differs; the return is None when
+                 the analyzer could not read it (`?`, which it reports as E7030).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error in resolve_typeref propagates.
+        """
+        sig = self._lambda_signatures.get(getattr(e, "nid", None))
+        if sig is None or len(sig[0]) != len(e.params):
+            return (), None
+
+        def resolve(tr):
+            """Does:    resolves one signature TypeRef in this body's terms.
+            When:    _lambda_signature, for each parameter type and the owed return type.
+            Expects: tr: a TypeRef from the analyzer's recorded signature.
+            Returns: its ResolvedType, with the enclosing type parameters and constant owner.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  none of its own; an error in resolve_typeref propagates.
+            """
+            return resolve_typeref(
+                tr, self.u, type_params=self._type_params, const_owner=self._const_owner
+            )
+
+        param_types = tuple(
+            ir.IrParam(
+                name=name,
+                type=reference_to(resolve(tr), RefShape.IMMUT),
+                ref_shape=RefShape.IMMUT,
+            )
+            for name, tr in zip(e.params, sig[0])
+        )
+        rtr = sig[1]
+        known = rtr is not None and getattr(rtr, "name", "?") not in ("?", "")
+        return param_types, resolve(rtr) if known else None
 
     def _lower_PipeResultExpr(self, e, ctx=None):
         """Does:    lowers `$=`, `$!` or `$#` to a read of the active pipe temporary.

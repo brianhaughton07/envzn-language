@@ -94,7 +94,7 @@ def declaration_items(doc: dict | None) -> list[dict]:
 # Compiler-synthesised names. An operator is declared `METHOD operator [](…)`
 # and mangled to `__op_index__`; offering that as something to type would be
 # offering a name the developer cannot write. (Same mangling that makes W10027
-# misfire — envzn-internals #193.)
+# misfire.)
 _MANGLED = re.compile(r"^__.*__$")
 
 

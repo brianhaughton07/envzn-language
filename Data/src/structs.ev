@@ -13,29 +13,40 @@ MODULE Data
 /// out of scope.
 ///
 /// `nullSentinels` are the cell texts read as NULL in addition to an empty field
-/// (DESIGN.md §7.5) — pandas' `na_values`. A whitespace-only field is NOT null;
+/// — pandas' `na_values`. A whitespace-only field is NOT null;
 /// it is a present *blank*, which is the two-state distinction `isNull` vs
 /// `isBlank` rests on.
 STRUCT CsvOptions {
+    // The field separator.
     binary delimiter                    // default ','
+    // The quote character that wraps a field holding structural characters.
     binary quote                        // default '"'
+    // Whether the first record is a header of column names.
     boolean hasHeader                  // default TRUE
+    // Whether header names are trimmed of surrounding whitespace.
     boolean trimHeaderNames            // default FALSE
+    // Whether a repeated header name gets a numeric suffix.
     boolean autoSuffixDuplicateNames   // default TRUE — else duplicate headers FAIL the read
+    // The cell texts read as NULL besides an empty field.
     String[] nullSentinels             // default ["NA","N/A","NULL"] — read as NULL
 }
 
 /// One measure of a `GroupBy.agg` call: which column, which reduction, and the
 /// name the result carries.
 STRUCT AggSpec {
+    // The name of the column to reduce.
     String column
+    // The reduction to apply.
     Agg fn
+    // The name of the result column.
     String as
 }
 
 /// ColumnSpec — one entry of a `CsvSource->requireColumns(...)` schema contract:
-/// a column name bound to the type it must have (DESIGN.md §7.4).
+/// a column name bound to the type it must have.
 STRUCT ColumnSpec {
+    // The column's name.
     String name
+    // The type the column must have.
     ColumnType type
 }

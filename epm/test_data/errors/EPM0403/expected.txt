@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0403] build:toolchain-stale: a toolchain module changed since it was built
+  in kapp/kdep/src
+  'kapp/kdep/src/Main.ev' is newer than lib/libkdep.dylib
+
+  Example:    epm build test after editing Networking/src
+  Corrected:  gmake bootstrap
+  See: epm/README.md §The toolchain is make's

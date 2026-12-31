@@ -24,6 +24,25 @@ _RULE = "return_proofs"
 _INCREMENTS = frozenset({"++pre", "--pre", "++post", "--post"})
 
 
+def _in_task_body(node_index, entry) -> bool:
+    """Does:    tells whether a RETURN's nearest body is a PARALLEL task's, not a LAMBDA's
+             or the method's.
+    When:    the RETURN claims above, before judging the RETURN against its method.
+    Expects: node_index: the program's NodeIndex. entry: the RETURN's entry in it.
+    Returns: True when, climbing from the RETURN, a ParallelStmt comes before any
+             LambdaExpr.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    for up in node_index.ancestors(entry):
+        if up.kind == "LambdaExpr":
+            return False
+        if up.kind == "ParallelStmt":
+            return True
+    return False
+
+
 def _plain(method) -> bool:
     """Does:    tests whether a method has one result or none: no pipe, no extra slots.
     When:    prove_returns, choosing which RETURNs it may judge.
@@ -90,6 +109,14 @@ def prove_returns(program, context) -> None:
         if type(method).__name__ not in ("MethodDecl", "ConversionOp") or not _plain(method):
             continue
         value = entry.node.expr
+        if _in_task_body(node_index, entry):
+            # I.L.ii(d): a task body is a VOID body, whatever the method returns. A bare
+            # RETURN ends the task and converts nothing; a value there is E2077 (the
+            # `task` situation), so it is never vouched.
+            if value is None:
+                vouch(program, entry.node, owed.RETURN_SHAPE_MATCHES, _RULE)
+                vouch(program, entry.node, owed.RETURN_VALUE_CONVERTS, _RULE)
+            continue
         if (value is None) == _void(method):
             vouch(program, entry.node, owed.RETURN_SHAPE_MATCHES, _RULE)
         if value is None and _void(method):

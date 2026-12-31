@@ -1,0 +1,39 @@
+// Counter.ev — a type the surf_I_K_iv_cloneSmoke case uses, ported from smokes/cloneSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// cloneSmoke / Counter.ev — Bug #23 Phase 2 / GROUP Collectable.
+//
+// Class with a `Stack[int32]` field declares AUTO METHOD clone(). The
+// cascade-failure check now passes for collection-typed fields whose
+// element type is value-shaped (Stack[int32] qualifies — int32 is a
+// _CLONEABLE_BUILTINS member). The AUTO body's default copy-assignment
+// of the underlying `std::stack<int32>` produces a deep copy by value.
+//
+// Class-element collections (e.g. Stack[ClonePerson]) are still rejected at
+// the analyzer pending L-13 closure (kernel collection clone() landing
+// alongside the kernel-previews compile pass).
+
+MODULE surface
+
+CLASS Counter IMPLEMENTS Cloneable {
+    INTERNAL Stack[int32] history
+    INTERNAL int32 latest
+
+    INIT() {
+        .history := CREATE Stack[int32]()
+        .latest = 0
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD push(int32 v) {
+        .latest = v
+    }
+
+    METHOD getLatest() RETURNS int32 {
+        RETURN (.latest)
+    }
+}

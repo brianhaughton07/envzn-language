@@ -1,0 +1,16 @@
+// Doubler.ev — a type the surf_I_N_namespaceFacadeSmoke case uses, ported from smokes/namespaceFacadeSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// A trivial sibling class the namespace façade calls into.
+FINAL CLASS Doubler {
+    INIT() { }
+
+    METHOD run(int32 x) RETURNS int32 {
+        RETURN (x * 2)
+    }
+}

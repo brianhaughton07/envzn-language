@@ -1625,6 +1625,10 @@ class BreakStmt(_NodeMeta):
     # statement — which is what keeps the emit byte-identical. Declared
     # LAST because these nodes are built positionally.
     label: str | None = None
+    # Set by the parser when it refused this jump (E4004 / E4005: no loop to leave).
+    # The build already fails; the analyzer does not read it as a terminator, so the
+    # statement after it is not reported unreachable (E4001) for the same mistake.
+    refused: bool = False
 
 
 @dataclass
@@ -1635,6 +1639,10 @@ class ContStmt(_NodeMeta):
     # statement — which is what keeps the emit byte-identical. Declared
     # LAST because these nodes are built positionally.
     label: str | None = None
+    # Set by the parser when it refused this jump (E4004 / E4005: no loop to leave).
+    # The build already fails; the analyzer does not read it as a terminator, so the
+    # statement after it is not reported unreachable (E4001) for the same mistake.
+    refused: bool = False
 
 
 @dataclass
@@ -2378,6 +2386,12 @@ class ClassDecl:
     #   dropped_arm_reads  every name read in a compile-time `WHEN T IS` arm the
     #                      instance dropped: still read in the source (W10091)
     dropped_arm_reads: frozenset = frozenset()
+    # ── ENTRY OPTIONS — set by analyze/entry_options.synthesize on the options class of a
+    # `TaskStarterWithOptions OF T` entry: the command-line word of every option the
+    # generated `given(name)` answers for (the command field excluded), in field order.
+    # None on every other class (an options class with no options holds `()`).
+    # entry_options_diagnostics checks each `given` call's argument against it (E9075).
+    entry_option_words: tuple | None = None
 
     # Derived flags over `class_kind`. Mutually exclusive: a NAMESPACE
     # is NOT a singleton. Sites that want "static receiver: singleton OR namespace"
@@ -2506,12 +2520,15 @@ class ForeignDecl(_NodeMeta):
     # ("Remove it") would break the build. Declares intent at the site rather
     # than teaching the analyzer a list of kernel symbol names.
     called_by_emitter: bool = False
-    # The concrete class a `Dictionary[String, String, H]` return is MARSHALLED
-    # into (`ChainedHashDictionary[String, String, H]`), stamped by the analyzer
-    # (`analyze/foreign_marshal.py`) so the class is a use COLLECT sees and
-    # RETARGET points at its instance, rather than the emitter rebuilding it by
-    # name, a use no source line names. None for every other return.
+    # DEAD-CANDIDATE 2026-12-12 — a Dictionary return is expanded into ordinary
+    # statements by `analyze/foreign_marshal.py` (I.N(h.xi)), so nothing stamps or
+    # reads this any more; remove after a clean full-suite run.
     marshal_impl: object | None = None
+    # The `Dictionary[String, String, H]` a binding was declared to return, kept by
+    # `analyze/foreign_marshal.py` when it turns the C crossing into `String[]` and
+    # expands each call into the statements that build the dictionary. None for every
+    # other return.
+    dictionary_return: object | None = None
     # The C prototype the module's catalog gives this binding (one C type per
     # parameter, and the return), stamped by `check_against_c_catalog` and carried
     # onto `IrForeignBind`. Empty / None with no catalog (single-file mode).

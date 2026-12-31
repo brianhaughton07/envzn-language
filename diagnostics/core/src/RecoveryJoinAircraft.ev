@@ -1,0 +1,13 @@
+// diagnostics / core / src/RecoveryJoinAircraft.ev — ported from smokes_archived/recoveryJoinSmoke/Aircraft.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS RecoveryJoinAircraft IMPLEMENTS RecoveryJoinConveyance {
+    INIT() { }
+    METHOD payloadKg() RETURNS int32 { RETURN (5000) }
+    METHOD altitudeCeiling() RETURNS int32 { RETURN (12000) }   // concrete-only — hidden by the lens
+}

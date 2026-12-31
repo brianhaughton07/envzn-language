@@ -85,6 +85,7 @@
 
 from __future__ import annotations
 
+import dataclasses as _dc
 import os
 
 from compiler.common.ast_nodes import (
@@ -101,6 +102,7 @@ from compiler.common.ast_nodes import (
     FieldAccess,
     MultiAssignStmt,
     UnaryExpr,
+    IntLit,
     MethodCallExpr,
     NdForEachStmt,
 )
@@ -242,7 +244,7 @@ def _walk_stmts(stmts, types, ctx=None, n_enclosing: int = 1) -> None:
 
 def _apply_rules(s, types, ctx=None, n_enclosing: int = 1, prev=()) -> None:
     """Does:    dispatches the rules registered for one statement: the A2 survey, A1 and A3 on a
-             WHILE, A2-nd-coord on an N-D FOR-IN, then A2-read.
+             WHILE, A1c on a C-style FOR, A2-nd-coord on an N-D FOR-IN, then A2-read.
     When:    _walk_stmts, for each statement not owned by a proven HOTLOOP.
     Expects: s: the statement. types: the resolved expression types. ctx: accumulator name ->
              declaration, or None. n_enclosing: the enclosing trip-bound product. prev: the
@@ -257,6 +259,8 @@ def _apply_rules(s, types, ctx=None, n_enclosing: int = 1, prev=()) -> None:
     if isinstance(s, WhileStmt):
         _rule_a1_induction_increment(s, types)
         _rule_a3_accumulator(s, types, ctx or {}, n_enclosing)
+    if type(s).__name__ == "CStyleForStmt":
+        _rule_a1c_cstyle_step(s, types)
     if isinstance(s, NdForEachStmt):
         _rule_a2_nd_coord(s, types)
     _rule_a2_read(s, types, prev)
@@ -455,6 +459,13 @@ def _rule_a2_read(s, types, prev=()) -> None:
                 _collect(st, var, subs, set(), set())
     else:
         for st in body:
+            # A WHILE's guard bounds `var` only until the first increment: a read after it can
+            # be `arr[n]`. The hoisted check covers [start, n), so the reads it licenses stop
+            # there. (A ForStmt's body never writes `var`; it returned above.)
+            if isinstance(s, WhileStmt):
+                steps: list = []
+                if _only_increment_writes([st], var, steps) and steps:
+                    break
             if any(True for _ in _blocks(st)):
                 continue
             _collect(st, var, subs, set(), set())
@@ -1551,24 +1562,15 @@ def _a4_is_shift_target(st, a, j) -> bool:
 
 
 def _a4_is_unit_decrement(st, j) -> bool:
-    """Does:    recognises `j = j - 1`.
+    """Does:    recognises a unit decrement of `j`: `j = j - 1`, `j--` or `--j`.
     When:    _rule_a4_dominated_writes.
     Expects: st: a statement. j: the counter's name.
-    Returns: True for that assignment.
+    Returns: True for any of the three.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
     """
-    if not (isinstance(st, AssignStmt) and st.name == j and not st.chain and st.op == "="):
-        return False
-    x = st.expr
-    return (
-        isinstance(x, BinaryExpr)
-        and x.op == "-"
-        and isinstance(x.left, VarRef)
-        and x.left.name == j
-        and const_int(x.right) == 1
-    )
+    return _unit_step(st, j, "-") is not None
 
 
 def _a4_guard_floor(cond, j) -> bool:
@@ -1844,40 +1846,27 @@ def _window_shape(outer, n):
         incs: list = []
         if not _only_increment_writes(body[k + 1 :], i, incs) or len(incs) != 1:
             continue
-        if any(
-            _a4_writes(x, i)
-            for x in body[k + 1 :]
-            if not (isinstance(x, AssignStmt) and x.name == i)
-        ):
+        if any(_a4_writes(x, i) for x in body[k + 1 :] if _unit_increment(x, i) is None):
             continue
         reads: list = []
         for x in ib[:-1]:
             _window_reads(x, i, j, reads)
         if not reads:
             continue
-        return i, bound, nl, (st, j), reads, incs, ib[-1].expr
+        return i, bound, nl, (st, j), reads, incs, _unit_increment(ib[-1], j)
     return None
 
 
 def _a4_is_unit_increment(st, v) -> bool:
-    """Does:    recognises `v = v + 1`.
+    """Does:    recognises a unit increment of `v`: `v = v + 1`, `v++` or `++v`.
     When:    _window_shape.
     Expects: st: a statement. v: the variable's name.
-    Returns: True for that assignment.
+    Returns: True for any of the three.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
     """
-    if not (isinstance(st, AssignStmt) and st.name == v and not st.chain and st.op == "="):
-        return False
-    x = st.expr
-    return (
-        isinstance(x, BinaryExpr)
-        and x.op == "+"
-        and isinstance(x.left, VarRef)
-        and x.left.name == v
-        and const_int(x.right) == 1
-    )
+    return _unit_increment(st, v) is not None
 
 
 def _window_reads(node, i, j, out) -> None:
@@ -2095,7 +2084,8 @@ def _rule_a3_accumulator(s: WhileStmt, types, ctx: dict, n_enclosing: int = 1) -
 
 
 def _accumulates(stmts, ctx):
-    """Does:    yields (name, addend) for every `x = x + E` in a block, STOPPING at a nested loop.
+    """Does:    yields (name, addend) for every `x = x + E` in a block, and (name, 1) for every
+             `x++`, STOPPING at a nested loop.
     When:    _rule_a3_accumulator and _a3_census; itself.
     Expects: stmts: the block's statements. ctx: unused here.
     Returns: a generator of pairs.
@@ -2120,15 +2110,19 @@ def _accumulates(stmts, ctx):
             and st.expr.left.name == st.name
         ):
             yield (st.name, st.expr.right)
+        x = getattr(st, "expr", None) if type(st).__name__ == "ExprStmt" else None
+        if isinstance(x, UnaryExpr) and _unit_increment(st, getattr(x.expr, "name", "")):
+            yield (x.expr.name, IntLit(value=1, text="1", bits=1))  # `acc++` adds one
         for block in _stmt_child_blocks(st):
             yield from _accumulates(block, ctx)
 
 
 def _accum_exprs(stmts, acc):
-    """Does:    yields EVERY `acc + E` BinaryExpr for accumulator `acc`: one per site.
+    """Does:    yields EVERY `acc + E` BinaryExpr, and every `acc++` UnaryExpr, for accumulator
+             `acc`: one per site.
     When:    _rule_a3_accumulator, stamping a proven accumulator; itself.
     Expects: stmts: the block's statements. acc: the accumulator's name.
-    Returns: a generator of BinaryExpr nodes.
+    Returns: a generator of BinaryExpr and UnaryExpr nodes.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -2148,13 +2142,16 @@ def _accum_exprs(stmts, acc):
             and st.expr.op == "+"
         ):
             yield st.expr
+        inc = _unit_increment(st, acc)
+        if isinstance(inc, UnaryExpr):
+            yield inc  # `acc++`, the accumulate of one
         for block in _stmt_child_blocks(st):
             yield from _accum_exprs(block, acc)
 
 
 def _only_accumulate_writes(stmts, acc: str) -> bool:
     """Does:    tells whether every statement named `acc` in a block, nested blocks included, is the
-             accumulate `acc = acc + E`.
+             accumulate `acc = acc + E` or `acc++`, and no other `++` / `--` touches `acc`.
     When:    _rule_a3_accumulator.
     Expects: stmts: the block's statements. acc: the accumulator's name.
     Returns: True when no other write is found.
@@ -2163,6 +2160,12 @@ def _only_accumulate_writes(stmts, acc: str) -> bool:
     Errors:  never.
     """
     for st in stmts:
+        if isinstance(_unit_increment(st, acc), UnaryExpr):
+            continue  # `acc++` is the accumulate `acc = acc + 1` (#705)
+        # A `--`, or a `++` inside an expression, has no `name` and changes the accumulator
+        # outside the proven sum.
+        if _incdec_of(_own_parts(st), acc):
+            return False
         if getattr(st, "name", None) == acc:
             if not (
                 isinstance(st, AssignStmt)
@@ -2251,23 +2254,168 @@ def _rule_a1_induction_increment(s: WhileStmt, types) -> None:
     # The loop variable must not be reassigned anywhere in the body other than by
     # the increment itself — any other write breaks the `i <= n - 1` fact.
     incs: list = []
-    if not _only_increment_writes(s.body, var, incs):
-        _why(
-            s, "`%s` is written in the body by something other than `%s = %s + 1`" % (var, var, var)
-        )
+    looped: list = []
+    if not _only_increment_writes(s.body, var, incs, looped):
+        _why(s, "`%s` is written in the body by something other than a unit increment" % var)
         return
     if not incs:
-        _why(s, "no `%s = %s + 1` increment found in the body" % (var, var))
+        _why(s, "no `%s = %s + 1` / `%s++` increment found in the body" % (var, var, var))
         return
-    for inc in incs:
-        # The increment's own result width must match the bound's, or the
-        # `i <= n - 1 <= T.max - 1` chain is about a different T.
-        iw = width_bounds(resolved_of(types, inc))
-        if iw != wb:
-            _why(s, "increment width %s != bound width %s" % (iw, wb))
-            continue
-        inc.unchecked = True
-        _why(s, "ELIDED `%s = %s + 1` (guard `%s < bound`, width %s)" % (var, var, var, wb))
+    # ONE increment per iteration. The guard bounds `i` before the first; a second runs
+    # from `i <= n` and can pass T.max (`i = i + 1  i = i + 1` at i = n - 1 = T.max - 1).
+    # One inside a nested loop runs any number of times.
+    if len(incs) != 1 or looped:
+        _why(s, "`%s` is incremented more than once per iteration" % var)
+        return
+    (inc,) = incs
+    # The increment's own result width must match the bound's, or the
+    # `i <= n - 1 <= T.max - 1` chain is about a different T. A `++` has its operand's width.
+    iw = width_bounds(resolved_of(types, inc.expr if isinstance(inc, UnaryExpr) else inc))
+    if iw != wb:
+        _why(s, "increment width %s != bound width %s" % (iw, wb))
+        return
+    inc.unchecked = True
+    _why(s, "ELIDED the increment of `%s` (guard `%s < bound`, width %s)" % (var, var, wb))
+
+
+def _rule_a1c_cstyle_step(s, types) -> None:
+    """Does:    proves the step `i++` / `++i` / `i = i + 1` of a C-style `FOR (T i = …; i < n; i++)`
+             cannot overflow, and marks it unchecked (#705).
+    When:    _apply_rules, for a CStyleForStmt.
+    Expects: s: the CStyleForStmt. types: the resolved expression types.
+    Returns: nothing.
+    Mutates: the step's `unchecked` (the `++` UnaryExpr, carried by build_ir as
+             IrUnary.overflow_proven, or the `i + 1` BinaryExpr, as IrBinary.overflow_proven);
+             stderr, through _why, under EV_LOOP_ELISION_REPORT=1.
+    Fails:   leaves the check when the guard is not `i < n` on the declared variable, the bound
+             has no integer-primitive type or a different width from `i`, the step is not a
+             unit increment of `i`, or the condition or body writes `i`.
+    Errors:  never.
+
+    A1's proof, for the step instead of an in-body increment: the step runs only after a body
+    entered with `i < n` held (a CONTINUE goes to the step from inside that body), and nothing
+    else writes `i`, so `i <= n - 1 <= T.max - 1` and `i + 1 <= T.max`. `<=` is refused at
+    _counted_guard, as for A1.
+    """
+    init = getattr(s, "init", None)
+    var, bound = _counted_guard(getattr(s, "cond", None))
+    if not isinstance(init, VarDecl) or var is None or var != init.name:
+        _why(s, "C-style FOR guard is not `i < n` on its own variable")
+        return
+    e = _unit_increment(getattr(s, "step", None), var)
+    if e is None:
+        _why(s, "C-style FOR step is not `%s++`, `++%s` or `%s = %s + 1`" % (var, var, var, var))
+        return
+    wb = width_bounds(resolved_of(types, bound))
+    if wb is None or width_bounds(resolved_of(types, getattr(e, "expr", None) or e)) != wb:
+        _why(s, "C-style FOR bound has no integer type of `%s`'s width" % var)
+        return
+    incs: list = []
+    if _incdec_of(s.cond, var) or not _only_increment_writes(s.body, var, incs) or incs:
+        _why(s, "`%s` is written in the C-style FOR's condition or body" % var)
+        return
+    e.unchecked = True
+    _why(s, "ELIDED the step of `%s` (guard `%s < bound`, width %s)" % (var, var, wb))
+
+
+def _unit_step(st, var: str, sign: str):
+    """Does:    recognises a statement that moves `var` by exactly one: `var = var + 1`, `var++`,
+             `++var` for sign "+"; `var = var - 1`, `var--`, `--var` for sign "-". Each spelling is
+             one rule (#705): proven, or checked, as the others are.
+    When:    _unit_increment; _a4_is_unit_decrement.
+    Expects: st: a statement. var: the variable's name. sign: "+" or "-".
+    Returns: the node a proof stamps `unchecked` on: the `var ± 1` BinaryExpr, or the step
+             UnaryExpr; None for any other statement.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if isinstance(st, AssignStmt):
+        e = st.expr
+        if (
+            st.name == var
+            and not st.chain
+            and st.op == "="
+            and isinstance(e, BinaryExpr)
+            and e.op == sign
+            and isinstance(e.left, VarRef)
+            and e.left.name == var
+            and const_int(e.right) == 1
+        ):
+            return e
+        return None
+    u = getattr(st, "expr", None) if type(st).__name__ == "ExprStmt" else None
+    if (
+        isinstance(u, UnaryExpr)
+        and u.op in (sign * 2 + "post", sign * 2 + "pre")
+        and isinstance(u.expr, VarRef)
+        and u.expr.name == var
+    ):
+        return u
+    return None
+
+
+def _unit_increment(st, var: str):
+    """Does:    recognises a statement that adds exactly one to `var`: `var = var + 1`, `var++` or
+             `++var`. The three are one rule (#705): each is proven, or checked, as the others are.
+             _unit_step(st, var, "+").
+    When:    _only_increment_writes, _only_accumulate_writes, _accumulates, _accum_exprs,
+             _rule_a1c_cstyle_step, _window_shape and _a4_is_unit_increment.
+    Expects: st: a statement. var: the variable's name.
+    Returns: the node a proof stamps `unchecked` on: the `var + 1` BinaryExpr, or the `++`
+             UnaryExpr; None for any other statement.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return _unit_step(st, var, "+")
+
+
+def _own_parts(st) -> list:
+    """Does:    lists a statement's own field values, leaving out its nested blocks.
+    When:    _only_increment_writes and _only_accumulate_writes, so _incdec_of reads only the
+             statement's own expressions and leaves the nested statements to their recursion.
+    Expects: st: a statement.
+    Returns: every dataclass field value of `st` that is not one of the blocks _stmt_child_blocks
+             yields for it (a statement list, or a field holding a statement with a body).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if not _dc.is_dataclass(st) or isinstance(st, type):
+        return []
+    blocks = list(_stmt_child_blocks(st))
+    out = []
+    for f in _dc.fields(st):
+        v = getattr(st, f.name, None)
+        if not any(v is b or (len(b) == 1 and v is b[0]) for b in blocks):
+            out.append(v)
+    return out
+
+
+def _incdec_of(node, var: str) -> bool:
+    """Does:    tells whether a `++` / `--` on `var` appears under a node.
+    When:    _only_increment_writes and _only_accumulate_writes, for each statement's own
+             expressions; _rule_a1c_cstyle_step, on the condition.
+    Expects: node: an AST node, a list of them, or any field value. var: the variable.
+    Returns: True when a UnaryExpr `++` / `--` (prefix or postfix) of the bare VarRef `var` is
+             found under it.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if isinstance(node, UnaryExpr):
+        if (
+            node.op in ("++post", "++pre", "--post", "--pre")
+            and isinstance(node.expr, VarRef)
+            and node.expr.name == var
+        ):
+            return True
+    if isinstance(node, (list, tuple)):
+        return any(_incdec_of(x, var) for x in node)
+    if not _dc.is_dataclass(node) or isinstance(node, type):
+        return False
+    return any(_incdec_of(getattr(node, f.name, None), var) for f in _dc.fields(node))
 
 
 def _why(s, msg: str) -> None:
@@ -2309,41 +2457,46 @@ def _counted_guard(cond):
     return (cond.left.name, cond.right)
 
 
-def _only_increment_writes(stmts, var: str, out: list) -> bool:
-    """Does:    tells whether every write to `var` in a block is `var = var + 1`, collecting those
-             increments.
-    When:    _rule_a2_read, _rule_a1_induction_increment, _window_shape and _survey_a2; itself.
+def _only_increment_writes(
+    stmts, var: str, out: list, looped: list | None = None, _in_loop: bool = False
+) -> bool:
+    """Does:    tells whether every write to `var` in a block is a unit increment (`var = var + 1`,
+             `var++` or `++var`), collecting those increments.
+    When:    _rule_a2_read, _rule_a1_induction_increment, _rule_a1c_cstyle_step, _window_shape and
+             _survey_a2; itself.
     Expects: stmts: the block's statements. var: the loop variable. out: the list to append each
-             increment's BinaryExpr to.
+             increment's node to (see _unit_increment). looped: when given, the list to append
+             each increment that sits inside a nested loop to (it may run many times per
+             iteration). _in_loop: internal, True below a nested loop.
     Returns: True when no other write is found.
-    Mutates: out.
-    Fails:   returns False for any other assignment, any `++`/`--`, or any nested-scope write: a
-             reassigned loop variable has no provable range.
+    Mutates: out; looped.
+    Fails:   returns False for any other assignment, a `--`, a `++` inside an expression
+             (`a[i++]`), or any nested-scope write: a reassigned loop variable has no provable
+             range.
     Errors:  never.
     """
     for s in stmts:
+        inc = _unit_increment(s, var)
+        if inc is not None:
+            out.append(inc)
+            if _in_loop and looped is not None:
+                looped.append(inc)
+            continue
         if isinstance(s, AssignStmt) and s.name == var and not s.chain:
-            e = s.expr
-            if (
-                s.op == "="
-                and isinstance(e, BinaryExpr)
-                and e.op == "+"
-                and isinstance(e.left, VarRef)
-                and e.left.name == var
-                and const_int(e.right) == 1
-            ):
-                out.append(e)
-                continue
             return False  # some other write to the loop variable
-        # `++`/`--` and compound self-assignment forms are not the proven shape.
+        # Compound self-assignment forms are not the proven shape.
         if getattr(s, "name", None) == var and type(s).__name__ in (
-            "IncDecStmt",
             "SelfAssignStmt",
             "MultiAssignStmt",
         ):
             return False
+        # A `--`, or a `++` inside an expression, has no `name`: any one on `var` in this
+        # statement's own expressions is a write the proof does not model (#705).
+        if _incdec_of(_own_parts(s), var):
+            return False
+        inner = _in_loop or _is_loop(s)
         for block in _stmt_child_blocks(s):
-            if not _only_increment_writes(block, var, out):
+            if not _only_increment_writes(block, var, out, looped, inner):
                 return False
     return True
 

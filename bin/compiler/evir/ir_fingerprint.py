@@ -320,7 +320,7 @@ def stamping_files(root: Path) -> tuple:
     """
     # RESOLVE ONCE, key everything on that. The disk cache keyed on
     # `root.resolve()` while the memory cache keyed on the path as given, so
-    # `compiler-development/compiler` and its absolute spelling were two entries
+    # a relative compiler path and its absolute spelling were two entries
     # for one tree — and the relative one paid a full 480 ms re-derivation on
     # every call while the absolute one hit in 9 ms.
     root = Path(root).resolve()

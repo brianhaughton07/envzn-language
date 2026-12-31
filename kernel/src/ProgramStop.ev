@@ -1,0 +1,25 @@
+/*
+ ProgramStop.ev — the ProgramStop class, raised by a kernel wait while the program is stopping.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Raised by a blocking kernel call (a ThreadCondition wait, Channel send and receive,
+/// Future.await, Task.sleep, WorkerPool's waits) once the program is stopping: a PANIC that
+/// nothing recovers has begun the stop, and every thread unwinds so its CLEANUPs run. It is
+/// the stop's consequence, never a reason of its own: the report names the PANIC that began
+/// the stop. Inside a CLEANUP no wait raises it.
+///
+/// No RECOVER can name it (E4016), so no code can swallow a stop; only the program's entry
+/// frames handle it.
+CLASS ProgramStop EXTENDS Error {
+    /// Creates the error with message.
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

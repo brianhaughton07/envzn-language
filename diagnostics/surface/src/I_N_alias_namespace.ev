@@ -1,0 +1,34 @@
+// diagnostics / surface / src/I_N_alias_namespace.ev — Section I.N(d.iv), ALIAS Namespace: every function of a namespace, bare-callable in this file.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// Every Math function is bare-callable in this file only. It cannot share a file with
+// ALIAS Math.cubeRoot: the two would bind cubeRoot twice (E2108).
+ALIAS Math
+
+CLASS SurfINAliasNamespace {
+    INIT() { }
+
+    // aliasWholeNsSmoke — #48 ALIAS whole-namespace form ("import all functions").
+    // `ALIAS Math` (a bare namespace, no member) imports EVERY Math function as a
+    // bare-callable name for this file: `cubeRoot(x)` resolves to `Math.cubeRoot(x)`.
+    // Each imported name that would collide with a local method / another alias is a
+    // hard error (E2108).
+    //
+    // Ported from smokes/aliasWholeNsSmoke.
+    METHOD surf_I_N_aliasWholeNsSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("aliasWholeNsSmoke: #48 ALIAS — whole-namespace import (`ALIAS Math`)")
+
+        // Bare `cubeRoot` / `abs` resolve to Math.cubeRoot / Math.abs via the import.
+        float64 root = cubeRoot(27.0)
+        boolean near3 = (root > 2.99 AND root < 3.01)
+        r->expectBool("whole-ns bare cubeRoot(27)=3", near3, TRUE)
+
+        int32 a = abs(-5)
+        r->expectInt("whole-ns bare abs(-5)=5", a, 5)
+    }
+}

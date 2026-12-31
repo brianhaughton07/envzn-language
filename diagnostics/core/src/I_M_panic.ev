@@ -1,0 +1,417 @@
+// diagnostics / core / src/I_M_panic.ev — Part I.M.ii: PANIC is caught by the
+// RECOVER that names its type, CLEANUP runs during the unwind, FINALLY runs on
+// every exit. Level 2 has no terminate cases: every PANIC here is caught.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIMPanic {
+    INIT() { }
+
+    METHOD failDeep(int32 depth) RETURNS int32 {
+        IF depth == 0 THEN {
+            PANIC CoreError("deep")
+        }
+        RETURN (failDeep(depth - 1) + 1)
+    }
+
+    // I.M.ii(b) — a PANIC is caught by the RECOVER for its type, also from
+    // several calls down, and carries its message.
+    METHOD core_I_M_ii_recoverCatches(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii RECOVER catches a PANIC of its type")
+        boolean caught = FALSE
+        String msg := ""
+        TRY {
+            int32 never = failDeep(3)
+            IF never != 0 THEN { caught = FALSE }
+        }
+        RECOVER (CoreError e) {
+            caught = TRUE
+            msg := ("$1")->format(e->message())
+        }
+        r->expectBool("caught across three calls", caught, TRUE)
+        r->expectString("the message travels with the error", msg, "deep")
+    }
+
+    // I.M.ii(b.i) — several RECOVER clauses are matched by type, top to bottom.
+    METHOD core_I_M_ii_matchedByType(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii(b.i) the RECOVER that names the type runs")
+        int32 which = 0
+        TRY {
+            PANIC CoreOtherError("other")
+        }
+        RECOVER (CoreError e) {
+            which = 1
+        }
+        RECOVER (CoreOtherError e) {
+            which = 2
+        }
+        r->expectInt("the second clause matched", which, 2)
+        int32 kernelError = 0
+        TRY {
+            int32 zero = 0
+            int32 q = 10 / zero
+            IF q != 0 THEN { kernelError = 0 }
+        }
+        RECOVER (MathError e) {
+            kernelError = 1
+        }
+        r->expectInt("a kernel MathError (division by zero) is matched", kernelError, 1)
+    }
+
+    // I.M.ii(b.i) — a RECOVER names a type and catches its descendants: an error
+    // three levels below Error is caught by a clause naming any ancestor, the first
+    // matching clause wins, and a TRY whose clauses all miss passes it outward. The
+    // chain is Error → MathError (kernel) → CoreMidError → CoreDeepError (this
+    // module), so the parent walk crosses the module boundary (LENS_LOWERING_DESIGN
+    // §13.1, Phase 3; X8, X22).
+    METHOD core_I_M_ii_recoverAncestor(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii(b.i) a RECOVER naming an ancestor catches a descendant")
+        int32 which = 0
+        String msg := ""
+        TRY {
+            PANIC CoreDeepError("three down")
+        }
+        RECOVER (CoreOtherError e) {
+            which = 1
+        }
+        RECOVER (CoreMidError e) {
+            which = 2
+            msg := ("$1")->format(e->message())
+        }
+        RECOVER (MathError e) {
+            which = 3
+        }
+        r->expectInt("the first clause naming an ancestor matched", which, 2)
+        r->expectString("the message travels through the lens", msg, "three down")
+        String kernelMsg := ""
+        TRY {
+            PANIC CoreDeepError("as MathError")
+        }
+        RECOVER (MathError e) {
+            kernelMsg := ("$1")->format(e->message())
+        }
+        r->expectString("a module error is caught as the kernel's MathError", kernelMsg, "as MathError")
+        int32 inner = 0
+        int32 outer = 0
+        TRY {
+            TRY {
+                PANIC CoreDeepError("passes out")
+            }
+            RECOVER (CoreError e) {
+                inner = 1
+            }
+        }
+        RECOVER (MathError e) {
+            outer = 1
+        }
+        r->expectInt("the inner TRY's clause missed", inner, 0)
+        r->expectInt("the outer TRY caught it", outer, 1)
+    }
+
+    // I.M.ii(b.iii) — the unwind runs CLEANUP on every owned object it leaves,
+    // in reverse order.
+    METHOD core_I_M_ii_cleanupOnUnwind(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii(b.iii) CLEANUP runs during the unwind")
+        CoreLog log := CREATE CoreLog()
+        int32 seenInRecover = -1
+        TRY {
+            CoreGuard a := CREATE CoreGuard(1, log)
+            CoreGuard b := CREATE CoreGuard(2, log)
+            PANIC CoreError("unwind")
+        }
+        RECOVER (CoreError e) {
+            seenInRecover = log->value()
+        }
+        r->expectInt("b then a had ended when RECOVER ran", seenInRecover, 21)
+    }
+
+    // I.M.ii(b.ii) — FINALLY runs on every exit: normal, and after a RECOVER.
+    METHOD core_I_M_ii_finallyAlwaysRuns(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii(b.ii) FINALLY runs on every exit path")
+        int32 normal = 0
+        TRY {
+            normal = 1
+        }
+        RECOVER (CoreError e) {
+            normal = -1
+        }
+        FINALLY {
+            normal = normal * 10 + 2
+        }
+        r->expectInt("after a normal TRY", normal, 12)
+        int32 caught = 0
+        TRY {
+            PANIC CoreError("finally")
+        }
+        RECOVER (CoreError e) {
+            caught = 1
+        }
+        FINALLY {
+            caught = caught * 10 + 2
+        }
+        r->expectInt("after a RECOVER", caught, 12)
+    }
+
+    // Ported from smokes_archived/cleanupUnwindSmoke (I.M.ii).
+    METHOD core_I_M_ii_cleanupUnwindSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii cleanupUnwindSmoke: CLEANUP on PANIC unwind (reverse construction order)")
+
+        boolean caught = FALSE
+        TRY {
+            Guard g1 := CREATE Guard(1)
+            Guard g2 := CREATE Guard(2)
+            Guard g3 := CREATE Guard(3)
+            PANIC MathError("unwind boom")
+        }
+        RECOVER (MathError e) {
+            caught = TRUE
+        }
+        printline("recovered")
+        r->expectBool("PANIC through 3-Guard scope was caught", caught, TRUE)
+    }
+
+    // Ported from smokes_archived/ctorPanicOrderSmoke (I.M.ii).
+    METHOD core_I_M_ii_ctorPanicOrderSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii ctorPanicOrderSmoke: ctor constructs a later-sorting Error subclass (out-of-line body)")
+        Alpha a := CREATE Alpha(7)
+        r->expectInt("normal construction path", a->value(), 7)
+    }
+
+    // Ported from smokes_archived/errorCauseSmoke (I.M.ii).
+    METHOD core_I_M_ii_errorCauseSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── (1) cause-wrapping / chaining ──
+        r->beginSection("I.M.ii errorCauseSmoke: cause-wrapping")
+        boolean caught = FALSE
+        boolean hadCause = FALSE
+        int64 causeLen = 0
+        boolean causeMatched = FALSE
+        TRY {
+            PANIC ChainedError("wrapper failed", "root cause: disk full")
+        }
+        RECOVER (ChainedError e) {
+            caught = TRUE
+            hadCause = e->hasCause()
+            causeLen = e->cause()->length()
+            String c := ("$1")->format(e->cause())
+            causeMatched = c->equals("root cause: disk full")
+        }
+        r->expectBool("chained error caught", caught, TRUE)
+        r->expectBool("hasCause() TRUE when chained", hadCause, TRUE)
+        r->expectInt("cause length is 21", causeLen, 21)
+        r->expectBool("cause reads back correctly", causeMatched, TRUE)
+
+        // ── (2) a plain error has no cause ──
+        r->beginSection("I.M.ii errorCauseSmoke: no cause")
+        boolean plainHadCause = TRUE
+        TRY {
+            PANIC MathError("plain error")
+        }
+        RECOVER (MathError e) {
+            plainHadCause = e->hasCause()
+        }
+        r->expectBool("hasCause() FALSE when unchained", plainHadCause, FALSE)
+
+        // ── (3) error code ──
+        r->beginSection("I.M.ii errorCauseSmoke: error code")
+        int32 gotCode = 0
+        TRY {
+            PANIC ChainedError("coded failure", "cause", 42)
+        }
+        RECOVER (ChainedError e) {
+            gotCode = e->getErrorCode()
+        }
+        r->expectInt("getErrorCode() returns the code", gotCode, 42)
+
+        // ── (4) throw-site injection on the main thread ──
+        r->beginSection("I.M.ii errorCauseSmoke: throw-site injection (main thread)")
+        boolean fileInjected = FALSE
+        boolean lineInjected = FALSE
+        boolean threadEmptyOnMain = FALSE
+        TRY {
+            PANIC MathError("site test")
+        }
+        RECOVER (MathError e) {
+            String fn := ("$1")->format(e->filename())
+            fileInjected = fn->length() > 0
+            lineInjected = e.line_number > 0
+            threadEmptyOnMain = e->threadName()->length() == 0
+        }
+        r->expectBool("filename injected", fileInjected, TRUE)
+        r->expectBool("line_number injected (> 0)", lineInjected, TRUE)
+        r->expectBool("threadName empty on main thread", threadEmptyOnMain, TRUE)
+
+        // ── (5) threadName inside a PARALLEL task (+ Step 4 propagation) ──
+        r->beginSection("I.M.ii errorCauseSmoke: throw-site injection (inside task)")
+        boolean taskErrCaught = FALSE
+        boolean taskThreadNonEmpty = FALSE
+        TRY {
+            CONCURRENT {
+                PARALLEL {
+                    PANIC MathError("in-task boom")
+                }
+            }
+        }
+        RECOVER (MathError e) {
+            taskErrCaught = TRUE
+            String tn := ("$1")->format(e->threadName())
+            taskThreadNonEmpty = tn->length() > 0
+        }
+        r->expectBool("in-task PANIC propagated out", taskErrCaught, TRUE)
+        r->expectBool("threadName carries the task name", taskThreadNonEmpty, TRUE)
+    }
+
+    // Ported from smokes_archived/errorSmoke (I.M.ii).
+    METHOD core_I_M_ii_errorSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.ii errorSmoke: PANIC / RECOVER by type")
+
+        boolean caughtFile = FALSE
+        TRY {
+            PANIC FileError("file boom")
+        }
+        RECOVER (FileError e) {
+            caughtFile = TRUE
+            String m := ("$1")->format(e->message())
+            r->expectBool("FileError message present", m->length() > 0, TRUE)
+        }
+        r->expectBool("FileError caught", caughtFile, TRUE)
+
+        boolean caughtOob = FALSE
+        TRY {
+            PANIC IndexOutOfBoundsError("index boom")
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            caughtOob = TRUE
+            String m := ("$1")->format(e->message())
+            r->expectBool("IndexOutOfBoundsError message present", m->length() > 0, TRUE)
+        }
+        r->expectBool("IndexOutOfBoundsError caught", caughtOob, TRUE)
+
+        boolean caughtMath = FALSE
+        TRY {
+            PANIC MathError("math boom")
+        }
+        RECOVER (MathError e) {
+            caughtMath = TRUE
+            String m := ("$1")->format(e->message())
+            r->expectBool("MathError message present", m->length() > 0, TRUE)
+        }
+        r->expectBool("MathError caught", caughtMath, TRUE)
+
+        boolean caughtProcess = FALSE
+        TRY {
+            PANIC ProcessError("process boom")
+        }
+        RECOVER (ProcessError e) {
+            caughtProcess = TRUE
+            String m := ("$1")->format(e->message())
+            r->expectBool("ProcessError message present", m->length() > 0, TRUE)
+        }
+        r->expectBool("ProcessError caught", caughtProcess, TRUE)
+
+        boolean caughtCompile = FALSE
+        TRY {
+            PANIC CompileError("compile boom")
+        }
+        RECOVER (CompileError e) {
+            caughtCompile = TRUE
+            String m := ("$1")->format(e->message())
+            r->expectBool("CompileError message present", m->length() > 0, TRUE)
+        }
+        r->expectBool("CompileError caught", caughtCompile, TRUE)
+
+        // EmptyHandleError — no-arg INIT (no message argument)
+        boolean caughtEmpty = FALSE
+        TRY {
+            PANIC EmptyHandleError()
+        }
+        RECOVER (EmptyHandleError e) {
+            caughtEmpty = TRUE
+        }
+        r->expectBool("EmptyHandleError caught", caughtEmpty, TRUE)
+
+        // ── multi-RECOVER dispatch: the matching clause runs ──
+        r->beginSection("I.M.ii errorSmoke: RECOVER dispatch")
+        int32 which = 0
+        TRY {
+            PANIC FileError("dispatch")
+        }
+        RECOVER (MathError e) {
+            which = 1
+        }
+        RECOVER (FileError e) {
+            which = 2
+        }
+        RECOVER (ProcessError e) {
+            which = 3
+        }
+        r->expectInt("dispatch selects FileError clause", which, 2)
+
+        // ── FINALLY runs after a caught throw ──
+        r->beginSection("I.M.ii errorSmoke: FINALLY")
+        boolean finallyRan = FALSE
+        TRY {
+            PANIC MathError("with finally")
+        }
+        RECOVER (MathError e) {
+            finallyRan = FALSE
+        }
+        FINALLY {
+            finallyRan = TRUE
+        }
+        r->expectBool("FINALLY ran after catch", finallyRan, TRUE)
+
+        // Bug #270 family: the kernel's internal throw helpers (_ev_math_throw,
+        // _value_array_throw_oob) must throw the Error VALUE so RECOVER catches it
+        // — not a _ev_unique<Error> handle that slips to the top-level catch-all.
+        r->beginSection("I.M.ii errorSmoke: internal throw helpers are catchable (Bug #270)")
+        boolean caughtDiv = FALSE
+        int64 b270zero = 0
+        TRY { int64 q := 7 ~/ b270zero } RECOVER (MathError e) { caughtDiv = TRUE }
+        r->expectBool("~/0 (helper-thrown) caught as MathError", caughtDiv, TRUE)
+        boolean b270oob = FALSE
+        int32[] arr = [1, 2, 3]
+        TRY { int32 x = arr[9] } RECOVER (IndexOutOfBoundsError e) { b270oob = TRUE }
+        r->expectBool("array OOB (helper-thrown) caught as IndexOutOfBoundsError", b270oob, TRUE)
+
+        // N-D arrays PANIC like the 1-D array above (2026-09-24). The per-axis
+        // check calls the same `_value_array_throw_oob`, but `_offset` was
+        // `noexcept`, so the throw became std::terminate — an abort no RECOVER
+        // could see. Variable coordinates, so no compile-time check intercepts.
+        int32 row = 5
+        int32 col = 1
+        boolean ndOob = FALSE
+        int32[3,4] grid
+        TRY { int32 g = grid[row, col] } RECOVER (IndexOutOfBoundsError e) { ndOob = TRUE }
+        r->expectBool("N-D primitive OOB caught as IndexOutOfBoundsError", ndOob, TRUE)
+        boolean ndObjOob = FALSE
+        String[2, 2] names
+        TRY { REFERENCE String n =@ names[col, row] } RECOVER (IndexOutOfBoundsError e) { ndObjOob = TRUE }
+        r->expectBool("N-D object OOB caught as IndexOutOfBoundsError", ndObjOob, TRUE)
+    }
+
+    // `classify` uses all three tiers on the success path: ASSERT/ASSERT!
+    // conditions hold, and UNREACHABLE! sits in an ELSE that is never taken
+    // (every int32 IS int32) yet satisfies definite-return.
+    METHOD assertFamilyClassify(int32 x) RETURNS int32 {
+        ASSERT(x >= 0) => "x must be non-negative"
+        ASSERT!(x < 1000) => "x must be bounded"
+        WHEN x IS int32 {
+            RETURN (x * 2)
+        }
+        ELSE {
+            UNREACHABLE! => "int32 is exhaustive"
+        }
+    }
+
+    // Ported from smokes_archived/assertFamilySmoke (I.M).
+    METHOD core_I_M_assertFamilySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M assertFamilySmoke: assertion family — success paths")
+        r->expectInt("ASSERT passes, returns doubled", .assertFamilyClassify(5), 10)
+        r->expectInt("ASSERT! passes at boundary 0", .assertFamilyClassify(0), 0)
+        r->expectInt("larger value still classifies", .assertFamilyClassify(21), 42)
+    }
+}

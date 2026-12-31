@@ -1,0 +1,18 @@
+// Derived.ev — reads the inherited PROTECTED field. A PRIVATE field of the same
+// base is NOT reachable here; that rejection is the negatives corpus's job.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+CLASS Derived EXTENDS Base {
+    INIT(int32 startLevel) {
+        SUPER(startLevel)
+    }
+
+    /// The point of PROTECTED: a subclass can see it.
+    METHOD doubled() RETURNS int32 {
+        RETURN (.level * 2)
+    }
+}

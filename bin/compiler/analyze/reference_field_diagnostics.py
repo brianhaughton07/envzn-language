@@ -232,8 +232,8 @@ def _validate_reference_fields(
     Mutates: the program's verdict ledger: REFERENCE_FIELDS_BOUND per class and
              SMR_REFERENT_NOT_SELF per SHARED MUTABLE REFERENCE binding.
     Fails:   never quietly; a source no condition accepts draws W10086 through _structural_validate.
-    Errors:  E1121 for a class with non-optional REFERENCE fields and no INIT, or an INIT that does
-             not bind one; E1120 for `=` or `:=` on a REFERENCE field in an INIT; E3032 for a SHARED
+    Errors:  E1121 for a class with non-optional REFERENCE fields and no INIT (an INIT that does
+             not bind one on every path is field_validity's E1121, gh #727); E1120 for `=` or `:=` on a REFERENCE field in an INIT; E3032 for a SHARED
              MUTABLE REFERENCE field bound to a SELF-reachable referent (a borrow is provable, so
              shared ownership is not justified); E3034 through _structural_validate. All fatal.
              W10086, a warning.
@@ -272,7 +272,11 @@ def _validate_reference_fields(
                 )
             ref_names_for_init = {f.name for f in ref_fields}
             for ii in all_inits:
-                init_assigned: set[str] = set()
+                # DEAD-CANDIDATE 2026-12-16 — subsumed by the flow-sensitive REFERENCE-field walk (gh #727); remove after a clean full-suite run.
+                # field_validity (earlier in the pipeline) refuses an INIT that can return
+                # with a REFERENCE field unbound on any path, at the same INIT span, so an
+                # INIT that never binds one never reaches here.
+                #     init_assigned: set[str] = set()
                 for sa in _iter_self_assigns(ii.body):
                     # Bare = or := on a REFERENCE field is a hard error.
                     # Catch this here (in the per-INIT pass) so the diagnostic
@@ -287,20 +291,23 @@ def _validate_reference_fields(
                             f"Bare `=` and `:=` are not valid on REFERENCE fields",
                             at=sa,
                         )
-                    if sa.op == "=@":
-                        init_assigned.add(sa.field)
-                missing = [f.name for f in non_optional_refs if f.name not in init_assigned]
-                if missing:
-                    _fire(
-                        1121,
-                        getattr(c, "source_file", ""),
-                        getattr(ii, "line", 0) or getattr(c, "line", 0) or 0,
-                        f"class '{c.name}': INIT does not assign non-optional "
-                        f"REFERENCE field(s) {', '.join(missing)} with `=@`",
-                        at=ii,
-                    )
-        # Every INIT bound every required REFERENCE field (E1121, fatal), and the
-        # CLEANUP read rule (E2076) ran before this pass.
+                    # DEAD-CANDIDATE 2026-12-16 — subsumed by the flow-sensitive REFERENCE-field walk (gh #727); remove after a clean full-suite run.
+                    #     if sa.op == "=@":
+                    #         init_assigned.add(sa.field)
+                # DEAD-CANDIDATE 2026-12-16 — subsumed by the flow-sensitive REFERENCE-field walk (gh #727); remove after a clean full-suite run.
+                #     missing = [f.name for f in non_optional_refs if f.name not in init_assigned]
+                #     if missing:
+                #         _fire(
+                #             1121,
+                #             getattr(c, "source_file", ""),
+                #             getattr(ii, "line", 0) or getattr(c, "line", 0) or 0,
+                #             f"class '{c.name}': INIT does not assign non-optional "
+                #             f"REFERENCE field(s) {', '.join(missing)} with `=@`",
+                #             at=ii,
+                #         )
+        # Every INIT bound every required REFERENCE field on every path (E1121, fatal,
+        # field_validity's flow walk, which ran earlier), and the CLEANUP read rule
+        # (E2076) ran before this pass.
         _vouch_bound(program, c)
 
         # Structural validation at every `=@` site whose LHS is a

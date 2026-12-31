@@ -426,7 +426,8 @@ class DebugDumpMixin(_MixinBase):
         """
         recv = self._dd_lower(read, s)
         head = recv.type.head if recv.type is not None else None
-        owner = (head.backing or head.decl) if head is not None else None
+        backing = head.backing if head is not None and head.kind is TypeKind.PRIMITIVE else None
+        owner = (backing or head.decl) if head is not None else None
         return self._dd_declared_call(recv, owner, name, (), ir.CallKind.INSTANCE, s)
 
     def _dd_line(self, s, text: str) -> "ir.IrExprStmt":

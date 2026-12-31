@@ -1,0 +1,20 @@
+// diagnostics / core / src/Producer.ev — ported from smokes_archived/statusPipeSmoke/Producer.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+CLASS Producer {
+    PRIVATE int32 n
+    INIT() { .n = 0 }
+    MODIFY METHOD next() RETURNS (int32 v | STATUS s) {
+        IF .n < 1 THEN {
+            .n = .n + 1
+            v = 42
+            RETURN (v)
+        }
+        s = FAILURE("exhausted")
+        RETURN (s)
+    }
+}

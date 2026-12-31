@@ -1,23 +1,31 @@
-// SecureClient.ev
+// SecureClient.ev — the abstract Client over TLS.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// A Client over TLS (design §8): the transport is a client-role TlsContext's,
-// built inside SUPER(CREATE …) (gh #519). It fills no scheme, so it stays
-// abstract; the slot is redeclared because an ABSTRACT CLASS must declare an
-// ABSTRACT METHOD of its own (E6073).
-//
-// Nothing in the module extends it yet: SecureHttpClient and
-// SecureWebSocketClient extend Client directly until gh #519 is fixed.
+/// A Client over TLS: the transport is a client-role TlsContext's, built
+/// inside SUPER(CREATE …). It fills no scheme, so it stays abstract; the slot
+/// is redeclared because an ABSTRACT CLASS must declare an ABSTRACT METHOD of
+/// its own (E6073).
+///
+/// Nothing in the module extends it yet: SecureHttpClient and
+/// SecureWebSocketClient extend Client directly, because a subclass that
+/// passes its owning TlsContext parameter on to this INIT copies the handle,
+/// which does not compile.
 ABSTRACT CLASS SecureClient EXTENDS Client {
+    /// Creates a client of host:port whose transport is TLS over the
+    /// client-role context tls.
+    ///
+    /// Expects: tls was loaded in the client role.
+    /// Fails:   never; nothing is dialed until a request.
     INIT(REFERENCE String host, int32 port, TlsContext tls) {
         SUPER(host, port, CREATE TlsTransport(tls))
     }
 
-    // Client's slot, left for the subclass: "https" or "wss".
+    /// Client's slot, left for the subclass: "https" or "wss".
+    ///
+    /// Fails:   never by contract.
     PROTECTED ABSTRACT METHOD scheme() RETURNS String
 }

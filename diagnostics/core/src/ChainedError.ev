@@ -1,0 +1,19 @@
+// ChainedError — a developer-defined Error subclass that exposes cause
+// chaining (I.M.ii): it routes both the message and the triggering error's
+// message to the base `Error` through SUPER(message, cause).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS ChainedError EXTENDS Error {
+    INIT(REFERENCE String message, REFERENCE String cause) {
+        SUPER(message, cause)
+    }
+
+    INIT(REFERENCE String message, REFERENCE String cause, int32 code) {
+        SUPER(message, cause, code)
+    }
+}

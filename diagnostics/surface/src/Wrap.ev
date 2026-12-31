@@ -1,0 +1,18 @@
+// Wrap.ev — a type the surf_I_I_v_refLifetimeSmoke case uses, ported from smokes/refLifetimeSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// N1 (evir-reference-walk-design.md): a borrow returned through a type parameter
+// is undecidable before monomorphization BY DESIGN, and must not be refused —
+// a walk that refused it would reject every generic program. Declared, not
+// instantiated: instantiating it and binding `=@ wr->get()` reaches clang (#349).
+TEMPLATE: GIVEN TYPE T IS Cloneable:
+CLASS Wrap[T] {
+    INTERNAL T item
+    INIT(T v) { .item := v }
+    METHOD get() RETURNS REFERENCE T { RETURN (.item) }
+}

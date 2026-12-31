@@ -1,0 +1,385 @@
+// diagnostics / core / src/I_J_collections.ev — Parts I.J.ii and I.J.iii, the
+// collection family and its iterators: Set, Queue, Stack, Deque, and the
+// cursor rules every iterator keeps (peek, skip, skipBack).
+//
+// Iteration order over a hash dictionary is unspecified, so the cursor cases
+// there compare an element with itself before and after a step, never with a
+// fixed key.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIJCollections {
+    INIT() { }
+
+    // The UTF-8 bytes of s, as the byte-keyed dictionaries take a key.
+    PRIVATE METHOD bytesOf(REFERENCE String s) RETURNS binary[] {
+        ByteBuffer bb := s INTO ByteBuffer
+        binary[] out := CREATE(bb->size())
+        FOR i = 0 UNTIL bb->size() {
+            out[out.length] = bb[i]
+        }
+        RETURN (out)
+    }
+
+    // I.J.ii — a Set holds each value once: adding a value it already holds
+    // leaves the count alone and reports that nothing was added.
+    METHOD core_I_J_ii_setDuplicateAdd(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Set: a duplicate add changes nothing")
+        Set[int32, DefaultHasher[int32]] s := CREATE Set[int32, DefaultHasher[int32]]()
+        r->expectStatusSuccess("the first add succeeds", s->add(7))
+        r->expectStatusSuccess("a second, distinct add succeeds", s->add(9))
+        r->expectInt("two distinct values give length 2", s.length, 2)
+        r->expectStatusFailure("adding a value already present fails", s->add(7))
+        r->expectInt("and the length stays 2", s.length, 2)
+        r->expectInt("size agrees with length", s->size(), 2)
+    }
+
+    // I.J.ii — Queue.enqueue and Stack.push declare a STATUS return, and a
+    // value stored into them reports SUCCESS.
+    METHOD core_I_J_ii_queueStackStatus(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Queue.enqueue and Stack.push return SUCCESS")
+        // No primitive input makes the append fail, so this pins the declared
+        // STATUS return and its SUCCESS value.
+        Queue[int32] q := CREATE Queue[int32]()
+        r->expectStatusSuccess("enqueue returns SUCCESS", q->enqueue(1))
+        r->expectStatusSuccess("a second enqueue returns SUCCESS", q->enqueue(2))
+        Stack[int32] st := CREATE Stack[int32]()
+        r->expectStatusSuccess("push returns SUCCESS", st->push(1))
+        r->expectStatusSuccess("a second push returns SUCCESS", st->push(2))
+        IF q->dequeue() THEN {
+            int32 front = $=
+            r->expectInt("the queue hands back the first value enqueued", front, 1)
+        }
+        ELSE { r->fail("the queue hands back the first value enqueued", "dequeue failed") }
+        IF st->pop() THEN {
+            int32 top = $=
+            r->expectInt("the stack hands back the last value pushed", top, 2)
+        }
+        ELSE { r->fail("the stack hands back the last value pushed", "pop failed") }
+    }
+
+    // A Set of the given words, hashed with a keyed SipHasher.
+    PRIVATE METHOD sipSet(REFERENCE String[] words) RETURNS Set[String, SipHasher[String]] {
+        SipHasher[String] h := CREATE SipHasher[String](11, 22)
+        Set[String, SipHasher[String]] s := CREATE Set[String, SipHasher[String]](h)
+        FOR i = 0 UNTIL words.length {
+            $? := s->addCopy(words[i])
+        }
+        RETURN (s)
+    }
+
+    // I.J.ii — the set algebra over Sets built with a hasher other than the
+    // default gives exactly the members the algebra defines. The hasher a Set
+    // holds is not observable through its surface, so the members are the check.
+    METHOD core_I_J_ii_setOpsKeepHasher(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Set algebra with a custom hasher")
+        String[] left := ["a", "b", "c"]
+        String[] right := ["b", "c", "d"]
+        Set[String, SipHasher[String]] a := sipSet(left)
+        Set[String, SipHasher[String]] b := sipSet(right)
+
+        Set[String, SipHasher[String]] u := a->unionWith(b)
+        r->expectInt("union has four members", u->size(), 4)
+        r->expectBool("union holds a", u->contains("a"), TRUE)
+        r->expectBool("union holds b", u->contains("b"), TRUE)
+        r->expectBool("union holds c", u->contains("c"), TRUE)
+        r->expectBool("union holds d", u->contains("d"), TRUE)
+
+        Set[String, SipHasher[String]] i := a->intersectionWith(b)
+        r->expectInt("intersection has two members", i->size(), 2)
+        r->expectBool("intersection holds b", i->contains("b"), TRUE)
+        r->expectBool("intersection holds c", i->contains("c"), TRUE)
+        r->expectBool("intersection lacks a", i->contains("a"), FALSE)
+        r->expectBool("intersection lacks d", i->contains("d"), FALSE)
+
+        Set[String, SipHasher[String]] d := a->differenceWith(b)
+        r->expectInt("difference has one member", d->size(), 1)
+        r->expectBool("difference holds a", d->contains("a"), TRUE)
+        r->expectBool("difference lacks b", d->contains("b"), FALSE)
+        r->expectBool("difference lacks d", d->contains("d"), FALSE)
+
+        // A result is a Set in its own right: adding to it still hashes and
+        // finds its members.
+        $? := u->addCopy("e")
+        r->expectBool("the union still finds what is added to it", u->contains("e"), TRUE)
+        r->expectBool("and still finds what it held", u->contains("a"), TRUE)
+    }
+
+    // peek, peek, next over a key iterator: all three name the same key.
+    PRIVATE METHOD peekHolds(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label,
+                             MUTABLE REFERENCE ReferenceIterator[BinaryWord] it) {
+        IF it->peek() THEN {
+            REFERENCE BinaryWord peeked =@ $=
+            BinaryWord first := DUPLICATE peeked
+            IF it->peek() THEN {
+                REFERENCE BinaryWord second =@ $=
+                r->expectBool(("$1, a second peek returns the same key")->format(label), second->equals(first), TRUE)
+            }
+            ELSE { r->fail(("$1, a second peek returns the same key")->format(label), "peek failed") }
+            IF it->next() THEN {
+                REFERENCE BinaryWord stepped =@ $=
+                r->expectBool(("$1, next returns the peeked key")->format(label), stepped->equals(first), TRUE)
+            }
+            ELSE { r->fail(("$1, next returns the peeked key")->format(label), "next failed") }
+        }
+        ELSE { r->fail(("$1, peek returns a key")->format(label), "peek failed") }
+    }
+
+    // I.J.iii — peek reads the next element without stepping: a second peek
+    // reads the same one, and next then returns it.
+    METHOD core_I_J_iii_peekDoesNotStep(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iii peek does not step the cursor")
+        binary[] k1 := bytesOf("alpha")
+        binary[] k2 := bytesOf("beta")
+        binary[] k3 := bytesOf("gamma")
+        BinaryWord w1 := CREATE BinaryWord(k1, 0, k1.length)
+        BinaryWord w2 := CREATE BinaryWord(k2, 0, k2.length)
+        BinaryWord w3 := CREATE BinaryWord(k3, 0, k3.length)
+
+        Dictionary[BinaryWord, int32, SipHasher[BinaryWord]] pro :=
+            CREATE ProHashDictionary[int32, SipHasher[BinaryWord]]()
+        $? := pro->insertCopy(w1, 1)
+        $? := pro->insertCopy(w2, 2)
+        $? := pro->insertCopy(w3, 3)
+        ReferenceIterator[BinaryWord] pit := pro->iterator()
+        peekHolds(r, "ProHashDictionary", pit)
+
+        Dictionary[BinaryWord, int32, Hasher[BinaryWord]] skd :=
+            CREATE StringKeyedDictionary[int32, Hasher[BinaryWord]]()
+        $? := skd->insertCopy(w1, 1)
+        $? := skd->insertCopy(w2, 2)
+        $? := skd->insertCopy(w3, 3)
+        ReferenceIterator[BinaryWord] sit := skd->iterator()
+        peekHolds(r, "StringKeyedDictionary", sit)
+    }
+
+    // I.J.iii — skip(0) is peek, and skip(n) lands n places ahead without
+    // stepping past the element it lands on.
+    METHOD core_I_J_iii_skipSemantics(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iii skip(0) is peek; skip(2) lands two ahead")
+
+        // OwnedList iterates newest first: 4, 3, 2, 1.
+        OwnedList[CoreLog] owned := CREATE OwnedList[CoreLog]()
+        FOR (int32 id = 1; id <= 4; id++) {
+            CoreLog entry := CREATE CoreLog()
+            entry->note(id)
+            uint64 ignored = owned->add(entry)
+        }
+        OwnedListIterator[CoreLog] oit := owned->iterator()
+        int32 peeked = -1
+        IF oit->peek() THEN {
+            REFERENCE CoreLog e =@ $=
+            peeked = e->value()
+        }
+        IF oit->skip(0) THEN {
+            REFERENCE CoreLog e =@ $=
+            r->expectInt("OwnedList: skip(0) is peek", e->value(), peeked)
+        }
+        ELSE { r->fail("OwnedList: skip(0) is peek", "skip(0) failed") }
+        IF oit->skip(2) THEN {
+            REFERENCE CoreLog e =@ $=
+            r->expectInt("OwnedList: skip(2) lands two ahead", e->value(), 2)
+        }
+        ELSE { r->fail("OwnedList: skip(2) lands two ahead", "skip(2) failed") }
+        IF oit->peek() THEN {
+            REFERENCE CoreLog e =@ $=
+            r->expectInt("OwnedList: and does not step past it", e->value(), 2)
+        }
+        ELSE { r->fail("OwnedList: and does not step past it", "peek failed") }
+
+        String text = "wxyz"
+        ValueIterator OF char32 sit := text->iterator()
+        IF sit->skipValue(0) THEN {
+            char32 c = $=
+            r->expectBool("String: skipValue(0) is peekValue", c == 'w', TRUE)
+        }
+        ELSE { r->fail("String: skipValue(0) is peekValue", "skipValue(0) failed") }
+        IF sit->skipValue(2) THEN {
+            char32 c = $=
+            r->expectBool("String: skipValue(2) lands two ahead", c == 'y', TRUE)
+        }
+        ELSE { r->fail("String: skipValue(2) lands two ahead", "skipValue(2) failed") }
+        IF sit->peekValue() THEN {
+            char32 c = $=
+            r->expectBool("String: and does not step past it", c == 'y', TRUE)
+        }
+        ELSE { r->fail("String: and does not step past it", "peekValue failed") }
+
+        binary[] raw := [0x10, 0x20, 0x30, 0x40]
+        ByteBuffer bytes := CREATE ByteBuffer(raw)
+        ByteBufferIterator bit := bytes->iterator()
+        IF bit->skipValue(0) THEN {
+            binary b = $=
+            r->expectInt("ByteBuffer: skipValue(0) is peekValue", b INTO int32, 0x10)
+        }
+        ELSE { r->fail("ByteBuffer: skipValue(0) is peekValue", "skipValue(0) failed") }
+        IF bit->skipValue(2) THEN {
+            binary b = $=
+            r->expectInt("ByteBuffer: skipValue(2) lands two ahead", b INTO int32, 0x30)
+        }
+        ELSE { r->fail("ByteBuffer: skipValue(2) lands two ahead", "skipValue(2) failed") }
+        IF bit->peekValue() THEN {
+            binary b = $=
+            r->expectInt("ByteBuffer: and does not step past it", b INTO int32, 0x30)
+        }
+        ELSE { r->fail("ByteBuffer: and does not step past it", "peekValue failed") }
+    }
+
+    // Step once, then a skip far past the end fails and leaves the cursor
+    // where it was: peek reads the same element before and after.
+    PRIVATE METHOD failedSkipHolds(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label,
+                                   MUTABLE REFERENCE ReferenceIterator[int64] it) {
+        $? := it->next()
+        int64 before = -1
+        IF it->peek() THEN { before = $= }
+        ELSE { r->fail(("$1, peek after one step")->format(label), "peek failed") }
+        boolean skipped = FALSE
+        IF it->skip(1000) THEN { skipped = TRUE }
+        r->expectBool(("$1, skip(1000) fails")->format(label), skipped, FALSE)
+        IF it->peek() THEN {
+            int64 after = $=
+            r->expectInt(("$1, the cursor did not move")->format(label), after, before)
+        }
+        ELSE { r->fail(("$1, the cursor did not move")->format(label), "peek failed after the skip") }
+    }
+
+    // I.J.iii — a skip that fails leaves the cursor where it was.
+    METHOD core_I_J_iii_failedSkipLeavesCursor(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iii a failed skip leaves the cursor in place")
+
+        Array[int64] arr := CREATE Array[int64]()
+        LinkedList[int64] list := CREATE LinkedList[int64]()
+        Dictionary[int64, int64, FastIntHasher[int64]] ik :=
+            CREATE IntKeyedDictionary[int64, int64, FastIntHasher[int64]](CREATE FastIntHasher[int64]())
+        Dictionary[int64, int64, DefaultHasher[int64]] sh :=
+            CREATE ShallowDictionary[int64, int64, DefaultHasher[int64]]()
+        Dictionary[int64, int64, DefaultHasher[int64]] rb :=
+            CREATE RedBlackTreeDictionary[int64, int64, DefaultHasher[int64]]()
+        FOR (int64 k = 1; k <= 4; k++) {
+            $? := arr->append(k * 10)
+            $? := list->append(k * 10)
+            $? := ik->insert(k * 10, k)
+            $? := sh->insert(k * 10, k)
+            $? := rb->insert(k * 10, k)
+        }
+
+        ReferenceIterator[int64] ait := arr->iterator()
+        failedSkipHolds(r, "ArrayIterator", ait)
+        ReferenceIterator[int64] lit := list->iterator()
+        failedSkipHolds(r, "LinkedListIterator", lit)
+        ReferenceIterator[int64] iit := ik->iterator()
+        failedSkipHolds(r, "IntKeyedDictionary", iit)
+        ReferenceIterator[int64] sit := sh->iterator()
+        failedSkipHolds(r, "ShallowDictionary", sit)
+        ReferenceIterator[int64] rit := rb->iterator()
+        failedSkipHolds(r, "RedBlackTreeDictionary", rit)
+    }
+
+    // I.J.iii — skipBack(0) at the end has no element to land on: it fails,
+    // and reads nothing past the end.
+    METHOD core_I_J_iii_skipBackAtEnd(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iii skipBack(0) at the end fails")
+        Array[int32] arr := CREATE Array[int32]()
+        $? := arr->append(1)
+        $? := arr->append(2)
+        $? := arr->append(3)
+        ArrayIterator[int32] it := arr->iterator()
+        WHILE it->next() DO { }
+        r->expectBool("the iterator is at its end", it->hasNext(), FALSE)
+        boolean landed = FALSE
+        IF it->skipBack(0) THEN { landed = TRUE }
+        r->expectBool("skipBack(0) at the end fails", landed, FALSE)
+        IF it->skipBack(1) THEN {
+            int32 last = $=
+            r->expectInt("skipBack(1) from the end reads the last element", last, 3)
+        }
+        ELSE { r->fail("skipBack(1) from the end reads the last element", "skipBack(1) failed") }
+    }
+
+    // The deque's elements front to back, as DequeIterator walks them.
+    PRIVATE METHOD walk(REFERENCE Deque[int32] d) RETURNS String {
+        DynamicString walked := CREATE DynamicString()
+        DequeIterator[int32] it := d->iterator()
+        WHILE it->next() DO {
+            int32 v = $=
+            $? := walked->append(("$1 ")->format(v))
+        }
+        RETURN (walked->toString())
+    }
+
+    // I.J.ii — a Deque pushes and pops at both ends in O(1), and keeps its
+    // order when its ring wraps past the initial capacity.
+    METHOD core_I_J_ii_dequeBothEnds(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Deque: both ends, across a wrapped and grown ring")
+        Deque[int32] d := CREATE Deque[int32]()
+        // 1..6 at the back, then 0 and -1 at the front: -1 0 1 2 3 4 5 6.
+        FOR (int32 v = 1; v <= 6; v++) { $? := d->pushBack(v) }
+        $? := d->pushFront(0)
+        $? := d->pushFront(-1)
+        // Take three off the front, so the live run starts mid-ring.
+        DynamicString popped := CREATE DynamicString()
+        REPEAT 3 {
+            IF d->popFront() THEN {
+                int32 v = $=
+                $? := popped->append(("$1 ")->format(v))
+            }
+        }
+        // 7..16 at the back wraps the ring, then grows it.
+        FOR (int32 v = 7; v <= 16; v++) { $? := d->pushBack(v) }
+        r->expectInt("the deque holds 15", d->size(), 15)
+
+        r->expectString("the iterator walks front to back", walk(d),
+                        "2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 ")
+
+        // Alternate the two ends until it is empty.
+        boolean fromBack = TRUE
+        WHILE NOT d->isEmpty() DO {
+            IF fromBack THEN {
+                IF d->popBack() THEN {
+                    int32 v = $=
+                    $? := popped->append(("$1 ")->format(v))
+                }
+            }
+            ELSE {
+                IF d->popFront() THEN {
+                    int32 v = $=
+                    $? := popped->append(("$1 ")->format(v))
+                }
+            }
+            fromBack = NOT fromBack
+        }
+        r->expectString("every pop comes off the end it names, in order", popped->toString(),
+                        "-1 0 1 16 2 15 3 14 4 13 5 12 6 11 7 10 8 9 ")
+        boolean emptyPop = FALSE
+        IF d->popFront() THEN { emptyPop = TRUE }
+        r->expectBool("a pop from an empty deque fails", emptyPop, FALSE)
+    }
+
+    // I.J.ii — a long list drops at the end of its block. Each node owns the
+    // next, so the drop must not recurse once per node: 200,000 nodes would
+    // overflow the stack.
+    METHOD core_I_J_ii_longListDrops(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii a long list drops without recursing per node")
+        {
+            LinkedList[int64] list := CREATE LinkedList[int64]()
+            // prepend is O(1); append walks the list, which would make the build quadratic.
+            FOR (int64 i = 0; i < 200000; i++) {
+                $? := list->prepend(i)
+            }
+            r->expectInt("the LinkedList holds 200,000", list->size(), 200000)
+        }
+        {
+            OwnedList[CoreLog] owned := CREATE OwnedList[CoreLog]()
+            FOR (int64 i = 0; i < 200000; i++) {
+                CoreLog entry := CREATE CoreLog()
+                uint64 ignored = owned->add(entry)
+            }
+            r->expectInt("the OwnedList holds 200,000", owned->size(), 200000)
+        }
+        r->expectBool("a long list drops without overflowing the stack", TRUE, TRUE)
+    }
+}

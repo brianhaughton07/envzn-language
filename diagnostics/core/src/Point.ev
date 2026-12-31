@@ -1,0 +1,28 @@
+// diagnostics / core / src (ported from smokes_archived/multiInitSmoke) / Point.ev — class with two INIT overloads (zero-arg
+// + two-arg). Exercises the multi-INIT support: each overload emits as
+// its own C++ constructor; CREATE Point() and CREATE Point(3, 4) both
+// resolve correctly.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Point {
+    INTERNAL int32 x
+    INTERNAL int32 y
+
+    INIT() {
+        .x = 0
+        .y = 0
+    }
+
+    INIT(int32 ix, int32 iy) {
+        .x = ix
+        .y = iy
+    }
+
+    METHOD getX() RETURNS int32 { RETURN (.x) }
+    METHOD getY() RETURNS int32 { RETURN (.y) }
+}

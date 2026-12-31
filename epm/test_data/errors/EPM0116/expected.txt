@@ -1,0 +1,10 @@
+exit: 2
+error [EPM0116] cli:bad-folder-name: this folder's name is not a valid module name
+  in my-app
+  'my-app' — a module name starts with a letter and holds only letters, digits and _
+
+  Example:    cd my-app && epm init
+  Corrected:
+    1. rename the folder: cd .. && mv my-app my_app && cd my_app && epm init
+    2. scaffold a new folder: epm init my_app
+  See: epm/CLAUDE.md §Arguments, exit codes and the scaffold

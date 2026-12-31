@@ -37,7 +37,7 @@ FINAL CLASS LinkedListIterator[T] IMPLEMENTS ReferenceIterator OF T {
             .cursor_ref =@ source_head_node.next
         }
         ELSE {
-            ASSERT(FALSE) => "LinkedListIterator INIT invariant: head.next unexpectedly EMPTY"
+            UNREACHABLE! => "LinkedListIterator INIT invariant: head.next unexpectedly EMPTY"
         }
     }
 

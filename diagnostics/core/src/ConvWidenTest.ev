@@ -1,0 +1,52 @@
+// ConvWidenTest.ev — exercises the lossless numeric widening `INTO`
+// operators registered for Bug #233 / #234. Before they were registered,
+// an `int8 INTO int32` (or `float32 INTO float64`) had no conversion
+// operator: the analyzer accepted it as an implicit widening, but the
+// emitter — which always lowers `INTO` to a `<ns>::<fn>(value)` call —
+// had no function to call and emitted malformed C++ (clang reject,
+// E9028). Now each is a real total `OPERATOR INTO`.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS ConvWidenTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("Lossless numeric widenings (Bug #233/#234)")
+        testSignedWidenings(r)
+        testUnsignedWidenings(r)
+        testFloatWidening(r)
+    }
+
+    METHOD testSignedWidenings(MUTABLE REFERENCE evTest::TestRunner r) {
+        int8 a = 65
+        int32 a32 := a INTO int32
+        r->expectInt("int8 INTO int32", a32, 65)
+        int64 a64 := a INTO int64
+        r->expectInt("int8 INTO int64", a64, 65)
+        int16 b = 4096
+        int32 b32 := b INTO int32
+        r->expectInt("int16 INTO int32", b32, 4096)
+        int64 b64 := b INTO int64
+        r->expectInt("int16 INTO int64", b64, 4096)
+    }
+
+    METHOD testUnsignedWidenings(MUTABLE REFERENCE evTest::TestRunner r) {
+        uint8 a = 200
+        uint32 a32 := a INTO uint32
+        r->expectBool("uint8 INTO uint32", a32 == 200, TRUE)
+        uint16 b = 50000
+        uint64 b64 := b INTO uint64
+        r->expectBool("uint16 INTO uint64", b64 == 50000, TRUE)
+    }
+
+    METHOD testFloatWidening(MUTABLE REFERENCE evTest::TestRunner r) {
+        float32 f = 1.5
+        float64 d := f INTO float64
+        r->expectFloat("float32 INTO float64", d, 1.5, 0.0001)
+    }
+}

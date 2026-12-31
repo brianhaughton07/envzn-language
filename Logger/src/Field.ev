@@ -1,4 +1,4 @@
-// Field.ev
+// Field.ev — one structured key/value pair carried by a log record.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,30 +6,48 @@
 
 MODULE Logger
 
-// One structured key/value pair. Cloneable so it can be an Array[Field] element.
+/// One structured key/value pair. Cloneable so it can be an Array[Field] element.
 CLASS Field IMPLEMENTS Cloneable {
+    // The field's name.
     String   key
+    // The field's value.
     LogValue value
 
+    /// Creates a field that takes ownership of fieldKey and fieldValue.
+    ///
+    /// Fails:   never.
     INIT(String fieldKey, LogValue fieldValue) {
         .key := fieldKey
         .value := fieldValue
     }
 
+    /// A copy of the key.
+    ///
+    /// Fails:   never.
     METHOD getKey() RETURNS String {
         RETURN (.key->clone())
     }
 
+    /// The value as plain text (see LogValue.renderText).
+    ///
+    /// Fails:   never.
     METHOD renderText() RETURNS String {
         RETURN (.value->renderText())
     }
 
+    /// The value as a JSON value (see LogValue.renderJson).
+    ///
+    /// Fails:   never.
     METHOD renderJson() RETURNS String {
         RETURN (.value->renderJson())
     }
 
-    // Hand-written: AUTO clone() needs a zero-arg INIT, which Field's class-typed
-    // `value` field cannot satisfy without a throwaway default.
+    /// Returns a deep copy.
+    ///
+    /// Hand-written: AUTO clone() needs a zero-arg INIT, which Field's class-typed
+    /// `value` field cannot satisfy without a throwaway default.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS Field {
         String   kc := .key->clone()
         LogValue vc := .value->clone()

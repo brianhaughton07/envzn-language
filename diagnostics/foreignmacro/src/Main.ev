@@ -1,0 +1,53 @@
+// diagnostics / foreignmacro / src/Main.ev — Level 3, the SURFACE tier: a case
+// that cannot live in surface.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// E2097 allows one Envzn signature per C symbol per module, and this case binds
+// `write` differently from surface (diagnostics-level3-build-plan.md §7,
+// question 5; Brian, 2026-10-21). Everything else is surface's: the tier prefix
+// is surf_, the driver calls each case by name exactly once, and
+// run_diagnostics.sh lints, builds and runs it at level 3, beside surface.
+//
+// THE FILTER. `foreignmacro <clause>` runs the case only when its clause is
+// inside that clause, or contains it, as in surface's driver.
+//
+// DEPENDENCIES: evTest. Nothing else.
+
+MODULE foreignmacro
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF DiagnosticsOptions {
+    // TRUE when `outer` is `inner` or a clause that contains it, at a dot:
+    // I.D contains I.D.iv; I.D.i does not.
+    METHOD contains(REFERENCE String outer, REFERENCE String inner) RETURNS boolean {
+        IF inner->equals(outer) THEN { RETURN (TRUE) }
+        String withDot := ("$1.")->format(outer)
+        RETURN (inner->startsWith(withDot))
+    }
+
+    // Does this run include the clause class for `clause`?
+    METHOD runs(REFERENCE DiagnosticsOptions options, REFERENCE String clause) RETURNS boolean {
+        IF options.clause->isEmpty() THEN { RETURN (TRUE) }
+        IF contains(options.clause, clause) THEN { RETURN (TRUE) }
+        RETURN (contains(clause, options.clause))
+    }
+
+    METHOD start(REFERENCE DiagnosticsOptions options) RETURNS STATUS {
+        printline("diagnostics: level 3 (surface, foreignmacro)")
+        evTest::TestRunner r := CREATE()
+
+        IF runs(options, "I.D.x") THEN {
+            SurfIDForeignMacro macro := CREATE SurfIDForeignMacro()
+            macro->surf_I_D_x_foreignMacroSmoke(r)
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("diagnostics level 3 (foreignmacro) failed"))
+        }
+        printline("foreignmacro ok")
+        RETURN (SUCCESS)
+    }
+}

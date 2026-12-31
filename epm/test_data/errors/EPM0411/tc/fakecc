@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stand-in C++ compiler: touches -o's file; FAKE_MODE=silentfail fails printing nothing.
+[ "${FAKE_MODE:-ok}" = silentfail ] && exit 1
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { touch "$2"; exit 0; }; shift; done
+exit 0

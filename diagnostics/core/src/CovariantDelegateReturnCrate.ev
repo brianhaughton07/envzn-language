@@ -1,0 +1,17 @@
+// diagnostics / core / src/CovariantDelegateReturnCrate.ev — ported from smokes_archived/covariantDelegateReturnSmoke/Crate.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+CLASS CovariantDelegateReturnCrate IMPLEMENTS Reboxable {
+    PRIVATE int32 t
+    INIT(int32 v) { .t = v }
+    METHOD tag() RETURNS int32 { RETURN (.t) }
+    METHOD rebuild() RETURNS Reboxable { RETURN (make()) }
+    PRIVATE METHOD make() RETURNS Reboxable {
+        CovariantDelegateReturnCrate c := CREATE CovariantDelegateReturnCrate(.t + 1)
+        RETURN (c)
+    }
+}

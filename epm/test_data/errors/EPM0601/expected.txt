@@ -1,0 +1,10 @@
+exit: 1
+error [EPM0601] toolchain:tools-missing: epm can't find its tools folder
+  in epm/tools
+  looked for epm/tools/evbuild.py up from .away; EV_EVBUILD is not set
+
+  Example:    /tmp/epm build  (a copy of epm outside the checkout)
+  Corrected:
+    1. $ENVZN_ROOT/bin/epm build
+    2. export EV_EVBUILD=$ENVZN_ROOT/epm/tools/evbuild.py
+  See: epm/CLAUDE.md §`tools/` — Python helpers other parts of the tree call

@@ -1,41 +1,60 @@
-// WebSocketHandshake.ev
+// WebSocketHandshake.ev — the WebSocket opening handshake, both sides.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The opening handshake, both sides (design §7.2, RFC 6455 §4).
-//
-// Server: validate() checks an upgrade request — GET, the configured path
-// (else 404), `Upgrade: websocket`, `Connection: Upgrade`,
-// `Sec-WebSocket-Version: 13`, a key that decodes to 16 bytes, and an Origin
-// the options allow (else 403); anything else wrong is 400. 0 means accept,
-// and acceptResponse is the 101 to send.
-//
-// Client: newClientKey (16 random bytes, base64), clientRequest (the GET
-// upgrade request), and checkResponse (a 101 whose Sec-WebSocket-Accept is
-// acceptKey(key); otherwise a FAILURE naming the status, e.g. "refused 404").
-//
-// Header names compare case-insensitively; the Upgrade and Connection
-// headers are token lists, so `Connection: keep-alive, Upgrade` upgrades.
+/// The opening handshake, both sides (RFC 6455 §4).
+///
+/// Server: validate() checks an upgrade request — GET, the configured path
+/// (else 404), `Upgrade: websocket`, `Connection: Upgrade`,
+/// `Sec-WebSocket-Version: 13`, a key that decodes to 16 bytes, and an Origin
+/// the options allow (else 403); anything else wrong is 400. 0 means accept,
+/// and acceptResponse is the 101 to send (a FAILURE when the accept key
+/// cannot be computed: the server answers 500).
+///
+/// Client: newClientKey (16 random bytes, base64), clientRequest (the GET
+/// upgrade request, refused when its path or Origin would end a line early),
+/// and checkResponse (a 101 whose Sec-WebSocket-Accept is
+/// acceptKey(key); otherwise a FAILURE naming the status, e.g. "refused 404").
+///
+/// Header names compare case-insensitively; the Upgrade and Connection
+/// headers are token lists, so `Connection: keep-alive, Upgrade` upgrades.
 NAMESPACE WebSocketHandshake {
 
-    // base64(SHA-1(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) — RFC 6455 §4.2.2.
-    METHOD acceptKey(REFERENCE String clientKey) RETURNS String {
+    /// The Sec-WebSocket-Accept value for clientKey (RFC 6455 §4.2.2).
+    ///
+    /// base64(SHA-1(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")).
+    ///
+    /// Returns: the accept value, never empty.
+    /// Cost:    O(n), n = the length of clientKey.
+    /// Fails:   STATUS FAILURE("the accept key cannot be computed: <why>")
+    ///          when OpenSSL's SHA-1 digest fails (an allocation failure, or a
+    ///          provider configuration that does not offer SHA-1).
+    METHOD acceptKey(REFERENCE String clientKey) RETURNS (String accept | STATUS s) {
         DynamicString joined := CREATE()
         joined->append(clientKey)
         joined->append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
         ByteBuffer input := joined->toString() INTO ByteBuffer
         IF OpenSsl.sha1(input) THEN {
             ByteBuffer digest := $RETURNED
-            RETURN (Base64Codec.toBase64(digest))
+            accept := Base64Codec.toBase64(digest)
+            RETURN (accept)
         }
-        RETURN ("")
+        ELSE {
+            s = FAILURE(("the accept key cannot be computed: $1")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
     }
 
-    // 0 to accept; else the status to refuse with: 400, 403 or 404.
+    /// Checks an upgrade request against the options.
+    ///
+    /// The path is checked first (404); then GET, HTTP/1.1, the Upgrade and Connection tokens,
+    /// version 13 and the key (400); then the Origin (403).
+    ///
+    /// Returns: 0 to accept; else the status to refuse with: 400, 403 or 404.
+    /// Fails:   never.
     METHOD validate(REFERENCE HttpRequest r, REFERENCE WebSocketOptions o) RETURNS int32 {
         IF NOT r->getPath()->equals(o->getPath()) THEN { RETURN (404) }
         IF r->getMethod() != HttpMethod.GET THEN { RETURN (400) }
@@ -48,19 +67,33 @@ NAMESPACE WebSocketHandshake {
         RETURN (0)
     }
 
-    // `HTTP/1.1 101 Switching Protocols` with Upgrade, Connection and Sec-WebSocket-Accept.
-    METHOD acceptResponse(REFERENCE String clientKey) RETURNS ByteBuffer {
+    /// The 101 answer to an upgrade request whose key is clientKey.
+    ///
+    /// `HTTP/1.1 101 Switching Protocols` with Upgrade, Connection and
+    /// Sec-WebSocket-Accept for clientKey (trimmed).
+    ///
+    /// Fails:   as acceptKey.
+    METHOD acceptResponse(REFERENCE String clientKey) RETURNS (ByteBuffer response | STATUS s) {
+        String accept := ""
+        IF acceptKey(clientKey->trim()) THEN { accept := $RETURNED }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
         DynamicString head := CREATE()
         head->append("HTTP/1.1 101 Switching Protocols\r\n")
         head->append("Upgrade: websocket\r\n")
         head->append("Connection: Upgrade\r\n")
         head->append("Sec-WebSocket-Accept: ")
-        head->append(acceptKey(clientKey->trim()))
+        head->append(accept)
         head->append("\r\n\r\n")
-        RETURN (head->toString() INTO ByteBuffer)
+        response := head->toString() INTO ByteBuffer
+        RETURN (response)
     }
 
-    // A fresh Sec-WebSocket-Key: 16 random bytes, base64.
+    /// A fresh Sec-WebSocket-Key: 16 random bytes from SecureRandom, base64.
+    ///
+    /// Fails:   never.
     METHOD newClientKey() RETURNS String {
         SecureRandom random := CREATE SecureRandom()
         DynamicByteBuffer nonce := CREATE()
@@ -71,9 +104,19 @@ NAMESPACE WebSocketHandshake {
         RETURN (Base64Codec.toBase64(nonce->toByteBuffer()))
     }
 
-    // The client's GET upgrade request; origin "" sends no Origin header.
-    METHOD clientRequest(REFERENCE String hostHeader, REFERENCE String path, REFERENCE String key, REFERENCE String origin) RETURNS ByteBuffer {
-        // Appended in pieces: "$1: $2" reads the colon as a format spec (gh #289).
+    /// The client's GET upgrade request.
+    ///
+    /// origin "" sends no Origin header.
+    ///
+    /// Fails:   STATUS FAILURE, with checkClientRequest's reason, when the
+    ///          path or origin cannot be written as given.
+    METHOD clientRequest(REFERENCE String hostHeader, REFERENCE String path, REFERENCE String key, REFERENCE String origin) RETURNS (ByteBuffer request | STATUS s) {
+        STATUS writable = checkClientRequest(path, origin)
+        IF writable IS FAILURE THEN {
+            s = writable
+            RETURN (s)
+        }
+        // Appended in pieces: "$1: $2" reads the colon as a format spec.
         DynamicString head := CREATE()
         head->append(("GET $1 HTTP/1.1\r\n")->format(path))
         head->append("Host: ")
@@ -88,10 +131,32 @@ NAMESPACE WebSocketHandshake {
             head->append("\r\n")
         }
         head->append("\r\n")
-        RETURN (head->toString() INTO ByteBuffer)
+        request := head->toString() INTO ByteBuffer
+        RETURN (request)
     }
 
-    // SUCCESS for a 101 that accepts key; FAILURE naming what is wrong ("refused 404").
+    /// SUCCESS when clientRequest would write path and origin as given.
+    ///
+    /// That is: the path passes HttpBytes.checkPath and a non-empty origin passes
+    /// HttpBytes.checkHeader as the Origin header. A client checks this before
+    /// it opens a connection.
+    ///
+    /// Cost:    O(n) in the path and origin.
+    /// Fails:   STATUS FAILURE naming the path, or the Origin header.
+    METHOD checkClientRequest(REFERENCE String path, REFERENCE String origin) RETURNS STATUS {
+        STATUS pathOk = HttpBytes.checkPath(path)
+        IF pathOk IS FAILURE THEN { RETURN (pathOk) }
+        IF origin->isEmpty() THEN { RETURN (SUCCESS) }
+        RETURN (HttpBytes.checkHeader("Origin", origin))
+    }
+
+    /// Checks the server's answer to the upgrade request sent with key.
+    ///
+    /// Fails:   STATUS FAILURE("refused <status>") when the status is not
+    ///          101; STATUS FAILURE when the Upgrade or Connection token is
+    ///          missing, Sec-WebSocket-Accept is missing or empty, the accept
+    ///          key cannot be computed (as acceptKey), or Sec-WebSocket-Accept
+    ///          does not match the key.
     METHOD checkResponse(REFERENCE HttpResponse response, REFERENCE String key) RETURNS STATUS {
         int32 status = response->getStatusCode()
         IF status != 101 THEN { RETURN (FAILURE(("refused $1")->format(status))) }
@@ -101,13 +166,22 @@ NAMESPACE WebSocketHandshake {
         IF NOT hasToken(response->getHeaderValue("Connection"), "upgrade") THEN {
             RETURN (FAILURE("the 101 has no Connection: Upgrade"))
         }
-        IF NOT response->getHeaderValue("Sec-WebSocket-Accept")->trim()->equals(acceptKey(key)) THEN {
+        String given := response->getHeaderValue("Sec-WebSocket-Accept")->trim()
+        IF given->isEmpty() THEN { RETURN (FAILURE("the 101 has no Sec-WebSocket-Accept")) }
+        String expected := ""
+        IF acceptKey(key) THEN { expected := $RETURNED }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        IF NOT given->equals(expected) THEN {
             RETURN (FAILURE("Sec-WebSocket-Accept does not match the key"))
         }
         RETURN (SUCCESS)
     }
 
-    // TRUE when the comma-separated header value lists token (lower case), in any case.
+    /// TRUE when the comma-separated header value lists token, in any case.
+    ///
+    /// Expects: token is lower case.
+    /// Cost:    O(n), n = the length of value.
+    /// Fails:   never.
     PRIVATE METHOD hasToken(REFERENCE String value, REFERENCE String token) RETURNS boolean {
         String lowered := HttpBytes.asciiLower(value)
         String[] parts := lowered->split(",")
@@ -117,7 +191,9 @@ NAMESPACE WebSocketHandshake {
         RETURN (FALSE)
     }
 
-    // A Sec-WebSocket-Key is base64 of exactly 16 bytes (§4.1).
+    /// TRUE when key (trimmed) is base64 of exactly 16 bytes (§4.1).
+    ///
+    /// Fails:   never.
     PRIVATE METHOD isClientKey(REFERENCE String key) RETURNS boolean {
         IF Base64Codec.fromBase64(key->trim()) THEN {
             ByteBuffer nonce := $RETURNED

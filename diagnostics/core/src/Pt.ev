@@ -1,0 +1,23 @@
+// diagnostics / core / src/Pt.ev — ported from smokes_archived/fixedArrayAggregateSmoke/Pt.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+VALUE CLASS Pt {
+    INTERNAL int32 a
+    INTERNAL int32 b
+
+    // An array slot is default-constructed (I.J.vi(e), E1159).
+    INIT() {
+        .a = 0
+        .b = 0
+    }
+
+    INIT(int32 pa, int32 pb) {
+        .a = pa
+        .b = pb
+    }
+}

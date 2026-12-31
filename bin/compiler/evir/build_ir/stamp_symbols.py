@@ -20,6 +20,7 @@ overload it resolved to:
     IrSuperInit.target.symbol               the parent INIT a SUPER calls
     IrPanic.init_symbol                     the INIT the raised error is built with
     IrStringLit.init_symbol                 the literal constructor of a String literal
+    IrConvert .parts_symbol, .init_symbol   INTO decimal128: its parts helper and Decimal128's INIT
     IrIndex.symbol                          the `__op_index__` a CLASS / String subscript calls
     IrDuplicate.clone_symbol                the `clone` an owning operand deep-copies through
     IrSynchronized .acquire_symbol, .release_symbol  the target's `acquire()` / `release()`
@@ -27,6 +28,7 @@ overload it resolved to:
     IrClass.type_hash, .backs               the descriptor hash; the primitive a value class backs
     IrClass / IrInterface .lens_closure     every interface it has, transitively (EvType lens list)
     IrInterface .symbol, .type_hash         as on a class
+    IrLambda.symbol                         `<type>._lambda<n>(params)->(returns)`, n per type, pre-order
 
 The drop a body CALLS is stamped where the drop is made (`drop_insertion`), the
 only place that knows a borrow's release from an owner's teardown.
@@ -40,6 +42,7 @@ from __future__ import annotations
 import dataclasses as dc
 
 from compiler.common import primitives
+from compiler.common.conversions import DECIMAL_PARSE_FN
 from compiler.common.method_symbol import (
     method_symbol,
     type_name_hash,
@@ -142,6 +145,7 @@ class _Hierarchy:
         self.by_sym = {}
         self.structs = {}
         self._drops: dict = {}
+        self._lambdas: dict = {}
         for mod in modules:
             nested = [
                 n
@@ -171,6 +175,21 @@ class _Hierarchy:
                     sigs.setdefault(_unmarked(m.name, (p.type for p in m.params)), []).append(full)
                 self.by_sym[key] = (c, sigs)
 
+    def next_lambda(self, owner):
+        """Does:    hands out the next lambda index of a type.
+        When:    _stamp, on reaching an IrLambda, before its children.
+        Expects: owner: the enclosing type's TypeId, or None above every type.
+        Returns: 0 for a type's first lambda, then 1, 2, ...: counted per concrete type (an
+                 instance is its own type), in the order the walk reaches them.
+        Mutates: self._lambdas, {owner symbol: lambdas counted}.
+        Fails:   never.
+        Errors:  none of its own; an error from type_owner_symbol propagates.
+        """
+        key = type_owner_symbol(owner) if owner is not None else ""
+        n = self._lambdas.get(key, 0)
+        self._lambdas[key] = n + 1
+        return n
+
     def defining(self, mid):
         """Does:    finds the class that defines the method a MethodId names, walking EXTENDS
                  up from `mid.owner`.
@@ -199,36 +218,105 @@ class _Hierarchy:
         return mid.owner, None
 
     def named(self, owner_tid, name, params=None):
-        """Does:    lists the symbols of method `name` on the first class of the EXTENDS chain from
-                 `owner_tid` that declares one.
+        """Does:    lists the symbols of method `name` on the nearest declaration that declares
+                 one: the owner, then up its EXTENDS edges (a class's one parent, an interface's
+                 parents in order), nearest first.
         When:    _stamp (an IrDuplicate's `clone`, an IrSynchronized's `acquire` and `release`)
                  and _op_index_symbol (`__op_index__`).
         Expects: owner_tid: a TypeId or declaration that type_owner_symbol accepts. name: the
                  method name. params: parameter types, to keep only the overload taking exactly
                  those, or None to keep every overload.
-        Returns: the matching symbols of that first declaring class; [] when none does.
+        Returns: the matching symbols of that nearest declaration; [] when none does. Two
+                 parents at the same distance that both declare it answer with both, so a
+                 caller wanting one symbol sees the ambiguity.
         Mutates: nothing.
-        Fails:   returns [] when no class on the chain declares it, when the owner is not
-                 indexed, and when the chain cycles.
+        Fails:   returns [] when nothing reachable declares it and when the owner is not
+                 indexed; a declaration reached twice (a diamond, a cycle) is searched once.
         Errors:  none of its own; an error from type_owner_symbol or type_symbol propagates.
         """
-        seen = set()
+        seen: set = set()
         want = None if params is None else _unmarked(name, params)[1]
-        cur = type_owner_symbol(owner_tid)
-        while cur in self.by_sym and cur not in seen:
-            seen.add(cur)
-            c, sigs = self.by_sym[cur]
-            hits = [
-                sym
-                for (n, ps), syms in sigs.items()
-                if n == name and (want is None or ps == want)
-                for sym in syms
-            ]
+        # Breadth-first, one distance at a time. An interface's EXTENDS is a tuple:
+        # `INTERFACE Shape EXTENDS Cloneable` inherits `Cloneable.clone`, which a
+        # DUPLICATE of a Shape dispatches through (translate/REQUEST_synthesized_clone).
+        level = [type_owner_symbol(owner_tid)]
+        while level:
+            hits: list = []
+            parents: list = []
+            for cur in level:
+                if cur not in self.by_sym or cur in seen:
+                    continue
+                seen.add(cur)
+                c, sigs = self.by_sym[cur]
+                hits += [
+                    sym
+                    for (n, ps), syms in sigs.items()
+                    if n == name and (want is None or ps == want)
+                    for sym in syms
+                    if sym not in hits
+                ]
+                ext = getattr(c, "extends", None)
+                for e in ext if isinstance(ext, tuple) else (ext,) if ext is not None else ():
+                    parents.append(type_owner_symbol(e))
             if hits:
                 return hits
-            ext = getattr(c, "extends", None)
-            cur = type_owner_symbol(ext) if ext is not None and not isinstance(ext, tuple) else None
+            level = parents
         return []
+
+    def empty_init(self, decl):
+        """Does:    finds the symbol of a class's no-argument INIT: the one that builds an
+                 always-present field's empty value.
+        When:    _stamp, on each always-present IrField.
+        Expects: decl: the field type's TypeId.
+        Returns: the INIT's stamped symbol, or one rendered by method_symbol when it has none;
+                 None when the class is not in sight or declares no INIT without parameters.
+        Mutates: self._drops[("empty_init", owner symbol)], caching the answer (None included).
+        Fails:   returns None as above.
+        Errors:  none of its own; an error from method_symbol or type_owner_symbol propagates.
+        """
+        key = ("empty_init", type_owner_symbol(decl))
+        if key in self._drops:
+            return self._drops[key]
+        found = None
+        hit = self.by_sym.get(key[1])
+        if hit is not None:
+            c = hit[0]
+            for init in ([c.init] if getattr(c, "init", None) else []) + list(
+                getattr(c, "extra_inits", ()) or ()
+            ):
+                if not init.params:
+                    found = init.symbol or method_symbol(decl, "_init", (), ())
+                    break
+        self._drops[key] = found
+        return found
+
+    def decimal_init(self):
+        """Does:    finds the symbol of `Decimal128`'s `INIT(int128 coeff, int32 exp)`: the one a
+                 conversion INTO decimal128 builds its value with.
+        When:    _stamp, on each IrConvert whose conv_fn is DECIMAL_PARSE_FN.
+        Expects: nothing.
+        Returns: the INIT's stamped symbol, or one rendered by method_symbol when it has none;
+                 None when Decimal128 is not in sight or declares no such INIT.
+        Mutates: self._drops["decimal_init"], caching the answer (None included).
+        Fails:   returns None as above.
+        Errors:  none of its own; an error from method_symbol propagates.
+        """
+        if "decimal_init" in self._drops:
+            return self._drops["decimal_init"]
+        found = None
+        hit = self.by_sym.get(f"{KERNEL_MODULE}:Decimal128")
+        if hit is not None:
+            c = hit[0]
+            for init in ([c.init] if getattr(c, "init", None) else []) + list(
+                getattr(c, "extra_inits", ()) or ()
+            ):
+                ts = [p.type for p in init.params]
+                names = [getattr(getattr(t, "decl", None), "name", None) for t in ts]
+                if names == ["int128", "int32"]:
+                    found = init.symbol or method_symbol(c.id, "_init", tuple(ts), ())
+                    break
+        self._drops["decimal_init"] = found
+        return found
 
     def literal_init(self):
         """Does:    finds the symbol of `String`'s literal constructor, `INIT(char32[] origin,
@@ -402,7 +490,8 @@ def _type_facts(node, h) -> dict:
     Expects: node: the IrClass, IrStruct or IrInterface. h: the _Hierarchy.
     Returns: the fields to replace, as a dict. An interface: `symbol`, `type_hash`,
              `lens_closure` and the display names. A class: `symbol`, `drop_symbol` (None when
-             it owns no teardown), `type_hash`, `backs`, `lens_closure` and the display names.
+             it owns no teardown), `cleanup_symbol`, `cleanup_chain`, `type_hash`, `backs`,
+             `lens_closure` and the display names.
              A struct: `symbol` and `drop_symbol` only.
     Mutates: h._drops, through has_drop's cache.
     Fails:   never.
@@ -421,11 +510,49 @@ def _type_facts(node, h) -> dict:
         "drop_symbol": method_symbol(node.id, "_drop", (), ()) if h.has_drop(node.id) else None,
     }
     if isinstance(node, ir.IrClass):
+        out["cleanup_symbol"] = _cleanup_symbol(node)
+        out["cleanup_chain"] = _cleanup_chain(node, h)
         out["type_hash"] = type_name_hash(node.id)
         out["backs"] = _backs(node.id)
         out["lens_closure"] = _lens_closure(node, h)
         out.update(_display_names(sym))
     return out
+
+
+def _cleanup_symbol(node) -> str | None:
+    """Does:    names a class's own CLEANUP body as a function on `self`.
+    When:    _type_facts, for each IrClass; _cleanup_chain, for each class of the chain.
+    Expects: node: an IrClass.
+    Returns: `<class symbol>._cleanup(void)->(void)`; None when the class declares no CLEANUP.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  none of its own; an error from method_symbol propagates.
+    """
+    return method_symbol(node.id, "_cleanup", (), ()) if node.cleanup else None
+
+
+def _cleanup_chain(node, h) -> tuple[str, ...]:
+    """Does:    lists the CLEANUP symbols of a class's EXTENDS chain, most-derived first: the
+             order its teardown runs them.
+    When:    _type_facts, for each IrClass.
+    Expects: node: an IrClass whose `extends_resolved` is stamped. h: the _Hierarchy.
+    Returns: one symbol per class of the chain that declares a CLEANUP, `node` first; () when
+             none does.
+    Mutates: nothing.
+    Fails:   the walk stops 64 levels deep, or at a parent the hierarchy does not index.
+    Errors:  none of its own; an error from method_symbol propagates.
+    """
+    out: list[str] = []
+    k = node
+    for _ in range(64):
+        if not isinstance(k, ir.IrClass):
+            break
+        sym = _cleanup_symbol(k)
+        if sym is not None:
+            out.append(sym)
+        parents = k.extends_resolved or ()
+        k = _edge_decl(parents[0], h) if parents else None
+    return tuple(out)
 
 
 def _display_names(sym: str) -> dict:
@@ -592,16 +719,22 @@ def _stamp(node, owner, h):
              changed. It stamps a method's and an INIT's `symbol`, a call's callee, a CREATE's
              or PANIC's `init_symbol`, a String literal's `init_symbol`, a CLASS or String
              subscript's `symbol`, a DUPLICATE's `clone_symbol`, a SYNCHRONIZED's acquire and
-             release symbols, a SUPER INIT's target, and _type_facts on each type.
-    Mutates: h._drops, through has_drop's cache.
+             release symbols, a SUPER INIT's target, a conversion INTO decimal128's
+             `parts_symbol` and `init_symbol`, a lambda's `symbol`, and _type_facts on each
+             type.
+    Mutates: h._drops, through has_drop's cache; h._lambdas, through next_lambda.
     Fails:   leaves a stamp off when its source is absent or ambiguous: no unique `clone`,
              `acquire`/`release` or `__op_index__`, no String literal INIT, a CREATE with no
-             `init_params`, or a method or INIT with no enclosing owner.
+             `init_params`, a method or INIT with no enclosing owner, or a decimal parts helper
+             or Decimal128 INIT out of sight or not unique.
     Errors:  none of its own; an error from a symbol helper propagates.
     """
     if isinstance(node, _OWNERS):
         owner = getattr(node, "id", owner)
     changes = {}
+    # A lambda's index is taken BEFORE its children are walked, so an outer lambda
+    # is numbered ahead of the lambdas inside it (pre-order).
+    lambda_index = h.next_lambda(owner) if isinstance(node, ir.IrLambda) else None
     for field_name in child_field_names(type(node)):  # only fields that can hold a node
         v = getattr(node, field_name)
         if isinstance(v, tuple):
@@ -626,8 +759,21 @@ def _stamp(node, owner, h):
             changes["callee"] = c
     elif isinstance(node, (ir.IrCreate, ir.IrPanic)) and node.init_params is not None:
         changes["init_symbol"] = method_symbol(node.cls, "_init", node.init_params, ())
+    elif isinstance(node, ir.IrField) and _always_present(node):
+        sym = h.empty_init(node.type.decl)
+        if sym is not None:
+            changes["empty_init"] = sym
     elif isinstance(node, ir.IrStringLit) and _is_string(node.type):
         sym = h.literal_init()
+        if sym is not None:
+            changes["init_symbol"] = sym
+    elif isinstance(node, ir.IrConvert) and node.conv_fn == DECIMAL_PARSE_FN:
+        host, _, member = node.conv_ns.rpartition("::")
+        hit = h.by_sym.get(f"{node.conv_module}:{host}")
+        helpers = h.named(hit[0].id, member) if hit is not None else []
+        if len(helpers) == 1:
+            changes["parts_symbol"] = helpers[0]
+        sym = h.decimal_init()
         if sym is not None:
             changes["init_symbol"] = sym
     elif isinstance(node, ir.IrIndex) and node.container in (
@@ -653,7 +799,38 @@ def _stamp(node, owner, h):
         t = _callee_symbol(node.target)
         if t is not node.target:
             changes["target"] = t
+    elif lambda_index is not None and owner is not None and node.symbol is None:
+        changes["symbol"] = method_symbol(
+            owner,
+            f"_lambda{lambda_index}",
+            tuple(p.type for p in node.param_types),
+            (node.return_type,),
+        )
     return dc.replace(node, **changes) if changes else node
+
+
+def _always_present(f) -> bool:
+    """Does:    tests whether a field is always present: an owning field of a bare kernel
+             member of GROUP Text (I.E(e.i)), read as its empty value until assigned.
+    When:    _stamp, on each IrField.
+    Expects: f: an IrField.
+    Returns: True for a non-REFERENCE field whose type is a non-parametric, non-REFERENCE kernel
+             CLASS named in primitives.always_present_type_names(); False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    t = f.type
+    return bool(
+        f.ref_shape is ir.RefShape.NONE
+        and t is not None
+        and t.kind is TypeKind.CLASS
+        and t.ref_shape is ir.RefShape.NONE
+        and not t.args
+        and t.decl is not None
+        and t.decl.module == KERNEL_MODULE
+        and t.decl.name in primitives.always_present_type_names()
+    )
 
 
 def _is_string(t) -> bool:

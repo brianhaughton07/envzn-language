@@ -25,17 +25,75 @@ SOURCE_DATE_EPOCH unset, mtimes: [0]
 gzip header: flags 0 mtime 0
 no .tar left beside it: yes
 # refusals
-tar: FAILED — TarWriter: too long for ustar's 100-byte name and 155-byte prefix: 'long-tree/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+error [EPM0709] package:not-a-file: the package holds something that is not a file
+  in SCRATCH/out-tree/sub/away
+  'out-tree/sub/away' is a link to a folder
+
+  Example:    epm package  (a staged lib/ entry is a link to a folder)
+  Corrected:  rm -rf dist/ && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)
 exit=1 left: 0
-tar: FAILED — TarWriter: neither a file nor a directory: 'fifo-tree/pipe'
+error [EPM0709] package:not-a-file: the package holds something that is not a file
+  in SCRATCH/loop-tree/a/up
+  'loop-tree/a/up' is a link to a folder
+
+  Example:    epm package  (a staged lib/ entry is a link to a folder)
+  Corrected:  rm -rf dist/ && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)
 exit=1 left: 0
-tar: FAILED — TarWriter: larger than ustar's 8 GiB limit: 'big-tree/huge'
+error [EPM0711] package:path-too-long: a path is too long for the package
+  in SCRATCH/long-tree/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+  111 bytes, past ustar's 100-byte name and 155-byte prefix
+
+  Example:    "package": { "include": ["docs/<a 200-character file name>.md"] }
+  Corrected:  shorten the name in "include", then epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)
 exit=1 left: 0
-tar: FAILED — TarWriter: the archive must end in .tar.gz: 'SCRATCH/r.tar'
+error [EPM0709] package:not-a-file: the package holds something that is not a file
+  in SCRATCH/fifo-tree/pipe
+  'fifo-tree/pipe' is neither a file nor a folder
+
+  Example:    epm package  (a staged lib/ entry is a link to a folder)
+  Corrected:  rm -rf dist/ && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)
 exit=1 left: 0
-tar: FAILED — TarWriter: not a directory: 'SCRATCH/nosuch'
+error [EPM0712] package:file-too-large: a file is larger than 8 GiB
+  in SCRATCH/big-tree/huge
+  8589934592 bytes
+
+  Example:    "package": { "include": ["data/huge.bin"] }  (9 GiB)
+  Corrected:  drop it from "include", then epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)
 exit=1 left: 0
-epm selftest tar: usage: epm selftest tar <dir> <out.tar.gz>
+error [EPM0114] cli:selftest-words: that selftest check takes a different number of words
+  at the command line: epm selftest tar SCRATCH/hello-tree SCRATCH/r.tar
+  'SCRATCH/r.tar' must end in .tar.gz
+
+  Example:    epm selftest json
+  Corrected:  epm selftest json epm/epm.json
+  See: epm/CLAUDE.md §Hidden test harness in `Main.ev`
 exit=2 left: 0
-epm selftest tar: SOURCE_DATE_EPOCH 'soon' is not a whole number of seconds
+error [EPM0114] cli:selftest-words: that selftest check takes a different number of words
+  at the command line: epm selftest tar SCRATCH/nosuch SCRATCH/r.tar.gz
+  'SCRATCH/nosuch' is not a folder
+
+  Example:    epm selftest json
+  Corrected:  epm selftest json epm/epm.json
+  See: epm/CLAUDE.md §Hidden test harness in `Main.ev`
+exit=2 left: 0
+error [EPM0114] cli:selftest-words: that selftest check takes a different number of words
+  at the command line: epm selftest tar SCRATCH/hello-tree
+  usage: epm selftest tar <dir> <out.tar.gz>
+
+  Example:    epm selftest json
+  Corrected:  epm selftest json epm/epm.json
+  See: epm/CLAUDE.md §Hidden test harness in `Main.ev`
+exit=2 left: 0
+error [EPM0115] cli:bad-source-date-epoch: SOURCE_DATE_EPOCH is not a whole number of seconds
+  in the environment, SOURCE_DATE_EPOCH
+  'soon'
+
+  Example:    SOURCE_DATE_EPOCH=yesterday epm selftest tar stage out.tar.gz
+  Corrected:  SOURCE_DATE_EPOCH=$(date +%s) epm selftest tar stage out.tar.gz
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)
 exit=2 left: 0

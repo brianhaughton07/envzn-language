@@ -1,0 +1,26 @@
+// interfaces.ev — linkpeer's one interface, the target of a cross-module upcast.
+//
+// It is Figure, not Shape: surface declares its own GROUP Shape, and a qualified
+// linkpeer::Shape then lowers to that group (gh #454). Rename it back when #454 is fixed.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// linkpeer is "some other module" for the level 3 I.N cases
+// (diagnostics-levels-2-3-design.md §5, decision 5): the only dependency of
+// `surface` besides evTest. It exists so that every linkage rule has a module
+// on the far side of it, and nothing in it is useful on its own.
+
+MODULE linkpeer
+
+INTERFACE Figure {
+    METHOD area() RETURNS int64
+}
+
+// Fillable — the qualifier of LinkMaker.make[T]: a type another module supplies
+// satisfies it by `IMPLEMENTS linkpeer::Fillable` (gh #468).
+INTERFACE Fillable {
+    MODIFY METHOD fill(int64 v) RETURNS STATUS
+    METHOD read() RETURNS int64
+}

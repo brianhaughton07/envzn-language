@@ -291,6 +291,11 @@ class DeclClassMixin(_MixinBase):
             )
             if _guard:
                 dtor_body = _guard.lstrip("\n") + ("\n" + dtor_body if dtor_body else "")
+            # The drop guard is the destructor body's first statement, as in every CLEANUP
+            # function (decl_init.emit_cleanup_chain): no wait inside a drop raises ProgramStop.
+            dtor_body = "        ENVZN::_ev_drop_guard __ev_dg;" + (
+                "\n" + dtor_body if dtor_body else ""
+            )
             if ool:
                 members.append(f"    {_dtor_virtual}~{c.id.name}();")
                 defs.append(
@@ -1217,10 +1222,17 @@ class DeclClassMixin(_MixinBase):
                 cells,
                 table="{" + rhs + "}",
             )
-            # String has no constructor; the value is built by its INIT.
+            # String has no constructor; the value is built by its INIT. It is held in
+            # `_ev_forever` (EV_forever.hpp): never destroyed, so no destructor is registered
+            # at exit, where a thread still running could read it (gh #752).
+            # DEAD-CANDIDATE 2026-12-30 a plain static registers its destructor at exit:
+            #     return (
+            #         f"    static const String& {name}() {{ static const String v = "
+            #         f"ENVZN::_ev_build_value<String>({lit}, {_n}); return v; }}"
+            #     )
             return (
-                f"    static const String& {name}() {{ static const String v = "
-                f"ENVZN::_ev_build_value<String>({lit}, {_n}); return v; }}"
+                f"    static const String& {name}() {{ static const ENVZN::_ev_forever<String> v{{"
+                f"ENVZN::_ev_build_value<String>({lit}, {_n})}}; return v.v; }}"
             )
         rhs = self._emit_constant_value(f.constant_value, t)
         return f"    static constexpr {self._ty(t)} {name} = {rhs};"

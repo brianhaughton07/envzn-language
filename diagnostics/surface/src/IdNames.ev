@@ -1,0 +1,22 @@
+// IdNames.ev — a NAMESPACE subject for IDENTITY: methods, and no data fields.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A NAMESPACE's name is a label on the members it scopes. IDENTITY(IdNames) lists its
+// methods; its CONSTANT is not data, so `dataFields` is empty (Brian, 2026-10-21).
+
+MODULE surface
+
+NAMESPACE IdNames {
+    CONSTANT int32 LIMIT = 3
+
+    METHOD twice(int32 v) RETURNS int32 {
+        RETURN (v * 2)
+    }
+
+    METHOD measure(REFERENCE String who) RETURNS int64 {
+        RETURN (who->length())
+    }
+}

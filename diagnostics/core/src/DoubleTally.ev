@@ -1,0 +1,16 @@
+// diagnostics / core / src/DoubleTally.ev — ported from smokes_archived/modifyContractSmoke/DoubleTally.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS DoubleTally EXTENDS Tally {
+    INIT() { SUPER() }
+    OVERRIDE MODIFY METHOD bump() RETURNS int32 {
+        .n = .n + 2
+        RETURN (.n)
+    }
+    OVERRIDE METHOD peek() RETURNS int32 { RETURN (.n * 10) }
+}

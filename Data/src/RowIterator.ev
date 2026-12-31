@@ -1,12 +1,13 @@
-// RowIterator.ev — a concrete `ObjectIterator OF Row` so `FOR row IN frame`
-// yields a `Row` VIEW per index (Bug #331). A frame stores columns, not rows,
-// so the iterator OWNS one `Row` in a materialised slot, REPOSITIONS it each
-// advance, and hands back a non-owning REFERENCE into it (read-only navigation;
-// the reference is valid until the next advance).
+// RowIterator.ev — the `ObjectIterator OF Row` behind `FOR row IN frame`.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
+//
+// `FOR row IN frame` yields a `Row` VIEW per index. A frame stores columns, not
+// rows, so the iterator OWNS one `Row` in a materialised slot, REPOSITIONS it
+// each advance, and hands back a non-owning REFERENCE into it (read-only
+// navigation; the reference is valid until the next advance).
 //
 // The Row is built ONCE (in INIT, from the plain `IColumn[]` param — which
 // lowers to a const reference, the `ArrayIterator(.data)` convention) and then
@@ -14,21 +15,42 @@
 // field, so there is no borrow-ABI seam.
 MODULE Data
 
+/// Iterates a frame's rows, yielding one reused Row view per index.
 FINAL CLASS RowIterator IMPLEMENTS ObjectIterator OF Row {
+    // The number of rows.
     PRIVATE int64 total
+    // The index the next call to next() yields.
     PRIVATE int64 cursor
+    // The Row next() last yielded, repositioned on every advance.
     PRIVATE Row current
+    // The Row at the cursor (what next() yields next), which peek() hands out.
+    // A second view, so a peek never moves the Row a caller already holds.
+    PRIVATE Row ahead
 
+    /// Creates an iterator over the first n rows of columns.
+    ///
+    /// Expects: every column holds at least n rows.
+    /// Fails:   never.
     INIT(REFERENCE IColumn[] columns, int64 n) {
         .total = n
         .cursor = 0
         .current := CREATE Row(columns, 0)
+        .ahead := CREATE Row(columns, 0)
     }
 
+    /// Whether another row remains.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
         RETURN (.cursor < .total)
     }
 
+    /// Moves the view to the next row and returns it.
+    ///
+    /// The reference is valid until the next advance.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when no row remains.
     MODIFY METHOD next() RETURNS (REFERENCE Row value | STATUS s) {
         IF .cursor >= .total THEN {
             s = FAILURE("RowIterator: end of iteration")
@@ -36,16 +58,23 @@ FINAL CLASS RowIterator IMPLEMENTS ObjectIterator OF Row {
         }
         .current->atRow(.cursor)
         .cursor = .cursor + 1
+        .ahead->atRow(.cursor)
         value =@ .current
         RETURN (value)
     }
 
+    /// The row next() would yield, without advancing.
+    ///
+    /// The ObjectIterator and ArrayIterator meaning of peek. It is a second view, so
+    /// the Row the last next() returned keeps its row.
+    ///
+    /// Fails:   STATUS FAILURE when no row remains.
     METHOD peek() RETURNS (REFERENCE Row value | STATUS s) {
         IF .cursor >= .total THEN {
             s = FAILURE("RowIterator: end of iteration")
             RETURN (s)
         }
-        value =@ .current
+        value =@ .ahead
         RETURN (value)
     }
 }

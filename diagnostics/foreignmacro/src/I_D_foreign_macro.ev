@@ -1,0 +1,93 @@
+// diagnostics / foreignmacro / src/I_D_foreign_macro.ev — Section I.D part x, the FOREIGN boundary:
+// macro-backed C functions and SETS_ERRNO.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A level 3 case in its own module, not in surface (Brian, 2026-10-21). It binds
+// `write` with a STATUS-returning SETS_ERRNO signature, surface binds it plain in
+// I_D_reserved_cabi.ev, and E2097 allows one Envzn signature per C symbol per
+// module. The bare write() is the point: it takes no flags, as OpenSSL's socket
+// BIO write takes none (#389), so masking SIGPIPE is the only thing that guards
+// it. A dprintf in surface would have tested the stdio path instead.
+
+MODULE foreignmacro
+
+// ── module-level, from smokes_archived/foreignMacroSmoke ──
+// A FOREIGN BIND call must reach the C function even where C also defines a
+// function-like macro of that name. macOS's <signal.h> defines sigemptyset,
+// sigaddset and sigismember as macros as well as exporting them; glibc has the
+// functions alone. The compiler lowers FOREIGN::f(args) to `(::f)(args)`, which
+// a macro cannot intercept — before, `::f(args)` was a clang error on macOS.
+// The behaviour checked here is #389's: with SIGPIPE masked, a write to a pipe
+// whose read end is closed fails with EPIPE and leaves the process alive.
+
+// sigset_t is 4 bytes on macOS and 128 on Linux: bound OPAQUE, so C decides.
+FOREIGN_TYPE BIND (sigset_t) SigSet
+
+FOREIGN BIND CONSTANT int32 SIGPIPE
+FOREIGN BIND CONSTANT int32 SIG_BLOCK
+FOREIGN BIND CONSTANT int32 SIG_SETMASK
+FOREIGN BIND CONSTANT int32 EPIPE
+
+FOREIGN BIND sigemptyset(LOAD SigSet s) RETURNS int32
+FOREIGN BIND sigaddset(LOAD SigSet s, int32 sig) RETURNS int32
+FOREIGN BIND sigismember(LOAD SigSet s, int32 sig) RETURNS int32
+FOREIGN BIND sigpending(LOAD SigSet s) RETURNS int32
+FOREIGN BIND sigwait(LOAD SigSet s, LOAD int32[] sig) RETURNS int32
+FOREIGN BIND pthread_sigmask(int32 how, LOAD SigSet set, LOAD SigSet old) RETURNS int32
+FOREIGN BIND pipe(LOAD int32[] fds) RETURNS int32
+FOREIGN BIND close(int32 fd) RETURNS int32
+FOREIGN BIND write(int32 fd, binary[] data, C.size_t n) RETURNS (int64 n | STATUS status) SETS_ERRNO(-1)
+
+CLASS SurfIDForeignMacro {
+    INIT() { }
+
+    //
+    // Ported from smokes/foreignMacroSmoke.
+    METHOD surf_I_D_x_foreignMacroSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreignMacroSmoke: FOREIGN calls reach the C function, not a same-named macro")
+
+        int32[] fds := CREATE()
+        fds[fds.length] = -1
+        fds[fds.length] = -1
+        r->expectInt("pipe() succeeds", FOREIGN::pipe(fds), 0)
+        r->expectInt("the read end closes", FOREIGN::close(fds[0]), 0)
+        binary[] data := CREATE()
+        data[data.length] = 0x41
+
+        REPEAT 3 {
+            SigSet pipeOnly
+            SigSet previous
+            SigSet pending
+            r->expectInt("sigemptyset (a macro on macOS) returns 0", FOREIGN::sigemptyset(pipeOnly), 0)
+            r->expectInt("sigaddset (a macro on macOS) returns 0",
+                         FOREIGN::sigaddset(pipeOnly, FOREIGN::SIGPIPE), 0)
+            r->expectInt("SIGPIPE is blocked",
+                         FOREIGN::pthread_sigmask(FOREIGN::SIG_BLOCK, pipeOnly, previous), 0)
+
+            int32 errCode = 0
+            boolean wrote = FALSE
+            IF FOREIGN::write(fds[1], data, 1) THEN { wrote = TRUE }
+            ELSE { errCode = $# }
+            r->expectBool("a write to a dead pipe fails", wrote, FALSE)
+            r->expectInt("and fails with EPIPE", errCode, FOREIGN::EPIPE)
+
+            r->expectInt("sigpending returns 0", FOREIGN::sigpending(pending), 0)
+            int32 wasPending := FOREIGN::sigismember(pending, FOREIGN::SIGPIPE)
+            r->expectInt("SIGPIPE is pending, not delivered", wasPending, 1)
+            int32[] gotSig := CREATE()
+            gotSig[gotSig.length] = 0
+            IF wasPending == 1 THEN {
+                r->expectInt("sigwait consumes it", FOREIGN::sigwait(pipeOnly, gotSig), 0)
+            }
+            r->expectInt("the consumed signal is SIGPIPE", gotSig[0], FOREIGN::SIGPIPE)
+            r->expectInt("the old mask is restored",
+                         FOREIGN::pthread_sigmask(FOREIGN::SIG_SETMASK, previous, previous), 0)
+            int32 p2 := FOREIGN::sigpending(pending)
+            r->expectInt("nothing is pending after the restore",
+                         FOREIGN::sigismember(pending, FOREIGN::SIGPIPE), 0)
+        }
+    }
+}

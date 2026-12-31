@@ -1,0 +1,32 @@
+// RowSelection.ev — the one keep-mask → row-list step behind every column's filterRows.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Five column kinds once carried identical private copies, and none checked
+// that the mask covered the column, so a short mask silently dropped the tail
+// and a long one aborted inside mda.
+MODULE Data
+
+/// Turns a filterRows keep mask into the rows it keeps.
+NAMESPACE RowSelection {
+    /// The rows where `keep[i]` is TRUE, in order.
+    ///
+    /// Expects: keep has exactly one entry per row of the column (`rowCount`).
+    /// Returns: the kept row indices, ascending.
+    /// Cost:    O(rowCount).
+    /// Fails:   PANIC IndexOutOfBoundsError when keep.length is not rowCount —
+    ///          a mask that does not cover the column is a caller error, as an
+    ///          out-of-range index is.
+    INTERNAL METHOD keptRows(REFERENCE boolean[] keep, int64 rowCount) RETURNS int64[] {
+        IF keep.length != rowCount THEN {
+            PANIC IndexOutOfBoundsError(("filterRows: the keep mask has $1 entries for a column of $2 rows")->format(keep.length, rowCount))
+        }
+        int64[] rows := CREATE(rowCount)
+        FOR i = 0 UNTIL rowCount {
+            IF keep[i] THEN { rows[rows.length] = i }
+        }
+        RETURN (rows)
+    }
+}

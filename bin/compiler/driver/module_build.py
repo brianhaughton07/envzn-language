@@ -340,7 +340,7 @@ def compile_module(
     #
     # The EXPLICIT `-prod` flag, and nothing else. It used to also fire on
     # `_IS_PROD_COMPILER` — "is this compiler file under bin/ rather than
-    # compiler-development/" — which made the optimisation level a property of
+    # the development copy" — which made the optimisation level a property of
     # WHERE THE COMPILER LIVES. Two consequences, both bad: the same source
     # compiled differently depending on which tree invoked it, so a DEV/PROD
     # comparison was never comparing like with like; and `bin/evc` optimised

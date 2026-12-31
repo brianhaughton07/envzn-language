@@ -1,0 +1,14 @@
+// diagnostics / core / src/Relay.ev — ported from smokes_archived/referenceHolderShapesSmoke/Relay.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// Takes a holder and hands it straight back.
+CLASS Relay {
+    INIT() { }
+
+    METHOD pass(Peek p) RETURNS Peek { RETURN (p) }
+}

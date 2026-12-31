@@ -98,7 +98,7 @@
 #                                            — branch-merge join into target
 #       _walk_ifstmt_with_merge(s, state, …) — IF/ELIF/ELSE join driver
 #       _walk_loop_with_merge(body, state, …) — loop-body merge driver
-#       _block_always_exits(body)            — RETURN/THROW exit detection
+#       _block_always_exits(body)            — RETURN/PANIC/UNREACHABLE! exit detection
 #       _initial_state_for_expr(expr, state, op)
 #                                            — RHS-form initial state choice
 #       _yields_emptyable(iterable), _is_tracked_resolved_class(resolved, …)
@@ -267,6 +267,7 @@ from compiler.common.ast_nodes import (
     ReturnStmt,
     ExprStmt,
     PanicStmt,
+    UnreachableStmt,
     UnsafeStmt,
     SynchronizedStmt,
     ConcurrentStmt,
@@ -865,6 +866,14 @@ def diagnose_field_validity(
         # Every INIT, from its own entry: no field is set yet, and each class-typed
         # parameter arrives populated. A read before the write is E2080's, and a
         # read after it is proven.
+        #
+        # A REFERENCE field rides the same walk (gh #727, I.D.iv(f)): it starts
+        # UNBOUND, `.f =@ x` binds it, and the IF / MATCH / loop joins keep it
+        # bound only where every path bound it. It is never EMPTY, so it may not
+        # be read, SELF may not be observed, and INIT may not return until it is
+        # bound (E1121). Its state lives under `_ref_key(name)`, a key no field,
+        # local or IS VALID narrowing can spell.
+        ref_fields = _init_reference_fields(c)
         for init in [c.init, *(getattr(c, "extra_inits", None) or [])]:
             if init is None:
                 continue
@@ -872,7 +881,17 @@ def diagnose_field_validity(
             for p in getattr(init, "params", None) or []:
                 if _is_tracked_class_type(p.type, class_names):
                     init_entry[p.name] = POPULATED
-            _walk_block(init.body or [], init_entry, tracked_names, c.name, src, ctx)
+            init_ctx = ctx
+            if ref_fields:
+                for name in ref_fields:
+                    init_entry[_ref_key(name)] = EMPTY
+                init_ctx = {**ctx, "init_ref_fields": ref_fields, "init_decl": init}
+            _walk_block(init.body or [], init_entry, tracked_names, c.name, src, init_ctx)
+            # Falling off the end of INIT is a return point. A body whose last
+            # statement always exits (RETURN, PANIC, an IF exiting on every arm)
+            # was checked at each of those exits instead.
+            if ref_fields and not _block_always_exits(init.body or []):
+                _require_references_bound(init_entry, src, init_ctx, None)
         cleanup = getattr(c, "cleanup", None)
         if cleanup is not None:
             body = cleanup if isinstance(cleanup, list) else getattr(cleanup, "body", None)
@@ -1287,6 +1306,17 @@ def _walk_stmt(
             if s.op == "=@":
                 # `.ref =@ x` binds a REFERENCE field — a read point.
                 _check_reference_source(s.expr, state, src, ctx, "bind")
+        if _ref_key(s.field) in state:
+            if getattr(s, "chain", []):
+                # `.r.g = v` writes THROUGH the REFERENCE: a read of `.r`.
+                _require_reference_bound(s, s.field, state, src, ctx)
+            else:
+                # `.r =@ x` binds it. Any other operator is E1120's (the
+                # reference_fields pass, later), which names the real mistake;
+                # counting it as the bind keeps E1121 from eclipsing it.
+                state[_ref_key(s.field)] = POPULATED
+            # No return: a SHARED MUTABLE REFERENCE field is also a tracked field
+            # (it is not `is_reference`), and its E2080 state updates below.
         if not getattr(s, "chain", []):
             if s.field in tracked_names:
                 line = getattr(s, "line", 0) or 0
@@ -1393,6 +1423,9 @@ def _walk_stmt(
     if isinstance(s, ReturnStmt):
         if s.expr is not None:
             _check_expr(s.expr, state, tracked_names, src, ctx)
+        # A RETURN out of INIT hands SELF to the caller: every REFERENCE field
+        # must be bound by then.
+        _require_references_bound(state, src, ctx, s)
         return
     if isinstance(s, MultiReturnStmt):
         for e in s.exprs or []:
@@ -1517,7 +1550,7 @@ def _walk_stmt(
             # No explicit else — conservative fall-through with pre-MATCH state.
             arm_exits.append(dict(state))
         if arm_exits:
-            _merge_into(state, arm_exits, tracked_names)
+            _merge_into(state, arm_exits, _merge_names(tracked_names, state))
         return
     if isinstance(s, TryStmt):
         _walk_block(
@@ -1574,10 +1607,17 @@ def _walk_stmt(
             _walk_block(body or [], arm_state, tracked_names, class_name, src, ctx)
             if not _block_always_exits(body or []):
                 exits.append(arm_state)
+        ref_keys = _ref_keys(state)
+        if ref_keys and not fallback and exits and _value_match_is_exhaustive(s):
+            # A MATCH that names every case of its ENUM / STATUS (E4040 refuses
+            # one that does not) has no path around its arms, so a REFERENCE
+            # field every arm binds is bound after it. Only the REFERENCE keys
+            # take this: the tracked fields keep their conservative join below.
+            _merge_into(state, exits, ref_keys)
         if not fallback:
             exits.append(dict(state))
         if exits:
-            _merge_into(state, exits, tracked_names)
+            _merge_into(state, exits, _merge_names(tracked_names, state))
         return
     # Catch-all: walk known expression slots conservatively.
     for attr in ("expr", "cond", "value", "args", "exprs", "init", "rhs", "message", "iterable"):
@@ -1628,10 +1668,22 @@ def _check_expr(e, state: dict, tracked_names: set[str], src: str, ctx: dict | N
         return
     if isinstance(e, PipeResultExpr):
         return
+    if isinstance(e, SelfRef):
+        # SELF itself, anywhere other than the receiver of a field read or a
+        # method call (both handled below, without descending into it): SELF
+        # escapes. Bare SELF is refused at parse (E1085), so this is the
+        # conservative net, not a shape the language spells today.
+        _require_references_bound(state, src, ctx, e, observed=True)
+        return
     if isinstance(e, FieldAccess):
-        if isinstance(e.obj, SelfRef) and e.field in tracked_names:
-            _enforce_populated(e, e.field, state, src, ctx)
-        elif isinstance(e.obj, VarRef) and e.obj.name in state:
+        if isinstance(e.obj, SelfRef):
+            if _ref_key(e.field) in state:
+                # `.r`, `.r.g`, `.r->m()`, `.r` as an argument: a read.
+                _require_reference_bound(e, e.field, state, src, ctx)
+            if e.field in tracked_names:
+                _enforce_populated(e, e.field, state, src, ctx)
+            return
+        if isinstance(e.obj, VarRef) and e.obj.name in state:
             # `local.field` — local must be POPULATED.
             if _enforce_populated(e.obj, e.obj.name, state, src, ctx):
                 _vouch_present(e, "RECEIVER_NOT_EMPTY")
@@ -1660,10 +1712,17 @@ def _check_expr(e, state: dict, tracked_names: set[str], src: str, ctx: dict | N
             # `local->method()` — local must be POPULATED.
             if _enforce_populated(e.obj, e.obj.name, state, src, ctx):
                 _vouch_present(e, "CALL_RECEIVER_NOT_EMPTY")
+        elif _is_self_receiver(e.obj):
+            pass  # a SELF call is judged below, after its arguments
         else:
             _check_expr(e.obj, state, tracked_names, src, ctx)
         for a in e.args or []:
             _check_expr(a, state, tracked_names, src, ctx)
+        if _is_self_receiver(e.obj):
+            # `->m()` / `m()` / `SUPER->m()` inside INIT: the method sees SELF,
+            # and may read any REFERENCE field. No callee summary — any SELF call
+            # while one is unbound is refused (gh #727).
+            _require_references_bound(state, src, ctx, e, observed=True)
         # Every argument bound to a REFERENCE / MUTABLE REFERENCE
         # parameter of the resolved callee must be provably non-EMPTY. Checked
         # BEFORE the MODIFY invalidation below — the arguments are evaluated
@@ -1720,7 +1779,11 @@ def _check_expr(e, state: dict, tracked_names: set[str], src: str, ctx: dict | N
             _check_expr(a, state, tracked_names, src, ctx)
         return
     if type(e).__name__ == "LambdaExpr":
-        return  # its body is its own scope
+        # Its body is its own scope — but a lambda that reaches SELF stores SELF,
+        # and may run before a REFERENCE field is bound.
+        if _ref_keys(state) and _mentions_self(e):
+            _require_references_bound(state, src, ctx, e, observed=True)
+        return
     # Every other expression — a conversion (`h.f INTO ByteBuffer`), a DUPLICATE, a
     # format — reads its operands like any other: walk each, a
     # conversion's operand included.
@@ -1964,8 +2027,8 @@ def _walk_loop_with_merge(
 
 def _block_always_exits(body: "list | None") -> bool:
     """Does:    tests whether a block always exits: its last statement is a RETURN, a
-             MULTI-RETURN or a PANIC, or an IF whose every arm, an explicit ELSE included,
-             always exits (L-12.1).
+             MULTI-RETURN, a PANIC or an UNREACHABLE!, or an IF whose every arm, an explicit
+             ELSE included, always exits (L-12.1).
     When:    the merge logic in _walk_stmt, _walk_returns_stmt and the two merge helpers,
              to leave an exiting path out of a merge.
     Expects: body: a statement list, or None.
@@ -1984,6 +2047,13 @@ def _block_always_exits(body: "list | None") -> bool:
         return False
     last = body[-1]
     if isinstance(last, (PanicStmt, ReturnStmt, MultiReturnStmt)):
+        return True
+    # UNREACHABLE! aborts the program and never continues (I.L; E4001's terminator
+    # list), so its path joins nothing — unlike ASSERT(FALSE), which RELEASE strips.
+    # (gh #727: the kernel's list-iterator INITs end their unbound arm with it.)
+    # BREAK / CONTINUE are terminators too, but they leave only the loop body: their
+    # state still reaches the code after (or the head of) the loop, so they stay out.
+    if isinstance(last, UnreachableStmt):
         return True
     # An IF whose every arm — THEN, each ELIF, and an explicit ELSE — always
     # exits also exits. Without it the shape
@@ -2099,6 +2169,211 @@ def _enforce_populated(
     raise ValueError(
         f"line {line}: '{field_name}' may be EMPTY"
         f"{cause_str}. Use `IS VALID` to qualify it. See E2080."
+    )
+
+
+# ── a REFERENCE field is bound before INIT lets SELF go (gh #727) ──────
+#
+# Rule (Constitution I.D.iv(f)): a `REFERENCE` field is never EMPTY and lowers
+# to a raw pointer with no check, so INIT binds it with `=@` on every path
+# before it is read, before SELF can be observed, and before INIT returns
+# (E1121). The state rides the INIT walk above under `_ref_key(name)`: EMPTY
+# (unbound) at INIT entry, POPULATED once bound, joined like every other name.
+# Only INIT walks carry it (`ctx["init_ref_fields"]`); a method starts after
+# every INIT returned, so every REFERENCE field is bound there.
+
+_REF_KEY_PREFIX = "@ref."
+
+
+def _ref_key(name: str) -> str:
+    """Does:    names the state key a REFERENCE field's bound-ness lives under.
+    When:    the INIT walk, wherever a REFERENCE field is bound, read or joined.
+    Expects: name: the field's name.
+    Returns: a key no field, local, parameter or IS VALID narrowing can spell.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return _REF_KEY_PREFIX + name
+
+
+def _ref_keys(state: dict) -> set[str]:
+    """Does:    lists the REFERENCE-field keys a state carries.
+    When:    _merge_names; _check_expr, for a lambda.
+    Expects: state: the live state.
+    Returns: the keys made by _ref_key; empty outside an INIT walk.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return {k for k in state if k.startswith(_REF_KEY_PREFIX)}
+
+
+def _merge_names(tracked_names: set[str], state: dict) -> set[str]:
+    """Does:    names what a MATCH / VALUE MATCH / WHEN IMPLEMENTS join merges: the tracked
+             fields plus any REFERENCE-field keys.
+    When:    _walk_stmt, at those joins.
+    Expects: tracked_names: the tracked fields. state: the state before the join.
+    Returns: the union.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return tracked_names | _ref_keys(state)
+
+
+def _value_match_is_exhaustive(s) -> bool:
+    """Does:    tests whether a VALUE MATCH names every case of its ENUM or STATUS subject.
+    When:    _walk_stmt, at a VALUE MATCH join inside INIT.
+    Expects: s: a ValueMatchStmt (a WhenImplementsStmt answers False).
+    Returns: True only when match_coverage judges the subject and finds no case missing.
+    Mutates: nothing.
+    Fails:   False when there is no program under analysis or the subject cannot be judged.
+    Errors:  never.
+    """
+    if _program is None or not isinstance(s, ValueMatchStmt):
+        return False
+    from compiler.analyze.status_exhaustiveness_diagnostics import match_coverage
+
+    coverage = match_coverage(_program, s)
+    return coverage is not None and not coverage[1]
+
+
+def _init_reference_fields(c) -> list[str]:
+    """Does:    lists the REFERENCE fields an INIT of the class must bind.
+    When:    diagnose_field_validity, once per class.
+    Expects: c: the ClassDecl.
+    Returns: the names of its REFERENCE and SHARED MUTABLE REFERENCE fields, an optional
+             one left out — the set reference_fields has always required an INIT to bind.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return [
+        f.name
+        for f in getattr(c, "fields", None) or []
+        if (getattr(f, "is_reference", False) or getattr(f, "is_mutable_reference", False))
+        and not getattr(getattr(f, "type", None), "is_optional", False)
+    ]
+
+
+def _is_self_receiver(obj) -> bool:
+    """Does:    tests whether a call's receiver is SELF: `->m()`, an implicit `m()`, or
+             `SUPER->m()` (a parent method runs on SELF too).
+    When:    _check_expr, for each MethodCallExpr.
+    Expects: obj: the call's receiver.
+    Returns: True for a SelfRef or the synthetic `__super__` VarRef.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return isinstance(obj, SelfRef) or (isinstance(obj, VarRef) and obj.name == "__super__")
+
+
+def _mentions_self(node) -> bool:
+    """Does:    tests whether an expression reaches SELF anywhere inside it.
+    When:    _check_expr, for a lambda inside INIT.
+    Expects: node: any AST value.
+    Returns: True when a SelfRef occurs at any depth.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    import dataclasses
+
+    if isinstance(node, SelfRef):
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_mentions_self(x) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return any(_mentions_self(getattr(node, f.name, None)) for f in dataclasses.fields(node))
+    return False
+
+
+def _report_unbound_reference(node, src: str, detail: str, msg: str) -> None:
+    """Does:    reports E1121 at a node.
+    When:    _require_reference_bound and _require_references_bound.
+    Expects: node: the node to span. src: the file. detail: the per-site line. msg: the
+             ValueError text when no CES engine is active.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E1121, fatal; then a ValueError naming it.
+    """
+    line = getattr(node, "line", 0) or 0
+    col = getattr(node, "col", 0) or 0
+    if ces._ces:
+        ces._ces.report_fatal(1121, src, line, col, at=node, detail=detail)
+    raise ValueError(f"line {line}: {msg} (E1121)")
+
+
+def _require_reference_bound(node, field: str, state: dict, src: str, ctx: dict | None) -> None:
+    """Does:    reports E1121 when INIT reads a REFERENCE field not bound on every path to
+             the read.
+    When:    _check_expr, at `.r`; _walk_stmt, at a write through `.r.g = v`.
+    Expects: node: the read. field: the field's name. state: the live state. src: the file.
+             ctx: the INIT walk's context.
+    Returns: nothing when the field is bound, or is not one this walk carries.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E1121, fatal.
+    """
+    cur = state.get(_ref_key(field))
+    if cur is None or cur == POPULATED:
+        return
+    how = "is not yet bound" if cur == EMPTY else "is not bound on every path to here"
+    _report_unbound_reference(
+        node,
+        src,
+        f"REFERENCE field `.{field}` {how}: INIT must bind it with `=@` before it is read",
+        f"REFERENCE field `.{field}` read in INIT before it is bound with `=@`",
+    )
+
+
+def _require_references_bound(
+    state: dict, src: str, ctx: dict | None, node, observed: bool = False
+) -> None:
+    """Does:    reports E1121 when SELF leaves INIT's hands — a return, or an observation —
+             while a REFERENCE field is not bound on every path.
+    When:    diagnose_field_validity, at INIT's end; _walk_stmt, at a RETURN; _check_expr,
+             at a SELF method call, a stray SELF, or a lambda reaching SELF.
+    Expects: state: the live state. src: the file. ctx: the walk's context. node: the
+             observing node, the RETURN, or None for falling off the end. observed: True for
+             an observation.
+    Returns: nothing outside an INIT walk, or when every REFERENCE field is bound.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E1121, fatal: an observation spans the observing node; a return spans the INIT,
+             as the never-bound case always has.
+    """
+    if ctx is None or not ctx.get("init_ref_fields"):
+        return
+    unbound = [n for n in ctx["init_ref_fields"] if state.get(_ref_key(n)) != POPULATED]
+    if not unbound:
+        return
+    names = ", ".join(f"`.{n}`" for n in unbound)
+    cls = ctx.get("class_name", "?")
+    if observed:
+        _report_unbound_reference(
+            node,
+            src,
+            f"SELF is used here while REFERENCE field(s) {names} are not bound on every "
+            f"path; a method may read them, so INIT must bind them with `=@` first",
+            f"class '{cls}': SELF observed in INIT before REFERENCE field(s) "
+            f"{', '.join(unbound)} are bound with `=@`",
+        )
+    init = ctx.get("init_decl")
+    where = (
+        f"at the RETURN on line {getattr(node, 'line', 0) or 0}"
+        if node is not None
+        else "at the end of INIT"
+    )
+    _report_unbound_reference(
+        init if init is not None else node,
+        src,
+        f"REFERENCE field(s) {names} are not bound with `=@` on every path {where}",
+        f"class '{cls}': INIT does not assign non-optional REFERENCE field(s) "
+        f"{', '.join(unbound)} with `=@` on every path",
     )
 
 

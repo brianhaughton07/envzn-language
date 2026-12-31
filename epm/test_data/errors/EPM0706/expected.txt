@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0706] package:cellar-path: the program links a versioned Homebrew path
+  in bin/hello
+  '/opt/homebrew/Cellar/openssl@3/3.4.0/lib/libssl.3.dylib'
+
+  Example:    epm package  (links /opt/homebrew/Cellar/pcre2/10.42/lib/libpcre2-8.dylib)
+  Corrected:  export EV_EXTERNAL_PCRE2_PREFIX=$(brew --prefix)/opt/pcre2 && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)

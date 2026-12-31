@@ -517,6 +517,10 @@ class RecoverableError(Exception):
 class CompilerInvariantError(Exception):
     """A compiler-internal invariant failed — a compiler bug, not user error."""
 
+    # The AST or IR node the invariant failed at, when the raiser knows it, so the
+    # stage guard's E9039 names that line rather than `:0:0` (driver/stage_guard.py).
+    node: object = None
+
 
 # ── Lint mode ─────────────────────────────────────────────────────────────────
 #

@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0413] build:silent-failure: the C++ compiler failed without a message
+  in silent
+  the compile of 'silent/build/silent.cpp' exited with status 1
+
+  Example:    epm build  (clang was killed mid-compile)
+  Corrected:  epm build --verbose
+  See: epm/docs/DESIGN.md §§9 — Build integration & profiles

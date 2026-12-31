@@ -1,0 +1,22 @@
+// Shelf — a FINAL class, so its one-line getters are spliced inline at the call.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+FINAL CLASS Shelf {
+    Named item
+    String title
+    ValueClassReturnHolder box
+    INIT(Named n, REFERENCE String t, int32 w) {
+        .item := n
+        .title := DUPLICATE t
+        ValueClassReturnWidget inner := CREATE ValueClassReturnWidget(w)
+        .box := CREATE ValueClassReturnHolder(inner)
+    }
+    METHOD peek() RETURNS Named { RETURN (.item) }
+    METHOD look() RETURNS REFERENCE Named { RETURN (.item) }
+    METHOD name() RETURNS String { RETURN (.title) }
+    METHOD holder() RETURNS ValueClassReturnHolder { RETURN (.box) }
+}

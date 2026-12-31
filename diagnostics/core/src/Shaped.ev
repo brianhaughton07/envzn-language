@@ -1,0 +1,19 @@
+// diagnostics / core / src/Shaped.ev — ported from smokes_archived/arrayReferenceSmoke/Shaped.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// Regression guard for the E6079 array-LHS false positive (2026-09-16).
+///
+/// `CREATE(n)` on an ARRAY-typed declaration sizes the ARRAY; it constructs no
+/// element at all. The CREATE-shortcut check read the TypeRef's `name` — which
+/// for `Shaped[] xs` is the ELEMENT name — so an array of an INTERFACE was
+/// classified "interface" and rejected, even though `Shaped[]` is a perfectly
+/// concrete type with nothing to infer. Eleven legal sites in Data/DataFrame.ev
+/// were blocked by it.
+INTERFACE Shaped {
+    METHOD sides() RETURNS int32
+}

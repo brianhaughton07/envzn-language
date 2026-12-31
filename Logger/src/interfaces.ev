@@ -1,4 +1,4 @@
-// interfaces.ev
+// interfaces.ev — the LogSink and LogEncoder interfaces.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,18 +6,34 @@
 
 MODULE Logger
 
-// The pluggable backend. A dev implements this to route logs anywhere (file,
-// db, remote). emit/flush/close are MODIFY because real sinks mutate (buffers,
-// file handles); they return STATUS — a logger must never throw on I/O failure.
+/// The pluggable backend. A dev implements this to route logs anywhere (file,
+/// db, remote). emit/flush/close are MODIFY because real sinks mutate (buffers,
+/// file handles); they return STATUS — a logger must never throw on I/O failure.
 INTERFACE LogSink {
+    /// Whether this sink wants records at level.
+    ///
+    /// Fails:   never.
     METHOD isEnabled(LogLevel level) RETURNS boolean
+    /// Writes record to the destination.
+    ///
+    /// Fails:   STATUS FAILURE (or PARTIAL_SUCCESS) when the destination
+    ///          refuses; never a PANIC.
     MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS
+    /// Pushes anything buffered to the destination.
+    ///
+    /// Fails:   STATUS FAILURE when the destination refuses.
     MODIFY METHOD flush() RETURNS STATUS
+    /// Releases the destination.
+    ///
+    /// Fails:   STATUS FAILURE when the destination refuses.
     MODIFY METHOD close() RETURNS STATUS
 }
 
-// Record -> text. Separating encoders from sinks (Serilog-style) lets any sink
-// choose a text or JSON rendering.
+/// Record -> text. Separating encoders from sinks (Serilog-style) lets any sink
+/// choose a text or JSON rendering.
 INTERFACE LogEncoder {
+    /// Renders record as one line of text, without a trailing newline.
+    ///
+    /// Fails:   never.
     METHOD encode(REFERENCE LogRecord record) RETURNS String
 }

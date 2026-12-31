@@ -1,0 +1,8 @@
+exit: 2
+error [EPM0115] cli:bad-source-date-epoch: SOURCE_DATE_EPOCH is not a whole number of seconds
+  in the environment, SOURCE_DATE_EPOCH
+  'yesterday'
+
+  Example:    SOURCE_DATE_EPOCH=yesterday epm selftest tar stage out.tar.gz
+  Corrected:  SOURCE_DATE_EPOCH=$(date +%s) epm selftest tar stage out.tar.gz
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)

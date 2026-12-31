@@ -1,0 +1,9 @@
+exit: 1
+error [EPM0504] extern:bad-link: "link" must be library, framework or system
+  in m0504/m0504.json, "external-dependencies"[0], "link"
+  'libary'
+  did you mean: library?
+
+  Example:    "link": "libary"
+  Corrected:  "link": "library"
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

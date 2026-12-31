@@ -685,7 +685,11 @@ def write_headers_file(
             lines.extend(whole)
             lines.append("")
             continue
-        mods = ["INTERNAL"] if c.is_internal else []
+        # SHARED leads: `SHARED INTERNAL CLASS` is the order every parser reads, the
+        # PROD one included while the INTERNAL SHARED spelling is new (TaskScopeCore).
+        mods = ["SHARED"] if (c.is_internal and getattr(c, "is_shared", False)) else []
+        if c.is_internal:
+            mods.append("INTERNAL")
         if c.is_abstract:
             mods.append("ABSTRACT")
         if c.is_final:
@@ -695,7 +699,7 @@ def write_headers_file(
         # ARC: carry the SHARED-CLASS marker cross-module so a
         # consumer's E2117 referent check and shared-eligibility analysis can
         # see that an imported class is a monitor.
-        if getattr(c, "is_shared", False):
+        if getattr(c, "is_shared", False) and not c.is_internal:
             mods.append("SHARED")
         # Carry the IMMUTABLE marker cross-module (I.K.i(c)): a consumer's
         # class may hold an imported IMMUTABLE class as a field (rule 3) or extend

@@ -1,0 +1,7 @@
+exit: 1
+error [EPM0415] build:cannot-remove: epm can't remove a build file
+  in ro/build/ro.o
+
+  Example:    epm clean hello  (hello/build is read-only)
+  Corrected:  chmod -R u+w hello/build && epm clean hello
+  See: epm/README.md §Examples

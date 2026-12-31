@@ -99,7 +99,8 @@ CLASS_OP_METHOD: dict[str, str] = {
     "*": "__op_times__",
     "/": "__op_divide__",
 }
-# A handle class's orderings, and how a missing one derives from `<` (I.F.ii(d)):
+# A user class's orderings (handle or value class), and how a missing one derives
+# from `<` (I.F.ii(d)):
 # `a > b` is `b < a`, `a <= b` is `NOT (b < a)`, `a >= b` is `NOT (a < b)`.
 ORDER_METHODS: dict[str, str] = {
     "<": "__op_lt__",
@@ -124,8 +125,8 @@ def plan_binary(
     Returns: an OperatorPlan. The ORDER of the arms is the rule: approximate equality,
              then complex before number (`number` widens into `complex`, never the
              reverse, so a number/complex pair belongs to Complex in either order), then
-             number, decimal128 arithmetic, decimal128 comparison, a handle class's
-             ordering (comparing C++ handles compared pointers; a missing
+             number, decimal128 arithmetic, decimal128 comparison, a user class's
+             ordering, handle or value class (a missing
              `>`/`<=`/`>=` derives from `<`), an nd-array operator, a class operator;
              anything else is INFIX, carrying a decimal128 comparison widen when one
              side is decimal128.
@@ -206,14 +207,18 @@ def plan_binary(
         )
     head = lt.head if lt is not None else None
     cname = getattr(getattr(head, "decl", None), "name", None)
-    # An ordering on an owning-handle class (not a VALUE CLASS, whose C++
-    # operator bridge works) calls the declared operator method; comparing the C++
-    # handles compared pointers. A missing `>`/`<=`/`>=` is derived from `<`.
+    # An ordering on a user class calls the declared operator method, and a missing
+    # `>`/`<=`/`>=` is derived from `<`, so the EvIR states every comparison as a call
+    # (translate/REQUEST_value_class_operators). A handle class needs it because
+    # comparing the C++ handles compared pointers; a VALUE CLASS needs it because a
+    # backend without operator overloading (LLVM) has nothing else to read. The C++
+    # header still bridges a value class's operators (`decl_class`), for the
+    # standard algorithms that compare with `<`.
     if (
         o in ORDER_METHODS
         and head is not None
         and cname is not None
-        and head.kind in (TypeKind.CLASS, TypeKind.INTERFACE)
+        and head.kind in (TypeKind.CLASS, TypeKind.VALUE_CLASS, TypeKind.INTERFACE)
     ):
         if declares(cname, ORDER_METHODS[o]):
             return OperatorPlan(op.HANDLE_ORDER, owner=cname, method=ORDER_METHODS[o])

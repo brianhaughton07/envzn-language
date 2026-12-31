@@ -1,0 +1,12 @@
+{
+  "name": "hi",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [],
+  "entrypoint": "hi::Main::start",
+  "package": {
+    "include": [
+      "README.md"
+    ]
+  }
+}

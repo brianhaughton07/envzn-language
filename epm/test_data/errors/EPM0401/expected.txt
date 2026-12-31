@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0401] build:compile-failed: module did not compile
+  in bad
+  evc's report is above
+
+  Example:    epm build  (src/Main.ev has a type error)
+  Corrected:  fix the first error in evc's report, then epm build
+  See: epm/docs/DESIGN.md §§9 — Build integration & profiles

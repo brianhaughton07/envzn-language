@@ -1,0 +1,18 @@
+// diagnostics / core / src/CoreBase.ev — a concrete base class for EXTENDS,
+// OVERRIDE and SUPER (I.K.iii, v, vi).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreBase {
+    int32 seed
+
+    INIT(int32 s) { .seed = s }
+
+    METHOD greet() RETURNS int32 { RETURN (.seed) }
+
+    METHOD twice() RETURNS int32 { RETURN (greet() * 2) }
+}

@@ -1,0 +1,1041 @@
+// diagnostics / core / src/I_D_primitives.ev — Part I.D.i, the primitive types:
+// each width's range at both ends, defaults, floats, char, boolean, and the
+// three value-class-backed numerics, at a sample of values (the full matrix
+// is level 4).
+//
+// Unsigned values are compared in their own type, not passed to expectInt:
+// an unsigned-to-int64 crossing is a conversion, and the case would be
+// testing that instead of the value.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIDPrimitives {
+    INIT() { }
+
+    // I.D.i(a) — the signed integers hold their full range at both ends.
+    METHOD core_I_D_i_signedRanges(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i signed integers hold both ends of their range")
+        int8 lo8 = -128
+        int8 hi8 = 127
+        r->expectInt("int8 low end", lo8, -128)
+        r->expectInt("int8 high end", hi8, 127)
+        int16 lo16 = -32768
+        int16 hi16 = 32767
+        r->expectInt("int16 low end", lo16, -32768)
+        r->expectInt("int16 high end", hi16, 32767)
+        int32 lo32 = -2147483648
+        int32 hi32 = 2147483647
+        r->expectInt("int32 low end", lo32, -2147483648)
+        r->expectInt("int32 high end", hi32, 2147483647)
+        int64 hi64 = 9223372036854775807
+        int64 lo64 = -hi64 - 1
+        r->expectBool("int64 high end", hi64 == 9223372036854775807, TRUE)
+        r->expectBool("int64 low end is one below -max", lo64 < -hi64, TRUE)
+    }
+
+    // I.D.i(a) — the unsigned integers hold zero and their maximum.
+    METHOD core_I_D_i_unsignedRanges(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i unsigned integers hold 0 and their maximum")
+        uint8 max8 = 255
+        uint16 max16 = 65535
+        uint32 max32 = 4294967295
+        uint64 max64 = 18446744073709551615
+        uint64 zero64 = 0
+        r->expectBool("uint8 255", max8 == 255, TRUE)
+        r->expectBool("uint16 65535", max16 == 65535, TRUE)
+        r->expectBool("uint32 4294967295", max32 == 4294967295, TRUE)
+        r->expectBool("uint64 18446744073709551615", max64 == 18446744073709551615, TRUE)
+        r->expectBool("uint64 0 is below its max", zero64 < max64, TRUE)
+    }
+
+    // I.D.i(b) — every numeric primitive default-initializes to zero.
+    METHOD core_I_D_i_defaultZero(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i(b) numeric primitives start at zero")
+        int32 i
+        int64 l
+        uint8 u
+        float64 f
+        decimal128 d
+        decimal128 dz = 0
+        r->expectInt("int32", i, 0)
+        r->expectInt("int64", l, 0)
+        r->expectBool("uint8", u == 0, TRUE)
+        r->expectFloat("float64", f, 0.0, 0.0)
+        r->expectBool("decimal128", d == dz, TRUE)
+    }
+
+    // I.D.i — float32 and float64 arithmetic on exactly representable values.
+    METHOD core_I_D_i_floats(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i floats compute exactly on representable values")
+        float64 a = 0.5
+        float64 b = 0.25
+        r->expectFloat("float64 0.5 + 0.25", a + b, 0.75, 0.0)
+        float32 c = 1.5
+        float32 d = 2.0
+        float32 prod = c * d
+        r->expectBool("float32 1.5 * 2.0 == 3.0", prod == 3.0, TRUE)
+        float64 third = 1.0 / 3.0
+        r->expectFloat("float64 1/3 to 1e-15", third, 0.333333333333333, 0.000000000000001)
+    }
+
+    // I.D.i(b.ii)(b.iii), I.D.i(c) — char is a code point; boolean is a truth
+    // value with the logical operators and nothing else.
+    METHOD core_I_D_i_charAndBoolean(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i char is a code point; boolean is TRUE or FALSE")
+        char32 a = 'A'
+        char32 b = a + 1
+        r->expectBool("'A' + 1 is 'B'", b == 'B', TRUE)
+        char32 eAcute = 'é'
+        char32 next = eAcute + 1
+        r->expectBool("a non-ASCII code point offsets like any other", next == 'ê', TRUE)
+        boolean t = TRUE
+        boolean f = FALSE
+        r->expectBool("TRUE AND FALSE", t AND f, FALSE)
+        r->expectBool("TRUE OR FALSE", t OR f, TRUE)
+        r->expectBool("TRUE XOR TRUE", t XOR t, FALSE)
+        r->expectBool("NOT FALSE", NOT f, TRUE)
+    }
+
+    // I.D.i(b) — int128 is a full primitive: it holds what int64 cannot.
+    METHOD core_I_D_i_int128(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i(b) int128 holds past int64")
+        int128 big = 9223372036854775807
+        int128 doubled = big * 4
+        r->expectBool("int64 max * 4 does not overflow int128", doubled > big, TRUE)
+        r->expectBool("and divides back exactly", doubled / 4 == big, TRUE)
+    }
+
+    // I.D.i(b.iv) — decimal128 is exact base-10.
+    METHOD core_I_D_i_decimal128(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i(b.iv) decimal128 is exact in base 10")
+        decimal128 p1 = 0.1
+        decimal128 p2 = 0.2
+        decimal128 p3 = 0.3
+        r->expectBool("0.1 + 0.2 == 0.3 exactly", p1 + p2 == p3, TRUE)
+        decimal128 price = 19.99
+        decimal128 cent = 0.01
+        decimal128 twenty = 20.00
+        r->expectBool("19.99 + 0.01 == 20.00", price + cent == twenty, TRUE)
+        decimal128 three = 3
+        decimal128 q = twenty / three * three
+        r->expectBool("division rounds within precision, never to garbage", q > price, TRUE)
+    }
+
+    // I.D.i(g)(g.iii)(g.v) — number knows its subtype and compares by value.
+    METHOD core_I_D_i_number(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i(g) number is an int64 or a float64, and knows which")
+        number n = 3
+        number x = 3.5
+        r->expectBool("3 is INTEGER", n->kind() == NumberKind.INTEGER, TRUE)
+        r->expectBool("3.5 is FLOAT", x->kind() == NumberKind.FLOAT, TRUE)
+        number sum = n + x
+        r->expectBool("INTEGER + FLOAT is FLOAT", sum->kind() == NumberKind.FLOAT, TRUE)
+        number three = 3.0
+        r->expectBool("number(3) == number(3.0)", n == three, TRUE)
+    }
+
+    // I.D.i(g.i)(g.ii) — complex arithmetic and component-wise equality.
+    METHOD core_I_D_i_complex(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i(g.i) complex arithmetic")
+        complex z = (3 + 4im) * (3 - 4im)
+        r->expectBool("(3+4i)(3-4i) == 25", z == (25 + 0im), TRUE)
+        complex sq = (0 + 1im) * (0 + 1im)
+        r->expectBool("i * i == -1", sq == (-1 + 0im), TRUE)
+    }
+
+    // A sibling method taking a binary[] and summing it in int64 — proves an
+    // octet array crosses a call boundary and each element still converts.
+    METHOD binaryRulesSumBytes(REFERENCE binary[] bs) RETURNS int64 {
+        int64 total = 0
+        FOR (int64 idx = 0; idx < bs.length; idx++) {
+            total = total + (bs[idx] INTO int64)
+        }
+        RETURN (total)
+    }
+
+    // Octet in, octet out — the wrapping offset is what keeps this total.
+    METHOD binaryRulesTwice(binary x) RETURNS binary {
+        binary result = x &+ x
+        RETURN (result)
+    }
+
+    // Octet in, number out.
+    METHOD binaryRulesReturnAsInt(binary x) RETURNS int32 {
+        RETURN ((x INTO int32) + (x INTO int32))
+    }
+
+    // Ported from smokes_archived/binaryRulesSmoke (I.D.i).
+    METHOD core_I_D_i_binaryRulesSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── 1. literals and assignment ──────────────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: literals and assignment")
+        binary hexLit = 0xC3
+        binary binLit = 0b11000011
+        binary zeroHex = 0x00
+        binary maxHex = 0xFF
+        binary bareZero = 0
+        r->expectBool("0xC3 == 0b11000011", hexLit == binLit, TRUE)
+        r->expectBool("0x00 is zero", zeroHex == 0x00, TRUE)
+        r->expectBool("0xFF is max", maxHex == 0xFF, TRUE)
+        r->expectBool("bare 0 == 0x0", bareZero == 0x0, TRUE)
+        binary copyOfHexLit = hexLit
+        r->expectBool("octet to octet assignment", copyOfHexLit == 0xC3, TRUE)
+
+        // ── 2. offsets: + - and the wrapping &+ &- ──────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: offsets: + - and wrapping &+ &-")
+        binary b1 = 0x10
+        binary c1 = 0x05
+        binary sum1 = b1 + c1
+        r->expectBool("0x10 + 0x05 == 0x15", sum1 == 0x15, TRUE)
+        binary diff1 = b1 - c1
+        r->expectBool("0x10 - 0x05 == 0x0B", diff1 == 0x0B, TRUE)
+        binary wrapUp = 0xFF &+ 0x02
+        r->expectBool("0xFF &+ 0x02 == 0x01", wrapUp == 0x01, TRUE)
+        binary wrapDown = 0x00 &- 0x01
+        r->expectBool("0x00 &- 0x01 == 0xFF", wrapDown == 0xFF, TRUE)
+
+        int32 n5 = 5
+        binary bTen = 0x10
+        int32 sumIntoInt = bTen + n5
+        r->expectInt("int32 i = b + n (0x10+5=21)", sumIntoInt, 21)
+        binary sumIntoOctet = bTen + n5
+        r->expectBool("binary r2 = b + n (0x10+5=0x15)", sumIntoOctet == 0x15, TRUE)
+
+        // ── 3. bitwise: BAND BOR BXOR BNOT ───────────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: bitwise: BAND BOR BXOR BNOT")
+        binary bx = 0xF0
+        binary cx = 0x0F
+        binary bandxc = bx BAND cx
+        r->expectBool("0xF0 BAND 0x0F == 0x00", bandxc == 0x00, TRUE)
+        binary borxc = bx BOR cx
+        r->expectBool("0xF0 BOR 0x0F == 0xFF", borxc == 0xFF, TRUE)
+        binary bxorxc = bx BXOR cx
+        r->expectBool("0xF0 BXOR 0x0F == 0xFF", bxorxc == 0xFF, TRUE)
+        binary bnotx = BNOT 0x0F
+        r->expectBool("BNOT 0x0F == 0xF0", bnotx == 0xF0, TRUE)
+        binary maskedLit = bx BAND 0x0F
+        r->expectBool("0xF0 BAND 0x0F (literal) == 0x00", maskedLit == 0x00, TRUE)
+
+        uint32 word = 0x1234ABCD
+        binary wordMasked = word BAND 0xFF
+        r->expectBool("word BAND 0xFF narrows to binary 0xCD", wordMasked == 0xCD, TRUE)
+        uint64 wordAsNumber = (word BAND 0xFF) INTO uint64
+        r->expectBool("word BAND 0xFF stays a number assigned to uint64", wordAsNumber == 0xCD, TRUE)
+
+        uint64 bits64 = 0x8000000000000001
+        boolean neg = ((bits64 RSHIFT 63) BAND 0x1) == 1
+        r->expectBool("(bits RSHIFT 63) BAND 0x1) == 1 reads the high bit", neg, TRUE)
+
+        // ── 4. shifts: LSHIFT RSHIFT, literal and variable counts ───────
+        r->beginSection("I.D.i binaryRulesSmoke: shifts: LSHIFT RSHIFT")
+        binary shiftBase = 0x03
+        binary lshifted = shiftBase LSHIFT 2
+        r->expectBool("0x03 LSHIFT 2 == 0x0C", lshifted == 0x0C, TRUE)
+        binary rshiftBase = 0x0C
+        binary rshifted = rshiftBase RSHIFT 1
+        r->expectBool("0x0C RSHIFT 1 == 0x06", rshifted == 0x06, TRUE)
+
+        uint8 k = 3
+        binary shiftedByVar = shiftBase LSHIFT k
+        r->expectBool("0x03 LSHIFT k(3) == 0x18", shiftedByVar == 0x18, TRUE)
+
+        // A count of 8 or more on an octet is a MathError PANIC, not 0x00:
+        // I.D.i(b.i) defers to I.F.ii(c.iv), which polices the shift COUNT
+        // for every integer width (ruled 2026-09-08). A panic cannot be
+        // asserted from inside a smoke, so the largest in-range count is
+        // what this pins; the compile-time half is E2130 (battery).
+        uint8 seven = 7
+        binary allOnes = 0xFF
+        binary rshiftSeven = allOnes RSHIFT seven
+        r->expectBool("0xFF RSHIFT 7 == 0x01", rshiftSeven == 0x01, TRUE)
+        binary lshiftSeven = allOnes LSHIFT seven
+        r->expectBool("0xFF LSHIFT 7 == 0x80 (high bits drop)", lshiftSeven == 0x80, TRUE)
+
+        // ── 5. comparisons: the six operators, octet vs octet/integer ───
+        r->beginSection("I.D.i binaryRulesSmoke: comparisons")
+        binary cmpA = 0x10
+        binary cmpB = 0x20
+        r->expectBool("0x10 == 0x10", cmpA == 0x10, TRUE)
+        r->expectBool("0x10 != 0x20", cmpA != cmpB, TRUE)
+        r->expectBool("0x10 < 0x20", cmpA < cmpB, TRUE)
+        r->expectBool("0x20 > 0x10", cmpB > cmpA, TRUE)
+        r->expectBool("0x10 <= 0x10", cmpA <= 0x10, TRUE)
+        r->expectBool("0x20 >= 0x20", cmpB >= 0x20, TRUE)
+
+        int32 cmpInt = 16
+        r->expectBool("binary == int32", cmpA == cmpInt, TRUE)
+        r->expectBool("binary < int32 literal", cmpA < 0x20, TRUE)
+        uint64 cmpUint = 16
+        r->expectBool("binary == uint64", cmpA == cmpUint, TRUE)
+        r->expectBool("binary >= uint64", cmpA >= cmpUint, TRUE)
+        r->expectBool("0x10 != 0x00", cmpA != 0x00, TRUE)
+
+        // ── 6. conversions OUT ───────────────────────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: conversions OUT: INTO the numeric/char ladder, AS int8 fallible")
+        binary convSrc = 0xC3
+        uint8 outU8 = convSrc INTO uint8
+        r->expectBool("binary INTO uint8", outU8 == 0xC3, TRUE)
+        uint16 outU16 = convSrc INTO uint16
+        r->expectBool("binary INTO uint16", outU16 == 195, TRUE)
+        uint32 outU32 = convSrc INTO uint32
+        r->expectBool("binary INTO uint32", outU32 == 195, TRUE)
+        uint64 outU64 = convSrc INTO uint64
+        r->expectBool("binary INTO uint64", outU64 == 195, TRUE)
+        uint128 outU128 = convSrc INTO uint128
+        r->expectBool("binary INTO uint128", outU128 == 195, TRUE)
+
+        int16 outI16 = convSrc INTO int16
+        r->expectInt("binary INTO int16 (new total row)", outI16, 195)
+        int32 outI32 = convSrc INTO int32
+        r->expectInt("binary INTO int32 (new total row)", outI32, 195)
+        int64 outI64 = convSrc INTO int64
+        r->expectInt("binary INTO int64 (new total row)", outI64, 195)
+        int128 outI128 = convSrc INTO int128
+        r->expectBool("binary INTO int128 (new total row)", outI128 == 195, TRUE)
+
+        float32 outF32 = convSrc INTO float32
+        r->expectFloat("binary INTO float32", outF32, 195.0, 0.001)
+        float64 outF64 = convSrc INTO float64
+        r->expectFloat("binary INTO float64", outF64, 195.0, 0.001)
+
+        char8 outC8 = convSrc INTO char8
+        binary backFromC8 = outC8 INTO binary
+        r->expectBool("binary INTO char8 INTO binary round-trips", backFromC8 == 0xC3, TRUE)
+
+        binary convChr = 0x41
+        char16 outC16 = convChr INTO char16
+        char32 outC32 = convChr INTO char32
+        r->expectBool("binary 0x41 INTO char16 == 'A'", outC16 == 'A', TRUE)
+        r->expectBool("binary 0x41 INTO char32 == 'A'", outC32 == 'A', TRUE)
+
+        binary okInt8 = 0x7F
+        int8 got1 = 0
+        IF okInt8 AS int8 THEN { got1 = $RETURNED }
+        r->expectInt("binary AS int8 succeeds for <= 0x7F", got1, 127)
+
+        binary badInt8 = 0xFF
+        boolean int8Failed = TRUE
+        IF badInt8 AS int8 THEN { int8Failed = FALSE }
+        r->expectBool("binary AS int8 refuses 0xFF", int8Failed, TRUE)
+
+        // ── 7. conversions IN ────────────────────────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: conversions IN: the inbound ladder to binary")
+        uint8 inU8 = 200
+        binary fromU = inU8 INTO binary
+        r->expectBool("uint8 200 INTO binary == 0xC8", fromU == 0xC8, TRUE)
+
+        int8 inI8 = -1
+        binary fromS = inI8 INTO binary
+        r->expectBool("int8 -1 INTO binary == 0xFF", fromS == 0xFF, TRUE)
+
+        char8 inCh = 'A'
+        binary fromC = inCh INTO binary
+        r->expectBool("char8 'A' INTO binary == 0x41", fromC == 0x41, TRUE)
+
+        int32 fitsRange = 100
+        binary gotFromInt = 0x00
+        IF fitsRange AS binary THEN { gotFromInt = $RETURNED }
+        r->expectBool("int32 100 AS binary succeeds", gotFromInt == 0x64, TRUE)
+
+        int32 outOfRange = -5
+        boolean refusedInt = TRUE
+        IF outOfRange AS binary THEN { refusedInt = FALSE }
+        r->expectBool("int32 -5 AS binary refuses (negative)", refusedInt, TRUE)
+
+        uint32 uFits = 250
+        binary gotFromUint = 0x00
+        IF uFits AS binary THEN { gotFromUint = $RETURNED }
+        r->expectBool("uint32 250 AS binary succeeds", gotFromUint == 0xFA, TRUE)
+
+        uint32 uTooBig = 300
+        boolean refusedUint = TRUE
+        IF uTooBig AS binary THEN { refusedUint = FALSE }
+        r->expectBool("uint32 300 AS binary refuses", refusedUint, TRUE)
+
+        // ── 8. binary[] ───────────────────────────────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: binary[]")
+        binary[] bytes = [0x01, 0x02, 0xFF]
+        binary readFirst = bytes[0]
+        r->expectBool("bytes[0] == 0x01", readFirst == 0x01, TRUE)
+        bytes[1] = 0xAA
+        r->expectBool("bytes[1] written == 0xAA", bytes[1] == 0xAA, TRUE)
+        int64 bytesLen = bytes.length
+        r->expectInt("bytes.length == 3", bytesLen, 3)
+
+        int32 totalInt = 0
+        FOR e IN bytes {
+            totalInt = totalInt + (e INTO int32)
+        }
+        r->expectInt("FOR-IN sum via INTO int32", totalInt, 0x01 + 0xAA + 0xFF)
+
+        binary accum = 0x00
+        FOR e IN bytes {
+            binary evAcc = e
+            accum = accum &+ evAcc
+        }
+        r->expectBool("FOR-IN octet accumulator via &+", accum == ((0x01 &+ 0xAA) &+ 0xFF), TRUE)
+
+        int64 ffIndex = -1
+        LOOP e IN bytes WITH INDEX i {
+            IF e == 0xFF THEN { ffIndex = i }
+        }
+        r->expectInt("LOOP-IN records index of 0xFF", ffIndex, 2)
+
+        binary elemSum = bytes[0] + bytes[1]
+        r->expectBool("bytes[0] + bytes[1] into binary", elemSum == (0x01 + 0xAA), TRUE)
+        binary elemMask = bytes[0] BAND 0x0F
+        r->expectBool("bytes[0] BAND 0x0F", elemMask == 0x01, TRUE)
+
+        int64 sumViaMethod = binaryRulesSumBytes(bytes)
+        r->expectInt("binaryRulesSumBytes(bytes) sibling method", sumViaMethod, 0x01 + 0xAA + 0xFF)
+
+        binary[] bytesCopy := DUPLICATE bytes
+        r->expectBool("binary[] assigned from another binary[]", bytesCopy[2] == 0xFF, TRUE)
+
+        // ── 9. binary[4+] — pre-sized growable array ────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: binary[4+]")
+        binary[4+] sbo
+        sbo[0] = 0xAA
+        sbo[1] = 0xBB
+        sbo[2] = 0xCC
+        sbo[3] = 0xDD
+        r->expectBool("sbo[0] read back", sbo[0] == 0xAA, TRUE)
+        binary sboXor = sbo[1] BXOR sbo[2]
+        r->expectBool("sbo[1] BXOR sbo[2]", sboXor == (0xBB BXOR 0xCC), TRUE)
+        sbo[4] = 0xEE
+        r->expectInt("sbo.length == 5 after growth past the inline four", sbo.length, 5)
+
+        int32 sboSum = 0
+        FOR e IN sbo {
+            sboSum = sboSum + (e INTO int32)
+        }
+        r->expectInt("FOR-IN over binary[4+]", sboSum, 0xAA + 0xBB + 0xCC + 0xDD + 0xEE)
+
+        int64 sboLastIdx = -1
+        LOOP e IN sbo WITH INDEX i {
+            sboLastIdx = i
+        }
+        r->expectInt("LOOP-IN over binary[4+] reaches the last index", sboLastIdx, 4)
+
+        // ── 10. binary[7] — fixed array ──────────────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: binary[7]")
+        binary[7] fixed
+        FOR i = 0 UNTIL fixed.length {
+            fixed[i] = 0x11
+        }
+        r->expectInt("fixed.length == 7", fixed.length, 7)
+        binary fixedOr = fixed[0] BOR fixed[1]
+        r->expectBool("fixed[0] BOR fixed[1] == 0x11", fixedOr == 0x11, TRUE)
+
+        int32 fixedSum = 0
+        FOR e IN fixed {
+            binary ev = e
+            fixedSum = fixedSum + (ev INTO int32)
+        }
+        r->expectInt("FOR-IN over binary[7]", fixedSum, 0x11 * 7)
+
+        int64 fixedLastIdx = -1
+        LOOP e IN fixed WITH INDEX i {
+            fixedLastIdx = i
+        }
+        r->expectInt("LOOP-IN over binary[7] reaches the last index", fixedLastIdx, 6)
+        // binaryRulesSumBytes(fixed) — passing binary[7] where REFERENCE binary[] is expected —
+        // is accepted by the DEV compiler's analyzer but does not compile at the C++
+        // level: EvArray<binary, 7, _FIXED> has no viable conversion to the growable
+        // EvArray<binary> the parameter names. Left out; see the smoke's report.
+
+        // ── 11. collections with octet elements ──────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: collections with octet elements")
+
+        OrderedArray[binary] arrColl := CREATE OrderedArray[binary]()
+        $? := arrColl->append(0x3F)
+        $? := arrColl->append(0x40)
+        r->expectBool("Array[binary]->contains(0x3F)", arrColl->contains(0x3F), TRUE)
+        int32 arrSum = 0
+        FOR e IN arrColl {
+            binary ev = e
+            arrSum = arrSum + (ev INTO int32)
+        }
+        r->expectInt("FOR-IN over Array[binary]", arrSum, 0x3F + 0x40)
+        int64 arrLastIdx = -1
+        LOOP e IN arrColl WITH INDEX i {
+            arrLastIdx = i
+        }
+        r->expectInt("LOOP-IN over Array[binary] reaches the last index", arrLastIdx, 1)
+        binary gotArrElem = 0x00
+        IF arrColl->subscript(0) THEN { gotArrElem = $RETURNED }
+        r->expectBool("Array[binary] fallible subscript read", gotArrElem == 0x3F, TRUE)
+
+        LinkedList[binary] llColl := CREATE LinkedList[binary]()
+        $? := llColl->append(0x11)
+        $? := llColl->append(0x22)
+        binary gotLl = 0x00
+        IF llColl->at(0) THEN { gotLl = $RETURNED }
+        r->expectBool("LinkedList[binary]->at(0)", gotLl == 0x11, TRUE)
+
+        Deque[binary] dqColl := CREATE Deque[binary]()
+        $? := dqColl->pushBack(0x01)
+        $? := dqColl->pushFront(0x02)
+        binary gotDqFront = 0x00
+        IF dqColl->popFront() THEN { gotDqFront = $RETURNED }
+        r->expectBool("Deque[binary] pushFront/popFront", gotDqFront == 0x02, TRUE)
+
+        Set[binary, DefaultHasher[binary]] setColl := CREATE Set[binary, DefaultHasher[binary]]()
+        $? := setColl->add(0x3F)
+        r->expectBool("Set[binary]->contains(0x3F)", setColl->contains(0x3F), TRUE)
+
+        SortedList[binary] sortedColl := CREATE SortedList[binary]()
+        $? := sortedColl->insert(0xFF)
+        $? := sortedColl->insert(0x01)
+        binary sortedFirst = 0x00
+        IF sortedColl->peekFirst() THEN { sortedFirst = $RETURNED }
+        r->expectBool("SortedList[binary] keeps ascending order", sortedFirst == 0x01, TRUE)
+
+        Stack[binary] stackColl := CREATE Stack[binary]()
+        $? := stackColl->push(0x55)
+        binary gotStack = 0x00
+        IF stackColl->pop() THEN { gotStack = $RETURNED }
+        r->expectBool("Stack[binary] push/pop", gotStack == 0x55, TRUE)
+
+        Queue[binary] queueColl := CREATE Queue[binary]()
+        $? := queueColl->enqueue(0x66)
+        binary gotQueue = 0x00
+        IF queueColl->dequeue() THEN { gotQueue = $RETURNED }
+        r->expectBool("Queue[binary] enqueue/dequeue", gotQueue == 0x66, TRUE)
+
+        Dictionary[binary, int32, DefaultHasher[binary]] dictColl :=
+            CREATE ChainedHashDictionary[binary, int32, DefaultHasher[binary]]()
+        $? := dictColl->insert(0x3F, 7)
+        int32 gotDictVal = 0
+        IF dictColl->lookup(0x3F) THEN { gotDictVal = $RETURNED }
+        r->expectInt("Dictionary[binary,int32] octet-key lookup", gotDictVal, 7)
+        r->expectBool("Dictionary[binary,int32]->contains(0x3F)", dictColl->contains(0x3F), TRUE)
+
+        Dictionary[String, binary, DefaultHasher[String]] dictVal :=
+            CREATE ChainedHashDictionary[String, binary, DefaultHasher[String]]()
+        String keyStr = "flag"
+        $? := dictVal->insert(keyStr, 0x7A)
+        String keyStr2 = "flag"
+        binary gotDictOctetVal = 0x00
+        IF dictVal->lookup(keyStr2) THEN { gotDictOctetVal = $RETURNED }
+        r->expectBool("Dictionary[String,binary] octet-value lookup", gotDictOctetVal == 0x7A, TRUE)
+
+        // ── 12. ByteBuffer ────────────────────────────────────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: ByteBuffer")
+        binary[] bbSrc = [0xDE, 0xAD, 0xBE, 0xEF]
+        ByteBuffer bb := CREATE ByteBuffer(bbSrc)
+        binary bbFirst = bb[0]
+        r->expectBool("ByteBuffer[0] == 0xDE", bbFirst == 0xDE, TRUE)
+        int32 bbFirstInt = bb[0] INTO int32
+        r->expectInt("ByteBuffer[0] INTO int32", bbFirstInt, 0xDE)
+
+        DynamicByteBuffer dbb := CREATE DynamicByteBuffer()
+        $? := dbb->append(0x99)
+        ByteBuffer dbbSnapshot := dbb->toByteBuffer()
+        r->expectBool("DynamicByteBuffer append of a binary", dbbSnapshot[0] == 0x99, TRUE)
+
+        binary formatSrc = 0xC3
+        String hexRendered := ("$1")->format(formatSrc)
+        r->expectString("format renders an octet as uppercase hex", hexRendered, "C3")
+
+        // ── 13. octet as a method parameter and return ──────────────────
+        r->beginSection("I.D.i binaryRulesSmoke: octet as a method parameter and return")
+        binary doubled = binaryRulesTwice(0x11)
+        r->expectBool("binaryRulesTwice(0x11) == 0x22", doubled == 0x22, TRUE)
+        int32 twiceAsInt = binaryRulesReturnAsInt(0x05)
+        r->expectInt("binaryRulesReturnAsInt(0x05) == 10", twiceAsInt, 10)
+    }
+
+    // Ported from smokes_archived/binarySmoke (I.D.i).
+    METHOD core_I_D_i_binarySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i binarySmoke: the binary octet's modular sum, BAND and shifts")
+        // Hex literal type-checks as binary.
+        binary b = 0x3F
+
+        // Modular addition: 0x3F + 0xC2 = 0x101 → narrows to 0x01.
+        binary sum = b &+ 0xC2
+        r->expectBool("0x3F &+ 0xC2 is 0x01", sum == 0x01, TRUE)
+
+        // Bitwise AND.
+        binary masked = b BAND 0x0F
+        r->expectBool("0x3F BAND 0x0F is 0x0F", masked == 0x0F, TRUE)
+
+        // Left shift wraps: high bits drop on narrow.
+        // 0x3F LSHIFT 2 = 0xFC (binary 11111100).
+        binary shifted = b LSHIFT 2
+        r->expectBool("0x3F LSHIFT 2 is 0xFC", shifted == 0xFC, TRUE)
+
+        // Right shift fills with zero (binary is unsigned).
+        binary halved = b RSHIFT 1
+        r->expectBool("0x3F RSHIFT 1 is 0x1F", halved == 0x1F, TRUE)
+    }
+
+    /// (1) Bit-equivalent pairs: uintN ↔ charN. The trivial INTO ops
+    /// don't return STATUS — on the right typed source they are a
+    /// deterministic, lossless bit-cast.
+    METHOD charFamilyTest_trivial_pairs() RETURNS boolean {
+        uint8 u8 = 0x41
+        char8 c8 = u8 INTO char8
+        uint8 back8 = c8 INTO uint8
+        IF back8 != 0x41 THEN { RETURN (FALSE) }
+
+        uint16 u16 = 0x1234
+        char16 c16 = u16 INTO char16
+        uint16 back16 = c16 INTO uint16
+        IF back16 != 0x1234 THEN { RETURN (FALSE) }
+
+        uint32 u32 = 0x10ABCD
+        char32 c32 = u32 INTO char32
+        uint32 back32 = c32 INTO uint32
+        IF back32 != 0x10ABCD THEN { RETURN (FALSE) }
+
+        RETURN (TRUE)
+    }
+
+    /// (2) Char widening — char8 INTO char16 INTO char32 (lossless).
+    METHOD charFamilyTest_widening() RETURNS boolean {
+        uint8 u8src = 0x7F
+        char8  c8  = u8src INTO char8
+        char16 c16 = c8 INTO char16
+        char32 c32 = c8 INTO char32
+        IF (c16 INTO int32) != 0x7F THEN { RETURN (FALSE) }
+        IF (c32 INTO int32) != 0x7F THEN { RETURN (FALSE) }
+
+        uint16 u16src = 0xFFFE
+        char16 c16b = u16src INTO char16
+        char32 c32b = c16b INTO char32
+        IF (c32b INTO int32) != 0xFFFE THEN { RETURN (FALSE) }
+
+        RETURN (TRUE)
+    }
+
+    /// (3) Char → integer widenings — `charN INTO int32/int64`. Source
+    /// chars constructed via typed-uint INTO paths (lossless, no pipe).
+    METHOD charFamilyTest_char_to_int() RETURNS boolean {
+        uint8  u8s  = 0xAB
+        uint16 u16s = 0xBEEF
+        uint32 u32s = 0x10FFFF
+        char8  c8  = u8s INTO char8
+        char16 c16 = u16s INTO char16
+        char32 c32 = u32s INTO char32
+
+        IF (c8 INTO int32)  != 0xAB     THEN { RETURN (FALSE) }
+        IF (c16 INTO int32) != 0xBEEF   THEN { RETURN (FALSE) }
+        IF (c32 INTO int32) != 0x10FFFF THEN { RETURN (FALSE) }
+
+        int64 wide = c32 INTO int64
+        IF wide != 0x10FFFF THEN { RETURN (FALSE) }
+
+        RETURN (TRUE)
+    }
+
+    /// (4) Char → float widening.
+    METHOD charFamilyTest_char_to_float() RETURNS boolean {
+        uint8 u8src = 0x41
+        char8 c = u8src INTO char8
+        float64 f = c INTO float64
+        IF (f < 64.5) OR (f > 65.5) THEN { RETURN (FALSE) }
+        RETURN (TRUE)
+    }
+
+    /// (5) Narrowing — `int32 AS char8` for in-range + out-of-range
+    /// (lossy, fallible — pipe-XOR STATUS).
+    METHOD charFamilyTest_narrowing() RETURNS boolean {
+        // An int32 SOURCE, which is what this section is about ("int32 AS char8").
+        // Written as a bare `0x41` this stopped testing narrowing on 2026-08-25: a
+        // hex literal now takes the smallest unsigned type its written width fits,
+        // so `0x41` is uint8 and `uint8 -> char8` is a same-width lossless
+        // reinterpret — E2105 correctly says to use INTO. The narrowing under test
+        // needs a genuinely wider source.
+        int32 inRange = 0x41
+        IF (inRange AS char8) THEN {
+            char8 c = $=
+            IF (c INTO int32) != 0x41 THEN { RETURN (FALSE) }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+
+        // 0x100 is out of range for char8 — must fail.
+        IF (0x100 AS char8) THEN {
+            char8 c = $=
+            RETURN (FALSE)
+        }
+        ELSE {
+            // expected failure
+        }
+
+        // 0x10000 is out of range for char16 — must fail.
+        IF (0x10000 AS char16) THEN {
+            char16 c = $=
+            RETURN (FALSE)
+        }
+        ELSE {
+            // expected failure
+        }
+
+        RETURN (TRUE)
+    }
+
+    /// (6) Unicode surrogate range rejection for char32 (`int64 AS char32`).
+    METHOD charFamilyTest_surrogate_rejection() RETURNS boolean {
+        int64 surrogate = 0xD800
+        IF (surrogate AS char32) THEN {
+            char32 c = $=
+            RETURN (FALSE)
+        }
+        ELSE {
+            // expected failure
+        }
+
+        // Codepoint > 0x10FFFF must also fail.
+        int64 too_high = 0x110000
+        IF (too_high AS char32) THEN {
+            char32 c = $=
+            RETURN (FALSE)
+        }
+        ELSE {
+            // expected failure
+        }
+
+        // Valid scalar value — int32 → char32 is total (INTO) since Bug #189.
+        char32 emoji = 0x1F600 INTO char32
+        IF (emoji INTO int32) != 0x1F600 THEN { RETURN (FALSE) }
+
+        RETURN (TRUE)
+    }
+
+    /// (7) Phase 5b — cross-char-width narrowing via the CharWidthConverter
+    /// host (`char32 AS char8`, `char32 AS char16`, `char16 AS char8`).
+    METHOD charFamilyTest_cross_width_narrow() RETURNS boolean {
+        // ASCII codepoint — single byte in UTF-8, single unit in UTF-16.
+        // All three narrowings should succeed.
+        char32 ascii = 0x41 INTO char32
+        IF (ascii AS char8) THEN {
+            char8 c8 = $=
+            IF (c8 INTO int32) != 0x41 THEN { RETURN (FALSE) }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+        IF (ascii AS char16) THEN {
+            char16 c16 = $=
+            IF (c16 INTO int32) != 0x41 THEN { RETURN (FALSE) }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+
+        // BMP codepoint above U+007F — `AS char8` must FAIL (multi-byte
+        // UTF-8); `AS char16` succeeds.
+        char32 euro = 0x20AC INTO char32  // EURO SIGN
+        IF (euro AS char8) THEN {
+            char8 c8 = $=
+            RETURN (FALSE)   // expected failure
+        }
+        IF (euro AS char16) THEN {
+            char16 c16 = $=
+            IF (c16 INTO int32) != 0x20AC THEN { RETURN (FALSE) }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+
+        // Supplementary plane codepoint — both `AS char8` AND `AS char16`
+        // must FAIL (multi-byte UTF-8 and surrogate pair UTF-16).
+        char32 emoji = 0x1F600 INTO char32  // grinning emoji
+        IF (emoji AS char8) THEN {
+            char8 c8 = $=
+            RETURN (FALSE)   // expected failure
+        }
+        IF (emoji AS char16) THEN {
+            char16 c16 = $=
+            RETURN (FALSE)   // expected failure
+        }
+
+        // char16 → char8: BMP non-ASCII fails; ASCII passes. ASCII
+        // surrogate input would be rejected by UTFCodec (covered by
+        // widening internally).
+        uint16 utf16ascii = 0x42
+        char16 c16src = utf16ascii INTO char16
+        IF (c16src AS char8) THEN {
+            char8 c8 = $=
+            IF (c8 INTO int32) != 0x42 THEN { RETURN (FALSE) }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+
+        RETURN (TRUE)
+    }
+
+    /// (8) UTFCodec bulk transcoders — direct round-trip.
+    METHOD charFamilyTest_utfcodec_bulk() RETURNS boolean {
+        // Build a char32[] with a mix of ASCII, BMP non-ASCII, and
+        // supplementary plane codepoints. Constructed through the
+        // trivial uint32 INTO char32 op (lossless, no STATUS).
+        uint32 u41 = 0x41
+        uint32 uEuro = 0x20AC
+        uint32 uEmoji = 0x1F600
+        char32[] cps
+        cps[0] = u41 INTO char32        // 'A'
+        cps[1] = uEuro INTO char32      // EURO SIGN
+        cps[2] = uEmoji INTO char32     // grinning emoji
+
+        // codepoints -> UTF-8 -> codepoints round-trip
+        IF UTFCodec.encodeToUTF8(cps) THEN {
+            char8[] bytes = $=
+            // ASCII (1) + Euro (3) + emoji (4) = 8 bytes.
+            IF bytes.length != 8 THEN { RETURN (FALSE) }
+            IF UTFCodec.encodeToUTF32(bytes) THEN {
+                char32[] back = $=
+                IF back.length != 3 THEN { RETURN (FALSE) }
+                IF (back[0] INTO int32) != 0x41 THEN { RETURN (FALSE) }
+                IF (back[1] INTO int32) != 0x20AC THEN { RETURN (FALSE) }
+                IF (back[2] INTO int32) != 0x1F600 THEN { RETURN (FALSE) }
+            }
+            ELSE {
+                RETURN (FALSE)
+            }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+
+        // codepoints -> UTF-16 -> codepoints round-trip (supplementary
+        // emits as surrogate pair).
+        IF UTFCodec.encodeToUTF16(cps) THEN {
+            char16[] units = $=
+            // ASCII (1) + Euro (1) + emoji (2, surrogate pair) = 4 units.
+            IF units.length != 4 THEN { RETURN (FALSE) }
+            IF UTFCodec.encodeToUTF32(units) THEN {
+                char32[] back = $=
+                IF back.length != 3 THEN { RETURN (FALSE) }
+                IF (back[2] INTO int32) != 0x1F600 THEN { RETURN (FALSE) }
+            }
+            ELSE {
+                RETURN (FALSE)
+            }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+
+        // UTF-8 -> UTF-16 cross-encoding chain.
+        IF UTFCodec.encodeToUTF8(cps) THEN {
+            char8[] u8 = $=
+            IF UTFCodec.encodeToUTF16(u8) THEN {
+                char16[] u16 = $=
+                IF u16.length != 4 THEN { RETURN (FALSE) }
+            }
+            ELSE {
+                RETURN (FALSE)
+            }
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+
+        RETURN (TRUE)
+    }
+
+    // Ported from smokes_archived/charFamilySmoke (I.D.i).
+    METHOD core_I_D_i_charFamilySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i charFamilySmoke: char8 / char16 / char32 conversions")
+        r->expectBool("trivial pairs", charFamilyTest_trivial_pairs(), TRUE)
+        r->expectBool("widening", charFamilyTest_widening(), TRUE)
+        r->expectBool("char to int", charFamilyTest_char_to_int(), TRUE)
+        r->expectBool("char to float", charFamilyTest_char_to_float(), TRUE)
+        r->expectBool("narrowing", charFamilyTest_narrowing(), TRUE)
+        r->expectBool("surrogate rejection", charFamilyTest_surrogate_rejection(), TRUE)
+        r->expectBool("cross-width narrowing", charFamilyTest_cross_width_narrow(), TRUE)
+        r->expectBool("UTFCodec bulk", charFamilyTest_utfcodec_bulk(), TRUE)
+    }
+
+    // Ported from smokes_archived/numberOrderingSmoke (I.D.i).
+    METHOD core_I_D_i_numberOrderingSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i numberOrderingSmoke: integer arm — strict and non-strict, both directions")
+        number five = 5
+        number seven = 7
+        r->expectBool("5 < 7", five < seven, TRUE)
+        r->expectBool("7 < 5", seven < five, FALSE)
+        r->expectBool("7 > 5", seven > five, TRUE)
+        r->expectBool("5 > 7", five > seven, FALSE)
+        r->expectBool("5 < 5", five < five, FALSE)
+        r->expectBool("5 <= 5", five <= five, TRUE)
+        r->expectBool("5 >= 5", five >= five, TRUE)
+        r->expectBool("7 >= 5", seven >= five, TRUE)
+        r->expectBool("5 <= 7", five <= seven, TRUE)
+
+        r->beginSection("I.D.i numberOrderingSmoke: cross-arm — an INTEGER against a FLOAT orders by value")
+        number two = 2
+        number twoPointFive = 2.5
+        r->expectBool("2 < 2.5", two < twoPointFive, TRUE)
+        r->expectBool("2.5 < 2", twoPointFive < two, FALSE)
+        r->expectBool("2.5 > 2", twoPointFive > two, TRUE)
+        r->expectBool("2.5 >= 2.5", twoPointFive >= twoPointFive, TRUE)
+
+        r->beginSection("I.D.i numberOrderingSmoke: UNSIGNED arm — past int64_max, still ordered")
+        uint64 big = 18446744073709551615
+        number nbig = big
+        r->expectBool("unsigned arm is UNSIGNED", nbig->kind() == NumberKind.UNSIGNED, TRUE)
+        r->expectBool("5 < uint64_max", five < nbig, TRUE)
+        r->expectBool("uint64_max > 5", nbig > five, TRUE)
+        r->expectBool("uint64_max < 5", nbig < five, FALSE)
+
+        r->beginSection("I.D.i numberOrderingSmoke: literal widens into number on either side")
+        r->expectBool("n > lit 4", five > 4, TRUE)
+        r->expectBool("lit 4 > n", 4 > five, FALSE)
+        r->expectBool("lit 4 < n", 4 < five, TRUE)
+        r->expectBool("n < lit 9", five < 9, TRUE)
+        r->expectBool("lit 9 <= n", 9 <= five, FALSE)
+        r->expectBool("n >= lit 5", five >= 5, TRUE)
+        r->expectBool("float lit 2.5 > 2.0", twoPointFive > 2.0, TRUE)
+
+        r->beginSection("I.D.i numberOrderingSmoke: ordering agrees with equality on the equal case")
+        r->expectBool("5 == 5", five == five, TRUE)
+        r->expectBool("NOT (5 < 5) AND NOT (5 > 5)", (NOT (five < five)) AND (NOT (five > five)), TRUE)
+    }
+
+    // Ported from smokes_archived/numericSimplificationSmoke (I.D.i).
+    METHOD core_I_D_i_numericSimplificationSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i numericSimplificationSmoke: checks")
+
+        // Literal polymorphism — `1` takes the declared float64 type.
+        float64 f = 1
+        r->expectBool("f == 1.0", f == 1.0, TRUE)
+
+        // Implicit same-sign widening: int8 -> int32.
+        int8 small = 5
+        int32 wide = small
+        r->expectBool("wide == 5", wide == 5, TRUE)
+
+        // `/` mixed-only: integer / integer stays integer division.
+        int32 a = 7
+        int32 b = 2
+        int32 q = a / b
+        r->expectBool("q == 3", q == 3, TRUE)
+
+        // `/` with a float operand yields float division.
+        float64 fq = 7.0 / 2.0
+        r->expectBool("fq == 3.5", fq == 3.5, TRUE)
+
+        // `~/` floor division — floors toward negative infinity.
+        int32 neg = -7
+        int32 fdNeg = neg ~/ 2
+        r->expectBool("fdNeg == -4", fdNeg == -4, TRUE)
+        int32 fdPos = 7 ~/ 2
+        r->expectBool("fdPos == 3", fdPos == 3, TRUE)
+    }
+
+    // Ported from smokes_archived/numericWidthSmoke (I.D.i).
+    METHOD core_I_D_i_numericWidthSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── 1. BAND narrows to the narrower operand ──────────────────────
+        // NOTE on the assertions below: unsigned and octet values are compared
+        // IN THEIR OWN TYPE rather than passed to `expectInt`, whose parameter is
+        // int64. `uint16 -> int64` is a same-width-family SIGN CROSS and now needs
+        // an explicit `AS`, so routing the assertion through it would be testing
+        // the conversion instead of the value under test.
+        r->beginSection("I.D.i numericWidthSmoke: BAND yields the narrower operand's type")
+        uint32 cp = 0x2603
+        // `0x3F` is an octet, so the AND is `binary` outright — the narrower
+        // operand — and the receiver takes it with no conversion at all. Before
+        // the algebra rule this whole expression was uint32 and demanded a cast.
+        binary lowSix = cp BAND 0x3F
+        r->expectBool("0x2603 BAND 0x3F == 0x03", lowSix == 0x03, TRUE)
+
+        // ── 2. BOR yields the wider operand ──────────────────────────────
+        r->beginSection("I.D.i numericWidthSmoke: BOR yields the wider operand's type")
+        binary tagged = 0x80 BOR lowSix
+        r->expectBool("0x80 BOR 0x03 == 0x83", tagged == 0x83, TRUE)
+
+        // ── 3. the UTF-8 continuation-byte shape, cast-free ──────────────
+        r->beginSection("I.D.i numericWidthSmoke: UTF-8 continuation byte, no conversion needed")
+        binary cont = 0x80 BOR (cp BAND 0x3F)
+        r->expectBool("0x80 BOR (cp BAND 0x3F) == 0x83", cont == 0x83, TRUE)
+        // A BOR over a bare SHIFT states no width, so the developer must: the
+        // shift's LHS is uint32 and BOR takes the wider, so a mask is required.
+        binary lead = (0xE0 BOR (cp RSHIFT 12)) BAND 0xFF
+        r->expectBool("(0xE0 BOR (cp RSHIFT 12)) BAND 0xFF == 0xE2", lead == 0xE2, TRUE)
+
+        // ── 4. receiver-driven arithmetic width ─────────────────────────
+        r->beginSection("I.D.i numericWidthSmoke: arithmetic computes at the RECEIVER's width")
+        int8 a = 2
+        int8 b = 10
+        // Both operands are int8; 2^10 = 1024 does not fit int8. The int16
+        // receiver supplies the width, so the power is computed in int16.
+        int16 pow16 = a ^ b
+        r->expectInt("int16 c = a ^ b  (int8 operands)", pow16, 1024)
+        // Same operation with a LITERAL exponent must agree — `^` used to be two
+        // different operations chosen by how the exponent was spelled (integer
+        // power vs float64 pow), which is why this pair is pinned.
+        int16 powLit = a ^ 10
+        r->expectInt("int16 c = a ^ 10  (literal exponent)", powLit, 1024)
+        // A FLOAT receiver widens the same integer operands into float space and
+        // must reach the same value.
+        float32 powFlt = a ^ b
+        r->expectFloat("float32 c = a ^ b", powFlt, 1024.0, 0.001)
+
+        // ── 5. addition at the receiver's width ─────────────────────────
+        r->beginSection("I.D.i numericWidthSmoke: addition widens to the receiver too")
+        int8 big = 100
+        // 200 does not fit int8. It fits int16, and the int16 receiver is what
+        // makes the check run at 16 bits. This returned -56 before the fix: the
+        // overflow check ran in C++-promoted `int`, passed, and the store then
+        // truncated in silence.
+        int16 sum = big + big
+        r->expectInt("int16 s = big + big  (int8 operands)", sum, 200)
+
+        // ── 6. hex literals keep their VALUE across widths ──────────────
+        r->beginSection("I.D.i numericWidthSmoke: hex literal widths")
+        uint16 wide = 0xFFFF
+        r->expectBool("0xFFFF == 65535", wide == 65535, TRUE)
+        uint8 padded = 0x0A
+        r->expectBool("0x0A == 10 (padding is spelling, not value)", padded == 10, TRUE)
+        uint32 sepd = 0xFF_FF
+        r->expectBool("0xFF_FF == 65535 (underscores are separators)", sepd == 65535, TRUE)
+
+        // ── 7. same-width sign cross is EXPLICIT and range-checked ──────
+        r->beginSection("I.D.i numericWidthSmoke: same-width sign cross needs AS")
+        uint32 fits = 2147483647
+        int32 crossed = 0
+        IF fits AS int32 THEN { crossed = $RETURNED }
+        r->expectInt("uint32 AS int32, in range", crossed, 2147483647)
+        // The upper half of uint32 has no int32 counterpart, so `AS` FAILS there
+        // rather than silently yielding a negative number.
+        uint32 tooBig = 0xFFFFFFFF
+        boolean refused = TRUE
+        IF tooBig AS int32 THEN { refused = FALSE }
+        r->expectBool("uint32 AS int32 refuses 0xFFFFFFFF", refused, TRUE)
+
+        // Section 8 of smokes_archived/numericWidthSmoke (the emitted C++ keeps a hex
+        // literal's written form) is NOT ported: it reads the compiler's own
+        // .hpp, which authoring rule 1 forbids here. It asserts the compiler,
+        // not the language, and stays with the compiler tests.
+    }
+
+    // I.D.i(g) — number ^ on two integers whose power passes int128 gives a
+    // FLOAT number holding the nearest value, never a PANIC.
+    METHOD core_I_D_i_numberPowFallsBack(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i(g) number ^ past int128 falls back to a float")
+        number ten = 10
+        number forty = 40
+        boolean panicked = FALSE
+        TRY {
+            number p = ten ^ forty
+            r->expectBool("10 ^ 40 is FLOAT", p->kind() == NumberKind.FLOAT, TRUE)
+            float64 got = p INTO float64
+            // A relative tolerance of 1e-12 on 1e40.
+            r->expectFloat("10 ^ 40 is 1e40", got, 1.0e40, 1.0e28)
+        }
+        RECOVER (MathError e) {
+            panicked = TRUE
+        }
+        r->expectBool("10 ^ 40 does not PANIC", panicked, FALSE)
+        number small = ten ^ 3
+        r->expectBool("while 10 ^ 3 stays INTEGER", small->kind() == NumberKind.INTEGER, TRUE)
+    }
+}

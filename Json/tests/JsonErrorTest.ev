@@ -1,0 +1,235 @@
+// JsonErrorTest.ev — a failed read's parts: JsonError from Codec and from JsonReader.lastError()
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// epm-error-messages design §8, Phase 3 (ruled 2026-12-16): Json gives the parts of a
+// failure, not only its text. Checked here: a positioned error's line, column and reason; an
+// error on line 3; a column counted in code points after multi-byte UTF-8; a failure with
+// no position (line 0, column 0, the whole message as the reason); message() equal to the
+// FAILURE's text from the new overloads and the one-argument forms; SUCCESS leaving the
+// error empty; JsonReader.lastError() after a failing pull; the second of two failures
+// reported, not the first; and a sink's refusal after a recovered failure reported with no
+// position. (No Json reason comes near the 127 bytes a STATUS holds — the longest
+// positioned text is about 80 — so truncation is not reachable from a Json path; the parts
+// come from the record, never from the text, in any case.)
+MODULE JsonTest
+
+CLASS JsonErrorTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("JsonError: a positioned error's parts")
+        checkPositioned(r)
+        r->beginSection("JsonError: an error on line 3")
+        checkLineThree(r)
+        r->beginSection("JsonError: the column counts code points")
+        checkCodePoints(r)
+        r->beginSection("JsonError: a failure with no position")
+        checkNoPosition(r)
+        r->beginSection("JsonError: message() is the FAILURE's text")
+        checkMessage(r)
+        r->beginSection("JsonError: SUCCESS leaves it empty")
+        checkSuccess(r)
+        r->beginSection("JsonReader.lastError()")
+        checkLastError(r)
+        r->beginSection("JsonReader.lastError(): the second failure's parts, not the first's")
+        checkSecondFailure(r)
+        r->beginSection("JsonReader.lastError(): a sink's refusal after a recovered failure")
+        checkRefusalAfterRecovery(r)
+    }
+
+    // The document is cut off after a member and its comma: 15 bytes, so the reader runs
+    // out at column 16.
+    METHOD checkPositioned(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonError e := CREATE Json::JsonError()
+        IF Json::Codec.parseValue("{ \"name\": \"x\", ", e) THEN { r->fail("the cut-off object is refused", "it parsed") }
+        ELSE { r->pass("the cut-off object is refused") }
+        r->expectInt("line", e->line(), 1)
+        r->expectInt("column", e->column(), 16)
+        r->expectString("reason", e->reason(), "unterminated object")
+        r->expectString("message", e->message(), "Json parse error at line 1, col 16: unterminated object")
+    }
+
+    // `tru` on the third line: the error points at its first byte, after two spaces and
+    // `"b": `.
+    METHOD checkLineThree(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonError e := CREATE Json::JsonError()
+        IF Json::Codec.parseValue("{\n  \"a\": 1,\n  \"b\": tru\n}", e) THEN { r->fail("the bad literal is refused", "it parsed") }
+        ELSE { r->pass("the bad literal is refused") }
+        r->expectInt("line", e->line(), 3)
+        r->expectInt("column", e->column(), 8)
+        r->expectString("reason", e->reason(), "expected 'true'")
+    }
+
+    // Before the `x`: `[`, `"`, é (2 bytes), € (3), 😀 (4), `"`, `,`, a space — 14 bytes but
+    // 8 code points, so the `x` is at column 9.
+    METHOD checkCodePoints(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonError e := CREATE Json::JsonError()
+        IF Json::Codec.parseValueBytes(bytesOf("[\"é€😀\", x]"), e) THEN { r->fail("the bare word is refused", "it parsed") }
+        ELSE { r->pass("the bare word is refused") }
+        r->expectInt("line", e->line(), 1)
+        r->expectInt("column", e->column(), 9)
+        r->expectString("reason", e->reason(), "unexpected character")
+    }
+
+    // A writer that has its one top-level value refuses a second, so the reader's
+    // beginObject is refused: a failure at no place in the document.
+    METHOD checkNoPosition(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("the writer takes one value", w->putNull())
+        Json::JsonReader reader := CREATE Json::JsonReader("{}")
+        STATUS read = reader->read(w)
+        r->expectStatusFailure("the refused event fails the read", read)
+        Json::JsonError e := reader->lastError()
+        r->expectInt("line", e->line(), 0)
+        r->expectInt("column", e->column(), 0)
+        r->expectString("reason is the whole message", e->reason(), "JsonReader: beginObject")
+        r->expectString("message is the reason", e->message(), "JsonReader: beginObject")
+        Json::JsonError empty := CREATE Json::JsonError()
+        r->expectInt("a new one: line 0", empty->line(), 0)
+        r->expectInt("a new one: column 0", empty->column(), 0)
+        r->expectString("a new one: reason \"\"", empty->reason(), "")
+    }
+
+    // The same document through all four forms: one text.
+    METHOD checkMessage(MUTABLE REFERENCE evTest::TestRunner r) {
+        String doc = "[1,\n  2,,3]"
+        String plain = ""
+        IF Json::Codec.parseValue(doc) THEN { r->fail("parseValue(text) refuses", "it parsed") }
+        ELSE { plain := $ERR_MESSAGE }
+        Json::JsonError e := CREATE Json::JsonError()
+        String withParts = ""
+        IF Json::Codec.parseValue(doc, e) THEN { r->fail("parseValue(text, error) refuses", "it parsed") }
+        ELSE { withParts := $ERR_MESSAGE }
+        r->expectString("the overload's FAILURE is the one-argument form's", withParts, plain)
+        r->expectString("message() is that text", e->message(), plain)
+        r->expectInt("line", e->line(), 2)
+        String plainBytes = ""
+        IF Json::Codec.parseValueBytes(bytesOf(doc)) THEN { r->fail("parseValueBytes(utf8) refuses", "it parsed") }
+        ELSE { plainBytes := $ERR_MESSAGE }
+        Json::JsonError eb := CREATE Json::JsonError()
+        String bytesWithParts = ""
+        IF Json::Codec.parseValueBytes(bytesOf(doc), eb) THEN { r->fail("parseValueBytes(utf8, error) refuses", "it parsed") }
+        ELSE { bytesWithParts := $ERR_MESSAGE }
+        r->expectString("bytes: the overload's FAILURE is the one-argument form's", bytesWithParts, plainBytes)
+        r->expectString("bytes: message() is that text", eb->message(), plainBytes)
+        r->expectString("bytes and text fail alike", plainBytes, plain)
+    }
+
+    // An error filled by a failure, then handed to a parse that succeeds.
+    METHOD checkSuccess(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonError e := CREATE Json::JsonError()
+        IF Json::Codec.parseValue("[", e) THEN { r->fail("[ is refused", "it parsed") }
+        ELSE { r->pass("[ is refused") }
+        r->expectInt("the failure filled it", e->line(), 1)
+        IF Json::Codec.parseValue("{\"ok\": true}", e) THEN { r->pass("the good document parses") }
+        ELSE { r->fail("the good document parses", $ERR_MESSAGE) }
+        r->expectInt("line 0", e->line(), 0)
+        r->expectInt("column 0", e->column(), 0)
+        r->expectString("reason \"\"", e->reason(), "")
+        Json::JsonError eb := CREATE Json::JsonError()
+        IF Json::Codec.parseValueBytes(bytesOf("[1, 2]"), eb) THEN { r->pass("the good bytes parse") }
+        ELSE { r->fail("the good bytes parse", $ERR_MESSAGE) }
+        r->expectInt("bytes: line 0", eb->line(), 0)
+        r->expectString("bytes: reason \"\"", eb->reason(), "")
+    }
+
+    // Pull an array whose second element is not a number: `x` is at column 5.
+    METHOD checkLastError(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonReader reader := CREATE Json::JsonReader("[1, x]")
+        Json::JsonError before := reader->lastError()
+        r->expectInt("before a failure: line 0", before->line(), 0)
+        r->expectString("before a failure: reason \"\"", before->reason(), "")
+        r->expectStatusSuccess("beginArray", reader->beginArray())
+        IF reader->readInt64() THEN {
+            int64 first = $RETURNED
+            r->expectInt("the first element", first, 1)
+        }
+        ELSE { r->fail("the first element", $ERR_MESSAGE) }
+        String failure = ""
+        IF reader->readInt64() THEN { r->fail("the second element is refused", "it read") }
+        ELSE { failure := $ERR_MESSAGE }
+        Json::JsonError e := reader->lastError()
+        r->expectInt("line", e->line(), 1)
+        r->expectInt("column", e->column(), 5)
+        r->expectString("reason", e->reason(), "unexpected character")
+        r->expectString("message() is the FAILURE's text", e->message(), failure)
+    }
+
+    // `[true, x]`: the first readInt64 meets `true` (column 2) and is recovered from; the
+    // second meets `x` (column 8). lastError() is the second's; a third call replays it with
+    // the same parts; and a call that succeeds in between leaves lastError() as it was.
+    METHOD checkSecondFailure(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonReader reader := CREATE Json::JsonReader("[true, x]")
+        r->expectStatusSuccess("beginArray", reader->beginArray())
+        IF reader->readInt64() THEN { r->fail("true is not an int64", "it read") }
+        ELSE { r->pass("true is not an int64") }
+        Json::JsonError first := reader->lastError()
+        r->expectInt("first: column", first->column(), 2)
+        r->expectString("first: reason", first->reason(), "expected an int64")
+        String failure = ""
+        IF reader->readInt64() THEN { r->fail("x is refused", "it read") }
+        ELSE { failure := $ERR_MESSAGE }
+        Json::JsonError second := reader->lastError()
+        r->expectInt("second: line", second->line(), 1)
+        r->expectInt("second: column", second->column(), 8)
+        r->expectString("second: reason", second->reason(), "unexpected character")
+        r->expectString("second: message() is its FAILURE's text", second->message(), failure)
+        IF reader->readInt64() THEN { r->fail("the failure is kept", "it read") }
+        ELSE { r->pass("the failure is kept") }
+        Json::JsonError replayed := reader->lastError()
+        r->expectInt("replayed: column", replayed->column(), 8)
+        r->expectString("replayed: reason", replayed->reason(), "unexpected character")
+
+        Json::JsonReader again := CREATE Json::JsonReader("[true, 1]")
+        r->expectStatusSuccess("beginArray", again->beginArray())
+        IF again->readInt64() THEN { r->fail("true is not an int64", "it read") }
+        ELSE { r->pass("true is not an int64") }
+        IF again->readInt64() THEN {
+            int64 one = $RETURNED
+            r->expectInt("the next element reads", one, 1)
+        }
+        ELSE { r->fail("the next element reads", $ERR_MESSAGE) }
+        Json::JsonError kept := again->lastError()
+        r->expectInt("a success leaves lastError(): column", kept->column(), 2)
+        r->expectString("a success leaves lastError(): reason", kept->reason(), "expected an int64")
+    }
+
+    // A positioned failure is recovered from (readString meets `1`), then a push read hands
+    // `2` to a writer that already holds its one value, and the writer refuses it. The
+    // failure returned is the writer's, with no position: the earlier record must not leak.
+    METHOD checkRefusalAfterRecovery(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonReader reader := CREATE Json::JsonReader("[1, 2]")
+        r->expectStatusSuccess("beginArray", reader->beginArray())
+        IF reader->readString() THEN { r->fail("1 is not a string", "it read") }
+        ELSE { r->pass("1 is not a string") }
+        Json::JsonError first := reader->lastError()
+        r->expectString("first: reason", first->reason(), "expected a string")
+        r->expectInt("first: column", first->column(), 2)
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("the writer takes one value", w->putNull())
+        STATUS pushed = reader->read(w)
+        String refusal = ""
+        MATCH pushed {
+            WHEN SUCCESS: { r->fail("the writer refuses a second value", "it took it") }
+            WHEN PARTIAL_SUCCESS(msg): { r->fail("the writer refuses a second value", msg) }
+            WHEN FAILURE(msg): { refusal := DUPLICATE msg }
+        }
+        Json::JsonError e := reader->lastError()
+        r->expectInt("line 0", e->line(), 0)
+        r->expectInt("column 0", e->column(), 0)
+        r->expectString("reason is the writer's message", e->reason(), refusal)
+        r->expectBool("not the recovered failure's reason", e->reason()->equals("expected a string"), FALSE)
+        r->expectString("message() is the FAILURE's text", e->message(), refusal)
+    }
+
+    // The UTF-8 bytes of text.
+    METHOD bytesOf(REFERENCE String text) RETURNS binary[] {
+        ByteBuffer utf8 := text INTO ByteBuffer
+        binary[] bytes := CREATE(utf8->data())
+        RETURN (bytes)
+    }
+}

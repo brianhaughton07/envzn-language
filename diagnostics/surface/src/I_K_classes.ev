@@ -1,0 +1,123 @@
+// diagnostics / surface / src/I_K_classes.ev — Section I.K, classes: access modifiers and construction order.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIK {
+    INIT() { }
+
+
+    //
+    // Ported from smokes/a1_I_K_iii_b_accessModifiers.
+    METHOD surf_I_K_iii_b_accessModifiers(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_K_iii_b_accessModifiers: ACCESS MODIFIERS — what the audience rules PERMIT")
+
+        Vault v := CREATE Vault(21, 7)
+        Auditor a := CREATE Auditor()
+
+        // ── INTERNAL: the same-module audience ────────────────────────────
+        r->expectInt("module-mate reads an INTERNAL data field",
+                     a->readInternalField(v), 7)
+        r->expectInt("module-mate calls an INTERNAL method",
+                       a->callInternalMethod(v), 42)
+
+        // ── PRIVATE: legal only from the declaring class ──────────────────
+        r->expectInt("declaring class calls its OWN private method",
+                       v->tripleViaOwnPrivate(), 63)
+        r->expectInt("declaring class reads its OWN private field",
+                       v->ownSecret(), 21)
+
+        // ── PROTECTED: the declaring class and its subclasses ─────────────
+        VaultChild vc := CREATE VaultChild(21, 7)
+        VaultGrandchild vg := CREATE VaultGrandchild(21, 7)
+        r->expectInt("subclass reads an inherited PROTECTED field",
+                       vc->childReadsLevel(), 21)
+        r->expectInt("subclass calls an inherited PROTECTED method",
+                       vc->childCallsProtected(), 42)
+        r->expectInt("subclass reads PROTECTED through a base-typed instance",
+                       vc->childReadsOtherVault(v), 21)
+        r->expectInt("subclass calls PROTECTED through a base-typed instance",
+                       vc->childCallsOtherVault(v), 63)
+        r->expectInt("grandchild reads an inherited PROTECTED field",
+                       vg->grandchildReadsLevel(), 21)
+        r->expectInt("grandchild calls an inherited PROTECTED method",
+                       vg->grandchildCallsProtected(), 84)
+
+        // ── PUBLIC: the default audience, for contrast ────────────────────
+        r->expectInt("a modifier-less method is public by default",
+                       a->callDefaultPublicMethod(v), 63)
+    }
+
+
+    // qualifiedSupertypes — EXTENDS and IMPLEMENTS name a supertype however a type
+    // may be named: bare or module-qualified, generic or a concrete instantiation.
+    //
+    // A qualified supertype used to reach the analyzer FUSED (`ENVZN::Array` as one
+    // bare name), so `EXTENDS ENVZN::Array[T]` was E2103 while every other position
+    // accepted `ENVZN::Array[T]` (2026-10-19). Each class here is one spelling:
+    //   QualStack[T]  EXTENDS    ENVZN::Array[T]           (+ SUPER into it)
+    //   QualPoint     IMPLEMENTS ENVZN::Equatable[QualPoint]
+    //   QualTag       IMPLEMENTS ENVZN::Equatable OF QualTag
+    //   ItemList[T]     EXTENDS  LinkedList[T]             (template form, bare)
+    //   QualItemList[T] EXTENDS  ENVZN::LinkedList[T]      (template form, qualified)
+    //   WordList        EXTENDS  LinkedList[String]        (concrete instance, bare)
+    //   QualWordList    EXTENDS  ENVZN::LinkedList[String] (concrete instance, qualified)
+    // Both forms are legal: a generic base is extended by a generic class, and a
+    // concrete instantiation is extended by an ordinary one.
+    METHOD surf_I_K_ii_qualifiedSupertypes(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("qualifiedSupertypes: EXTENDS ENVZN::Array[T], SUPER into it")
+        QualStack[int32] s := CREATE QualStack[int32](4)
+        r->expectInt("a presized QualStack starts empty", s->size(), 0)
+
+        r->beginSection("qualifiedSupertypes: IMPLEMENTS ENVZN::Equatable, both forms")
+        QualPoint a := CREATE QualPoint(1)
+        QualPoint b := CREATE QualPoint(1)
+        QualTag t := CREATE QualTag(2)
+        QualTag u := CREATE QualTag(3)
+        r->expectBool("bracket form: equal points", a->equals(b), TRUE)
+        r->expectBool("OF form: different tags", t->equals(u), FALSE)
+
+        r->beginSection("qualifiedSupertypes: EXTENDS LinkedList[T], bare and qualified")
+        ItemList[int32] il := CREATE ItemList[int32]()
+        r->expectStatusSuccess("append to ItemList[int32]", il->append(5))
+        r->expectInt("ItemList inherits size()", il->size(), 1)
+        QualItemList[String] ql := CREATE QualItemList[String]()
+        r->expectStatusSuccess("append to QualItemList[String]", ql->append("x"))
+        r->expectInt("QualItemList inherits size()", ql->size(), 1)
+
+        r->beginSection("qualifiedSupertypes: EXTENDS LinkedList[String], bare and qualified")
+        WordList w := CREATE WordList()
+        r->expectStatusSuccess("append to WordList", w->append("ada"))
+        r->expectInt("WordList inherits size()", w->count(), 1)
+        QualWordList q := CREATE QualWordList()
+        r->expectStatusSuccess("append to QualWordList", q->append("bob"))
+        r->expectStatusSuccess("append again", q->append("cy"))
+        r->expectInt("QualWordList inherits size()", q->size(), 2)
+    }
+
+    // a1_I_K_v_b_superFirst — SUPER must be the first statement (I.K.v(b)).
+    //
+    // COVERS: I.K.v.b
+    //
+    // The example is in ColoredPoint.ev, verbatim. It is a TOP-LEVEL class, so it
+    // lives in its own file — one class per file (E9005), which is also why the
+    // original survey run mis-scored this block: the harness wrapped it inside a
+    // method body and it never had a chance to compile.
+    //
+    // What a smoke can prove is the positive direction: SUPER placed first works,
+    // the base constructor actually ran, and the derived field was set after it. The
+    // rejection ("anything before it is a compile error") is the battery's job.
+    //
+    // Ported from smokes/a1_I_K_v_b_superFirst.
+    METHOD surf_I_K_v_b_superFirst(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_K_v_b_superFirst")
+
+        ColoredPoint cp := CREATE ColoredPoint(3, 4, "red")
+
+        // SUPER(px, py) ran: the base fields hold what it was given.
+        r->expectBool("cp->sum() != 7", cp->sum() != 7, FALSE)
+    }
+}

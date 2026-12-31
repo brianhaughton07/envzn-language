@@ -1,0 +1,112 @@
+/*
+ TaskScope.ev — the TaskScope class, the tasks of one CONCURRENT block and their join.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The tasks of one CONCURRENT block: each PARALLEL body starts on its own detached thread,
+/// and the block ends by joining them all and then raising the first failure. The compiler
+/// creates one per CONCURRENT block and calls it; code never names it.
+///
+/// The scope owns a TaskScopeCore, the live count and first failure, and each running task's
+/// TaskRun co-owns it. It also owns every task's Task until joinAll, since the task's body
+/// holds a reference to it. A task counts as live from before its thread starts until its
+/// TaskRun's last act, so joinAll returns only once no body can read a capture again.
+/// Nothing is cancelled: a spawn after a failure still starts (D6(b)).
+INTERNAL CLASS TaskScope {
+
+    // The live count and first failure, co-owned with every running task's TaskRun.
+    PRIVATE TaskScopeCore core
+
+    // The head sentinel of the Tasks, newest first, owned until joinAll; the newest is
+    // .tasks.next, EMPTY when none.
+    PRIVATE TaskNode tasks
+
+
+    /// Creates a scope with no task.
+    INIT() {
+        .tasks := CREATE TaskNode()
+        .core := CREATE TaskScopeCore()
+    }
+
+
+    CLEANUP {
+        // A panic on the parent side still joins, so no task outlives the frame it reads.
+        joinAll()
+        // OPEN(Brian): a failure kept but never taken (the parent side panicked between the
+        // join and takeFailure, or before the block's end) is not released here: releasing it
+        // would mean binding ev_panic_release, and only emitted LLVM names the panic path (S1).
+        // The captured panic leaks on that path.
+    }
+
+
+    /// The scope's core, which the compiler passes to each task's body so it can record a
+    /// failure; the body's INIT binds it into a SHARED field, so the body co-owns it.
+    ///
+    /// Fails:   never.
+    // OPEN(Brian): the design states RETURNS SHARED MUTABLE REFERENCE, which the grammar refuses
+    // (E1032: SHARED is not a return-type modifier). A MUTABLE REFERENCE return bound with =@
+    // into a SHARED field is how WorkerBody's INIT co-owns WorkerPoolCore.
+    MODIFY METHOD core() RETURNS MUTABLE REFERENCE TaskScopeCore {
+        RETURN (.core)
+    }
+
+
+    /// Starts body on a new detached thread as one task of this scope, taking ownership of
+    /// body and of task. The scope keeps task until joinAll, since body refers to it.
+    ///
+    /// Fails:   STATUS FAILURE, with the system's message, when the thread cannot be created;
+    ///          body is dropped unrun and the task is not counted. The compiler turns it into
+    ///          a PANIC at the PARALLEL statement.
+    MODIFY METHOD spawn(TaskStarter body, Task task) RETURNS STATUS {
+        // Keep the task before its body can run: the body reads it.
+        TaskNode node := CREATE TaskNode(task)
+        IF .tasks.next IS VALID THEN {
+            node.next := .tasks.next
+        }
+        .tasks.next := node
+        // Counted before the thread starts, so awaitAll cannot miss it.
+        .core->taskStarted()
+        RawThread thread := CREATE RawThread()
+        IF thread->spawn(CREATE TaskRun(body, .core)) THEN {
+            // The join waits on the count, not the thread.
+            thread->detach()
+            RETURN (SUCCESS)
+        }
+        ELSE {
+            // The body never ran; uncount it.
+            STATUS refused = FAILURE($ERR_MESSAGE)
+            .core->taskFinished()
+            RETURN (refused)
+        }
+    }
+
+
+    /// Waits until every task has finished, then drops their Tasks. Calling it again returns
+    /// at once.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD joinAll() {
+        .core->awaitAll()
+        // Each node owns the next, so dropping the head would recurse once per node; unlink
+        // one at a time instead.
+        WHILE .tasks.next IS VALID DO {
+            TaskNode popped := .tasks.next
+            .tasks.next := popped.next
+        }
+    }
+
+
+    /// Moves the first failure out, leaving none; call it after joinAll.
+    ///
+    /// Returns: the first failed task's captured panic; EMPTY when no task failed.
+    /// Fails:   never.
+    MODIFY METHOD takeFailure() RETURNS UNSAFE.HANDLE {
+        RETURN (.core->takeFailure())
+    }
+}

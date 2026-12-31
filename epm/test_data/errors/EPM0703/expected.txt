@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0703] package:library-not-shipped: the program needs a library the package doesn't ship
+  in bin/hello
+  '@rpath/libMissing.dylib'
+
+  Example:    epm package  (bin/hello links @rpath/libFoo.dylib; Foo is not a dependency)
+  Corrected:  add Foo to "dependencies": epm add Foo --path ../Foo && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)

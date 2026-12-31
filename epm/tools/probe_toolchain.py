@@ -7,7 +7,8 @@
 
 """Probe the toolchain named in build-config.json `requires`.
 
-Emits one `name|path|version|min|optional|ok` line per requirement for install.sh.
+Emits one `name|path|version|min|optional|ok|hint` line per requirement for install.sh; `hint`
+is the install command a requirement names for when it is missing or too old.
 Checks VERSIONS, not presence — a too-old clang fails deep inside a build at
 `-std=c++20` or on `char8_t`, with an error that reads as a compiler bug.
 
@@ -144,15 +145,33 @@ def main() -> int:
             if cand.exists():
                 path = str(cand)
                 break
+        hint = spec.get("hint", "")
+        if not path and spec.get("candidates"):
+            # Several names for one tool, as make is on macOS: `make` is Apple's
+            # GNU make 3.81 and a newer one is `gmake`. The first new enough wins;
+            # if none is, the first found is reported, so the row names what is
+            # there and why it is refused.
+            found = []
+            for cand in spec["candidates"]:
+                p = shutil.which(cand)
+                if p:
+                    found.append((p, version_of(run([p] + spec["probe"][1:]))))
+            good = [f for f in found if ge(f[1], spec.get("min", ""))]
+            if good or found:
+                path, ver = (good or found)[0]
+                ok = "1" if good else "0"
+                seen[name] = ver
+                rows.append(f"{name}|{path}|{ver or 'unknown'}|{spec.get('min','')}|{opt}|{ok}|{hint}")
+                continue
         if not path:
             path = shutil.which(spec["probe"][0]) or ""
         if not path:
-            rows.append(f"{name}||not found|{spec.get('min','')}|{opt}|0")
+            rows.append(f"{name}||not found|{spec.get('min','')}|{opt}|0|{hint}")
             continue
         ver = version_of(run([path] + spec["probe"][1:]))
         ok = "1" if ge(ver, spec.get("min", "")) else "0"
         seen[name] = ver
-        rows.append(f"{name}|{path}|{ver or 'unknown'}|{spec.get('min','')}|{opt}|{ok}")
+        rows.append(f"{name}|{path}|{ver or 'unknown'}|{spec.get('min','')}|{opt}|{ok}|{hint}")
 
     # coherence: the .ll producer and consumer must share a major version.
     # A PREFIX track already guarantees this by construction — its cc and llc

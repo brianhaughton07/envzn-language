@@ -1,0 +1,19 @@
+import json, os, sys
+# Stand-in evc: writes a plan for <module>, exit 0. PLAN_9023=1 adds the E9023 entry.
+args = [a for a in sys.argv[1:] if not a.startswith("-")]
+if "--version" in sys.argv: print("evc 0.0.0-standin"); sys.exit(0)
+if "--schema-hash" in sys.argv: print("deadbeefcafe"); sys.exit(0)
+folder = os.path.abspath(args[0])
+name = os.path.basename(folder)
+out = os.path.join(folder, "build")
+os.makedirs(out, exist_ok=True)
+src = os.path.join(out, name + ".cpp")
+open(src, "w").close()
+diag = {"9028": {"code": 9028, "category": "module:clang-compile-error",
+                 "message": "clang++ rejected the generated C++", "see": "ENVZN_CONSTITUTION.md"}}
+if os.environ.get("PLAN_9023") == "1":
+    diag["9023"] = {"code": 9023, "category": "module:clang-not-found",
+                    "message": "the C++ compiler is not installed", "see": "ENVZN_CONSTITUTION.md"}
+plan = {"schema": 1, "module": name, "target": "executable", "output": os.path.join(out, name),
+        "units": [{"src": src, "lang": "cxx", "obj": os.path.join(out, name + ".o")}], "diagnostics": diag}
+json.dump(plan, open(os.path.join(out, "module_plan.json"), "w"))

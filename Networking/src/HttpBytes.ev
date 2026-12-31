@@ -1,20 +1,26 @@
-// HttpBytes.ev
+// HttpBytes.ev — the byte and header-text helpers the HTTP readers and writers share.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The byte helpers both HTTP readers share (design §7.1): CR LF search, the
-// header-line split and ASCII case folding over a received byte run. Request
-// and response framing are the same grammar from opposite ends, so the
-// helpers live once, here.
-//
-// Positions are int64; a search that finds nothing returns -1.
+/// The byte helpers both HTTP readers share: CR LF search, the header-line
+/// split, received bytes as text (fieldText, which refuses a control
+/// character rather than drop it, and reads UTF-8) and ASCII case folding. Request and
+/// response framing are the same grammar from opposite ends, so the helpers
+/// live once, here — and so do the checks every writer makes before a header
+/// or a request path goes on the wire (checkHeader, checkPath).
+///
+/// Positions are int64; a search that finds nothing returns -1.
 NAMESPACE HttpBytes {
 
-    // First index >= from of `target` within [from, stop); -1 if absent.
+    /// The first index in [from, stop) holding target.
+    ///
+    /// Expects: stop <= bytes->size().
+    /// Returns: -1 if absent.
+    /// Cost:    O(stop - from).
+    /// Fails:   PANIC IndexOutOfBoundsError when stop is past the end of bytes.
     METHOD indexOfByte(REFERENCE DynamicByteBuffer bytes, binary target, int64 from, int64 stop) RETURNS int64 {
         int64 i = from
         WHILE i < stop DO {
@@ -24,7 +30,11 @@ NAMESPACE HttpBytes {
         RETURN (-1)
     }
 
-    // First index >= from of a CR LF pair; -1 if absent.
+    /// The first index >= from where a CR LF pair starts.
+    ///
+    /// Returns: -1 if absent.
+    /// Cost:    O(size - from).
+    /// Fails:   never.
     METHOD indexOfCrlf(REFERENCE DynamicByteBuffer bytes, int64 from) RETURNS int64 {
         int64 limit = bytes->size() - 1
         int64 i = from
@@ -35,7 +45,11 @@ NAMESPACE HttpBytes {
         RETURN (-1)
     }
 
-    // First index >= from of a CR LF CR LF run; -1 if absent.
+    /// The first index >= from where a CR LF CR LF run starts.
+    ///
+    /// Returns: -1 if absent.
+    /// Cost:    O(size - from).
+    /// Fails:   never.
     METHOD indexOfCrlfCrlf(REFERENCE DynamicByteBuffer bytes, int64 from) RETURNS int64 {
         int64 limit = bytes->size() - 3
         int64 i = from
@@ -48,22 +62,56 @@ NAMESPACE HttpBytes {
         RETURN (-1)
     }
 
-    // The header line in [lineStart, lineEnd) split at its first colon, the
-    // value trimmed; FAILURE when the line has no colon.
+    /// The header line in [lineStart, lineEnd) split at its first colon.
+    ///
+    /// The name is kept as it stands, the value trimmed.
+    ///
+    /// Expects: lineEnd <= bytes->size().
+    /// Cost:    O(lineEnd - lineStart).
+    /// Fails:   STATUS FAILURE("a header line has no colon"); STATUS FAILURE
+    ///          when the name is not an RFC 7230 token; STATUS FAILURE naming
+    ///          the header when its value cannot be read (see fieldText);
+    ///          PANIC IndexOutOfBoundsError when lineEnd is past the end of
+    ///          bytes.
     METHOD splitHeader(REFERENCE DynamicByteBuffer bytes, int64 lineStart, int64 lineEnd) RETURNS (HttpHeader h | STATUS s) {
         int64 colon = indexOfByte(bytes, 0x3A, lineStart, lineEnd)
         IF colon < 0 THEN {
-            s = FAILURE("header line has no colon")
+            s = FAILURE("a header line has no colon")
             RETURN (s)
         }
-        String key := asciiRange(bytes, lineStart, colon)
-        String value := asciiRange(bytes, colon + 1, lineEnd)
+        String key := ""
+        IF fieldText(bytes, lineStart, colon) THEN { key := $RETURNED }
+        ELSE {
+            s = FAILURE(("a header name: $1")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+        IF NOT isToken(key) THEN {
+            s = FAILURE(("header name '$1' is not a token")->format(key))
+            RETURN (s)
+        }
+        String value := ""
+        IF fieldText(bytes, colon + 1, lineEnd) THEN { value := $RETURNED }
+        ELSE {
+            s = FAILURE(("header '$1': $2")->format(key, $ERR_MESSAGE))
+            RETURN (s)
+        }
         h := CREATE HttpHeader(key, value->trim())
         RETURN (h)
     }
 
-    // Leading hex digits in [start, end) as a chunk size; stops at the first
-    // non-hex byte (a `;` chunk extension). -1 when there is no digit.
+    /// The chunk-size line in [start, end) as a size (RFC 9112 §7.1).
+    ///
+    /// The line is one or more hex digits, then either the end of the line or a `;` opening the
+    /// chunk extensions, which are not read. Spaces and tabs may stand
+    /// between the digits and the `;`, never before the line end.
+    ///
+    /// Expects: end <= bytes->size().
+    /// Returns: the size, or -1 when there is no digit, anything but
+    ///          optional whitespace and a `;` follows the digits, or the
+    ///          value would overflow int64.
+    /// Cost:    O(end - start).
+    /// Fails:   PANIC IndexOutOfBoundsError when end is past the end of
+    ///          bytes; never otherwise.
     METHOD parseHexSize(REFERENCE DynamicByteBuffer bytes, int64 start, int64 end) RETURNS int64 {
         int64 size = 0
         boolean any = FALSE
@@ -83,22 +131,75 @@ NAMESPACE HttpBytes {
             i = i + 1
         }
         IF NOT any THEN { RETURN (-1) }
-        RETURN (size)
+        IF i == end THEN { RETURN (size) }
+        // Only an extension may follow the size, after optional spaces or tabs.
+        WHILE (i < end) AND ((bytes[i] == 0x20) OR (bytes[i] == 0x09)) DO { i = i + 1 }
+        IF (i < end) AND (bytes[i] == 0x3B) THEN { RETURN (size) }
+        RETURN (-1)
     }
 
-    // The bytes of [start, end) as a String, one ASCII byte per character.
-    METHOD asciiRange(REFERENCE DynamicByteBuffer bytes, int64 start, int64 end) RETURNS String {
-        DynamicString acc := CREATE()
-        int64 i = start
-        WHILE i < end DO {
-            char32 c = bytes[i] INTO char32
-            acc->append(c)
-            i = i + 1
+    /// The received bytes of [start, end) as a String, never dropping a byte.
+    ///
+    /// The bytes are a header name or value, a status text, or a request
+    /// line.
+    ///
+    ///   - A control byte is refused: anything below 0x20 but HTAB, and DEL
+    ///     (0x7F), the bytes RFC 9110 §5.5 forbids in a field.
+    ///   - All-ASCII text is read one character per byte, with no decode.
+    ///   - Text with bytes of 0x80 or more (obs-text, which RFC 9110 allows)
+    ///     is read as UTF-8 when it is well-formed UTF-8 a String can hold —
+    ///     what a server sending "€" or "café" means.
+    ///   - Otherwise each byte is its Latin-1 character (0xE9 is "é"). A
+    ///     byte 0x80 to 0x9F is then a C1 control, which a String cannot
+    ///     hold, so it is refused rather than dropped.
+    ///
+    /// Expects: end <= bytes->size().
+    /// Cost:    O(end - start); one UTF-8 decode when a byte is 0x80 or more.
+    /// Fails:   STATUS FAILURE("a control character (0xNN)") for a C0 byte
+    ///          other than HTAB, or DEL; STATUS FAILURE("a byte 0xNN that is
+    ///          neither UTF-8 nor Latin-1 text …") for a C1 byte with no
+    ///          UTF-8 reading; PANIC IndexOutOfBoundsError when end is past the
+    ///          end of bytes.
+    METHOD fieldText(REFERENCE DynamicByteBuffer bytes, int64 start, int64 end) RETURNS (String text | STATUS s) {
+        boolean ascii = TRUE
+        FOR i = start UNTIL end {
+            int32 c = bytes[i] INTO int32
+            IF ((c < 32) AND (c != 9)) OR (c == 127) THEN {
+                s = FAILURE(("a control character (0x$1:0>2X)")->format(c))
+                RETURN (s)
+            }
+            IF c >= 128 THEN { ascii = FALSE }
         }
-        RETURN (acc->toString())
+        IF NOT ascii THEN {
+            binary[] raw := CREATE(end - start)
+            FOR i = start UNTIL end { raw[raw.length] = bytes[i] }
+            IF UTFCodec.decodeUTF8(raw, 0, raw.length) THEN {
+                char32[] decoded := $RETURNED
+                text := CREATE String(decoded)
+                RETURN (text)
+            }
+        }
+        DynamicString acc := CREATE()
+        FOR i = start UNTIL end {
+            int32 c = bytes[i] INTO int32
+            IF (c >= 128) AND (c <= 159) THEN {
+                s = FAILURE(("a byte 0x$1:0>2X that is neither UTF-8 nor Latin-1 text a String can hold (a C1 control)")->format(c))
+                RETURN (s)
+            }
+            STATUS added = acc->append(c INTO char32)
+            IF added IS FAILURE THEN {
+                s = added
+                RETURN (s)
+            }
+        }
+        text := acc->toString()
+        RETURN (text)
     }
 
-    // s with A-Z folded to a-z; every other character unchanged.
+    /// s with A-Z folded to a-z; every other character unchanged.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD asciiLower(REFERENCE String s) RETURNS String {
         DynamicString acc := CREATE()
         int64 n = s->length()
@@ -112,11 +213,93 @@ NAMESPACE HttpBytes {
         RETURN (acc->toString())
     }
 
-    // a and b equal once A-Z are folded (header names are case-insensitive).
+    /// Whether a and b are equal once A-Z are folded.
+    ///
+    /// Header names are case-insensitive.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD equalsIgnoreCase(REFERENCE String a, REFERENCE String b) RETURNS boolean {
         IF a->length() != b->length() THEN { RETURN (FALSE) }
         String la := asciiLower(a)
         String lb := asciiLower(b)
         RETURN (la->equals(lb))
+    }
+
+    /// SUCCESS when name: value can be written as one header line.
+    ///
+    /// That is: name is an RFC 7230 token and value is single-line text. A CR or LF in either
+    /// would end the line early and let what follows be read as headers, or
+    /// a body, of its own.
+    ///
+    /// Cost:    O(n) in the name and value.
+    /// Fails:   STATUS FAILURE naming the header when the name is not a token
+    ///          or the value holds a CR, LF or NUL.
+    METHOD checkHeader(REFERENCE String name, REFERENCE String value) RETURNS STATUS {
+        IF NOT isToken(name) THEN {
+            RETURN (FAILURE(("header name '$1' is not a token")->format(name)))
+        }
+        IF NOT isSingleLine(value) THEN {
+            RETURN (FAILURE(("header '$1' has a CR, LF or NUL in its value")->format(name)))
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// SUCCESS when path can go on a request line.
+    ///
+    /// That is: it holds no CR, LF or NUL, which would end the line and let
+    /// what follows be read as headers.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE("the request path has a CR, LF or NUL in it").
+    METHOD checkPath(REFERENCE String path) RETURNS STATUS {
+        IF NOT isSingleLine(path) THEN {
+            RETURN (FAILURE("the request path has a CR, LF or NUL in it"))
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Whether name is an RFC 7230 token, the grammar of a header name.
+    ///
+    /// A token is one or more letters, digits and the symbols
+    /// !#$%&'*+-.^_`|~.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD isToken(REFERENCE String name) RETURNS boolean {
+        IF name->isEmpty() THEN { RETURN (FALSE) }
+        FOR i = 0 UNTIL name->length() {
+            IF NOT isTokenChar(name[i] INTO int32) THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    /// Whether text holds no CR, LF or NUL.
+    ///
+    /// Those are the characters that would end, or cut short, the line it is
+    /// written on.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD isSingleLine(REFERENCE String text) RETURNS boolean {
+        FOR i = 0 UNTIL text->length() {
+            int32 c = text[i] INTO int32
+            IF ((c == 13) OR (c == 10)) OR (c == 0) THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    /// Whether code point c is an RFC 7230 tchar.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD isTokenChar(int32 c) RETURNS boolean {
+        boolean letter = ((c >= 65) AND (c <= 90)) OR ((c >= 97) AND (c <= 122))
+        boolean digit = (c >= 48) AND (c <= 57)
+        IF letter OR digit THEN { RETURN (TRUE) }
+        // The fifteen symbols, by code point: ! (33), #$%&' (35-39), *+ (42-43),
+        // -. (45-46), ^_` (94-96), | (124), ~ (126).
+        boolean low = ((c == 33) OR ((c >= 35) AND (c <= 39))) OR ((c >= 42) AND (c <= 43))
+        boolean mid = ((c >= 45) AND (c <= 46)) OR ((c >= 94) AND (c <= 96))
+        RETURN ((low OR mid) OR ((c == 124) OR (c == 126)))
     }
 }

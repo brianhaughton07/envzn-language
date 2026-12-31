@@ -94,6 +94,7 @@ from __future__ import annotations
 import dataclasses
 
 import contextlib
+import copy
 from compiler.analyze.templates import uses as template_uses
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -104,6 +105,7 @@ from compiler.common import template_names
 from compiler.common.spans import stamp_like
 from compiler.common.ast_nodes import (
     INTEGER_LITERALS,
+    restamp_nids,
     ArrayLit,
     AssertStmt,
     AssignStmt,
@@ -810,24 +812,25 @@ def _export_lambda_signatures(program, tables, expr_types=None) -> None:
     Mutates: each exported parameter's TypeRef: lambda_param_types and
              lambda_return_type (None when the return type is unresolved).
     Fails:   leaves a parameter bare `LAMBDA` when it already carries a signature,
-             is never invoked, or any inferred param type is unresolved; skips every
-             generic class.
+             is never invoked, or any inferred param type is unresolved.
     Errors:  never.
 
     A consumer module reads the signature back (`_type_lambda_arg`) to type a lambda
     literal passed across the boundary, the information that, same-module, comes from
-    the body a dependency does not export. Generic classes are skipped (monomorphic
-    first cut, I.F.v): their signature would be parametric, is served by the
-    element-type fallback in `_type_lambda_arg`, and skipping them keeps the generic
-    kernel collections' `.headers` byte-identical.
+    the body a dependency does not export. A generic class's signature is written in
+    its type parameters (`LAMBDA(T) -> T`), and the consumer replaces them with the
+    receiver's arguments.
     """
     for c in program.classes:
-        # Monomorphic first cut (I.F.v): a GENERIC class's lambda sig would be
-        # parametric (`Array[T]->map` → `LAMBDA(T) -> T`) — deferred, and already
-        # served by the element-type fallback in `_type_lambda_arg`. Skipping them
-        # also keeps the generic kernel collections' `.headers` byte-identical.
-        if getattr(c, "type_params", None):
-            continue
+        # A GENERIC class exports its signature in its own type parameters
+        # (`Array[T]->filter` is `LAMBDA(T) -> boolean`); the consumer reads it in the
+        # receiver's terms (`_lambda_sig_in_receiver_terms`). There is no element-type
+        # guess to fall back on: it could not tell `filter` from `map`.
+        #
+        # DEAD-CANDIDATE 2026-12-14 — the monomorphic first cut skipped generic
+        # classes, leaving their lambdas to the element-type fallback, which is gone:
+        #     if getattr(c, "type_params", None):
+        #         continue
         for m in getattr(c, "methods", []) or []:
             for p in getattr(m, "params", []) or []:
                 pt = getattr(p, "type", None)
@@ -860,8 +863,20 @@ def _export_lambda_signatures(program, tables, expr_types=None) -> None:
                         return getattr(t, "name", None) not in (None, "?")
 
                     if ptypes and all(_ok(t) for t in ptypes):
-                        pt.lambda_param_types = list(ptypes)
-                        pt.lambda_return_type = rtype if _ok(rtype) else None
+                        # Fresh copies, owned by the parameter: an inferred type is the
+                        # typer's object for some OTHER node, and a walk keyed on node
+                        # identity (the type-parameter scope `_validate_namespaces`
+                        # reads) would place a shared `T` in whichever scope saw it first.
+                        # Each copy takes the parameter's position (`stamp_like`): a
+                        # diagnostic on it points at the LAMBDA parameter, not `:0:0`.
+                        pt.lambda_param_types = [
+                            stamp_like(restamp_nids(copy.deepcopy(t)), pt) for t in ptypes
+                        ]
+                        pt.lambda_return_type = (
+                            stamp_like(restamp_nids(copy.deepcopy(rtype)), pt)
+                            if _ok(rtype)
+                            else None
+                        )
 
 
 # ── Statement walk (extends scope, dispatches to expression typer) ────────
@@ -2045,6 +2060,72 @@ def _declaring_class(recv_t, method, tables):
     return None
 
 
+def _published_method(declaring, method, tables):
+    """Does:    finds, in a dependency's published template, the whole method (body
+             included) that a signature-only declaration stands for.
+    When:    _type_lambda_arg, when the receiving method has no body to read.
+    Expects: declaring: the ClassDecl declaring the method. method: its MethodDecl.
+             tables: the symbol tables, carrying `published_templates`.
+    Returns: (the whole ClassDecl, the whole MethodDecl); (None, None) when the class is
+             not a published template or no method matches by name and parameter names.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    whole = (getattr(tables, "published_templates", None) or {}).get(getattr(declaring, "name", ""))
+    if whole is None or whole is declaring:
+        return None, None
+    names = [p.name for p in (getattr(method, "params", None) or ())]
+    for m in getattr(whole, "methods", None) or ():
+        if m.name == method.name and [p.name for p in (m.params or ())] == names:
+            return whole, m
+    return None, None
+
+
+def _lambda_sig_in_receiver_terms(sig, recv_t, declaring, tables):
+    """Does:    rewrites a lambda signature from the declaring class's type parameters
+             into the receiver's arguments: `LAMBDA(T) -> boolean` on an `Array[int32]`
+             is `(int32) -> boolean`.
+    When:    _type_lambda_arg, on a signature read from the receiving body or from an
+             exported `.headers` signature.
+    Expects: sig: (param TypeRefs, return TypeRef). recv_t: the receiver's TypeRef, or
+             None. declaring: the ClassDecl that declares the receiving method, or None.
+             tables: the symbol tables.
+    Returns: the rewritten (param TypeRefs, return TypeRef); `sig` itself when the
+             declaring class is not generic or the receiver cannot be walked to it.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Substitution is PER HOP up the EXTENDS chain, as `_resolve_field_type` does it: a
+    method inherited from `Array[T]` by `Child[U] EXTENDS Array[U]` is read with T bound
+    to what the receiver bound U to.
+    """
+    if recv_t is None or declaring is None or not getattr(declaring, "type_params", None):
+        return sig
+    cur_decl = tables.lookup_class(getattr(recv_t, "name", "") or "")
+    cur_recv = recv_t
+    seen: set = set()
+    while cur_decl is not None and cur_decl.name not in seen:
+        seen.add(cur_decl.name)
+        tp = list(getattr(cur_decl, "type_params", None) or [])
+        if cur_decl is declaring or cur_decl.name == declaring.name:
+            ptypes, rtype = sig
+            return (
+                [_substitute_type_params(t, cur_recv, tp) for t in ptypes],
+                _substitute_type_params(rtype, cur_recv, tp) if rtype is not None else None,
+            )
+        ref = class_parent_ref(cur_decl) if isinstance(cur_decl, ClassDecl) else None
+        if ref is None:
+            break
+        parent_t = _edge_type_in_child_terms(ref, cur_recv, tp)
+        nxt = tables.lookup_class(parent_t.name)
+        if nxt is None:
+            break
+        cur_recv, cur_decl = parent_t, nxt
+    return sig
+
+
 def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_types, recv_t=None):
     """Does:    types a lambda literal passed to a LAMBDA parameter: infers its signature,
              binds its params into the body's scope, types the body, and records the
@@ -2061,56 +2142,47 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
              `tables._lambda_hier` when the tables can carry it.
     Fails:   binds no params when no signature is found; an unmatched param binds to
              UNKNOWN_TYPE.
-    Errors:  never; it records E7027 (arity), E7028 (cross-kind return), E7030
-             (parameter never invoked) and E7032 (result fits neither the owed type
-             nor boolean) for expr_diagnostics to report.
+    Errors:  never; it records E7027 (arity), E7028 (cross-kind return), E7030 (no
+             signature to read, or one whose owed type cannot be determined) and E7032
+             (the result is not exactly the owed type) for expr_diagnostics to report.
 
-    The signature comes, in order, from the receiving method's body (with the
-    DECLARING class's fields in scope, so an instance's `map` can read `.data`); from
-    the signature a dependency exported on its parameter in `.headers` (I.F.v); and,
-    for a generic receiver whose body is absent, from the receiver's element
-    type argument, which binds every lambda param. Arity is checked against a body or
-    an exported signature, not the element fallback. E7028 is skipped under a
-    cross-module signature, whose return type is approximate; E7032 is not, since a
-    type argument read off the receiver at THIS call site is exact. E7032 accepts a
-    result that fits either the owed type or boolean, because `map` and `filter` both
-    return `Array[T]` while one owes T and the other a boolean, and only the callee's
-    body tells them apart; the one thing that lets through is a predicate returning
-    the element type, a false negative, the safe direction for a check that blocks a
-    build.
+    The signature is READ, never guessed (I.F.v), from the receiving method's body (with
+    the DECLARING class's fields in scope, so an instance's `map` can read `.data`); else
+    from the whole template a dependency publishes, for a generic dependency method,
+    whose declaration here is cut to its signature; else from the signature a dependency
+    exported on its parameter in `.headers`. Each is written in the declaring class's
+    type parameters and read in the receiver's terms. A lambda with none of the three is
+    E7030. The result must be EXACTLY the owed type: no widening; a bare literal takes
+    the owed type, as `int32 n := 0` does.
     """
     # The class that DECLARES the receiving method gives the body's fields: an
     # instance's `map` invokes `func(.data[i])`, and without `.data` in scope the
     # argument re-typed to `?` and the lambda's `x` stayed untyped (E9039 at
     # build_ir: lambdaSmoke, `nums->map(LAMBDA x: x * 2)`, flag-on). A generic
     # dependency's method has no body here and never reached this scan.
+    declaring = (
+        _declaring_class(recv_t, target_method, tables) if target_method is not None else None
+    )
     sig = (
-        _infer_lambda_sig(
-            target_method,
-            param_name,
-            tables,
-            enclosing_class=_declaring_class(recv_t, target_method, tables),
-        )
+        _infer_lambda_sig(target_method, param_name, tables, enclosing_class=declaring)
         if target_method is not None
         else None
     )
-    # Cross-module fallback (I.F.v): the receiving method's body is not
-    # in the consumer's tables — deps export signatures, not bodies — so the
-    # signature can't be scanned. V1 convention for a GENERIC receiver: bind the
-    # lambda's params to the receiver's element TYPE-ARGUMENT. The higher-order
-    # collection surface (Array[T]->map/filter/reduce, …) operates element-wise,
-    # so each lambda param is the element type. (A per-method exported lambda
-    # signature in `.headers` is the V2 generalisation for non-element shapes.)
+    # A dependency's GENERIC method arrives cut to its signature, but its module
+    # publishes the whole template, bodies included: read the body there, exactly as a
+    # same-module body is read (`Array[T]->filter` invokes `IF pred(.data[i])`).
+    if sig is None and target_method is not None and declaring is not None:
+        whole, whole_m = _published_method(declaring, target_method, tables)
+        if whole_m is not None:
+            sig = _infer_lambda_sig(whole_m, param_name, tables, enclosing_class=whole)
+    # A signature read from a dependency's `.headers` (cross_module) was inferred from
+    # that method's body where it was written, so it holds a lambda to its arity as a
+    # body here does (exported). E7028 below still skips it.
     cross_module = False
-    # A signature read from a dependency's `.headers` was inferred from that
-    # method's body where it was written, so its arity holds a literal to it as a
-    # body here does; only the element-type fallback below has no arity to hold.
     exported = False
-    # Cross-module EXPORTED signature (I.F.v): a dependency's method carries its
-    # LAMBDA param's inferred `(param types, return)` on the param's TypeRef,
-    # parsed from `.headers`. Read it so a lambda literal passed across a module
-    # boundary types even though the receiving body isn't in the consumer's tables.
-    # Precedes the generic-element fallback; serves both dep and kernel methods.
+    # Cross-module EXPORTED signature (I.F.v): a dependency's NON-generic method carries
+    # its LAMBDA param's inferred `(param types, return)` on the param's TypeRef, parsed
+    # from `.headers`. A generic one is read from its published body above.
     if sig is None and target_method is not None:
         for _p in getattr(target_method, "params", []) or []:
             if getattr(_p, "name", None) == param_name:
@@ -2121,12 +2193,21 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
                     cross_module = True
                     exported = True
                 break
-    if sig is None and recv_t is not None:
-        targs = template_uses.type_args(recv_t, tables)  # M3: an instance's element
-        if targs:
-            elem = targs[0]
-            sig = ([elem for _ in (getattr(lam, "params", []) or [])], elem)
-            cross_module = True
+    # Both sources are written in the DECLARING class's type parameters; the lambda
+    # receives and owes them as the receiver binds them (`Array[int32]`: T is int32).
+    if sig is not None:
+        sig = _lambda_sig_in_receiver_terms(sig, recv_t, declaring, tables)
+        tables.lambda_signatures[lam.nid] = (list(sig[0]), sig[1])
+    # DEAD-CANDIDATE 2026-12-14 — the element-type guess. It bound every lambda param
+    # AND the result to the receiver's first type argument, which cannot tell `filter`
+    # (owes a boolean) from `map` (owes T). Every generic class now exports its
+    # signature, so a lambda with neither a body nor an export to read is E7030:
+    #     if sig is None and recv_t is not None:
+    #         targs = template_uses.type_args(recv_t, tables)  # M3: an instance's element
+    #         if targs:
+    #             elem = targs[0]
+    #             sig = ([elem for _ in (getattr(lam, "params", []) or [])], elem)
+    #             cross_module = True
     src = getattr(getattr(outer_scope, "enclosing_class", None), "source_file", "") or ""
     line = getattr(lam, "line", 0) or 0
     lam_params = getattr(lam, "params", []) or []
@@ -2144,7 +2225,8 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
     # LambdaExpr arm types the body AND records the LambdaExpr's own `LAMBDA` type.
     type_expr(lam, body_scope, tables, expr_types)
     # E7028 — return-type mismatch (conservative cross-kind, expr-form body only;
-    # skipped under the cross-module fallback where the return type is approximate).
+    # skipped under an exported signature, as it always was). E7032 below is the
+    # exact check and covers every case E7028 does.
     if sig is not None and not cross_module and not getattr(lam, "is_block", False):
         _ptypes, rtype = sig
         body_t = type_by_nid(expr_types, getattr(lam, "body", None))
@@ -2163,21 +2245,20 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
     # lambda parameter is bare (`METHOD map(LAMBDA func)`) and the method's own
     # return type cannot settle it either, since `map` and `filter` are both
     # `RETURNS Array[T]` while one owes T and the other a boolean. `sig` carries
-    # the answer already — `_infer_lambda_sig` reads how the result is USED in
-    # the callee's body, and the element-type fallback binds it to the
-    # receiver's type ARGUMENT, so `Array[int32]->map` yields a concrete int32.
+    # the answer: `_infer_lambda_sig` reads how the result is USED in the callee's
+    # body, in the receiver's terms, so `Array[int32]->filter` owes a boolean.
     #
-    # Cross-module is NOT skipped here, unlike E7028. That guard exists because a
-    # header-derived return type is approximate; a type argument read off the
-    # receiver at THIS call site is exact, and `Array` being a dependency does
-    # not make it less so.
+    # An owed type nobody can determine (the body uses `f(x)` where nothing says
+    # what it must be, `1 + f(2)`) is not judged as anything: it is E7030.
     # The positive branch: every result this check judged was ADMITTED (strictly),
     # so the lambda's result is proven accepted. Anything skipped proves nothing.
     _results_admitted = False
     if sig is not None:
         _pt2, _rt2 = sig
         _wn = getattr(_rt2, "name", None)
-        if _wn and _wn != "?":
+        if not _wn or _wn == "?":
+            tables.lambda_findings.append((7030, src, line, lam))
+        else:
             _results_admitted = True
             _bodies = (
                 (getattr(lam, "body", None) or ()) if getattr(lam, "is_block", False) else ((lam,),)
@@ -2194,9 +2275,7 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
                 if _bt is None or getattr(_bt, "name", None) in (None, "?"):
                     _results_admitted = False
                     continue
-                from compiler.analyze.support import slot_fits
-
-                # The hierarchy is what lets `slot_fits` judge a non-primitive
+                # The hierarchy is what lets the verdict judge a non-primitive
                 # pair at all — without it a String landing in an int32 slot
                 # falls through as "cannot say". Built once and cached on
                 # `tables`; it is pure and derived, so caching changes nothing.
@@ -2209,46 +2288,21 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
                     # frozen stand-in) simply rebuilds it next time.
                     with contextlib.suppress(AttributeError):
                         tables._lambda_hier = _h
-                # THE THREE-CHECK RULE (exact -> inherited/interface ->
-                # widening) against what the receiver can accept. Two things can
-                # be accepted, and which one applies is not knowable from here:
-                # a lambda parameter is bare, and `map` and `filter` are both
-                # `RETURNS Array[T]` on the same receiver while one owes the
-                # ELEMENT type and the other a BOOLEAN. The fact that separates
-                # them lives in the callee's body, and a dependency arrives as
-                # declarations only — its bodies are empty in the consumer, so
-                # the question cannot be asked here at all.
-                #
-                # So accept either, and fire only when the produced type fits
-                # NEITHER. That is exact for every mismatch worth catching — a
-                # String, a float64, or a whole Array landing where an int32 is
-                # owed fits neither and fires. The one thing it lets through is a
-                # PREDICATE that returns the element type instead of a boolean,
-                # which is a false negative, and false negatives are the safe
-                # direction for a check that blocks a build.
-                #
                 # The algebra reads RESOLVED types;
                 # the typer resolves its two operands in the run's universe.
                 _got, _owed = _typer_resolved(_bt, tables), _typer_resolved(_rt2, tables)
-                from compiler.analyze.support import SlotVerdict, slot_verdict
-                from compiler.common.resolved_type import prim as _prim
+                from compiler.analyze.support import SlotVerdict, lambda_result_verdict
 
-                if not (
-                    slot_verdict(_got, _owed, _h, (), expr=_e) is SlotVerdict.ADMITTED
-                    or slot_verdict(_got, _prim("boolean"), _h, ()) is SlotVerdict.ADMITTED
-                ):
-                    _results_admitted = False
-                if slot_fits(_got, _owed, _h, (), expr=_e):
+                # EXACT, not assignable (I.F.v): the signature is read, never guessed,
+                # so there is one owed type, and a primitive result must BE it. An
+                # int16 where an int32 is owed is refused, though it would widen into
+                # an int32 slot anywhere else; a bare literal takes the owed type, as
+                # `int32 n := 0` does.
+                _v = lambda_result_verdict(_got, _owed, _h, expr=_e)
+                if _v is SlotVerdict.ADMITTED:
                     continue
-                # NO `expr=` on the boolean escape. Passing it lets the literal
-                # carve-out adopt `boolean`, so `RETURN (42)` where a String is
-                # owed reads as "might be a predicate" and is admitted — which
-                # silently swallowed the whole primitive-into-object axis. A
-                # literal is not a predicate; only a value that genuinely IS
-                # boolean may take this exit.
-                from compiler.common.resolved_type import prim
-
-                if slot_fits(_got, prim("boolean"), _h, ()):
+                _results_admitted = False
+                if _v is not SlotVerdict.REFUSED:
                     continue
                 tables.lambda_findings.append((7032, src, line, _e))
                 _results_admitted = False
@@ -2257,7 +2311,6 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
     # finding against this lambda, and every result admitted.
     if (
         _results_admitted
-        and not cross_module
         and sig is not None
         and len(lam_params) == len(sig[0])
         and not any(f[3] is lam for f in tables.lambda_findings)
@@ -2689,7 +2742,10 @@ def _compute_type(
                 # `clone()` returns its receiver's own type, a type parameter's too:
                 # the copy of a T is a T, not the lens
                 # Cloneable declares. Whether `clone` exists on T is the call rule's.
-                via = recv_t
+                # An OWNED T, whatever the receiver's shape: `v->clone()` on a
+                # `REFERENCE T` is a fresh copy, never the borrow (#751, which read it
+                # as a move out of a reference, E6040, and as a returned borrow).
+                via = dataclasses.replace(recv_t, is_reference=False, is_mutable_reference=False)
             rt = via or rt
         return rt
 

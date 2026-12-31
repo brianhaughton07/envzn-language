@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0711] package:path-too-long: a path is too long for the package
+  in long/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd1/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd2/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd3
+  281 bytes, past ustar's 100-byte name and 155-byte prefix
+
+  Example:    "package": { "include": ["docs/<a 200-character file name>.md"] }
+  Corrected:  shorten the name in "include", then epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)

@@ -1,0 +1,24 @@
+// diagnostics / core / src/Strict.ev — ported from smokes_archived/groupOfGroupsSmoke/Strict.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// `EXCEPT` a NESTED group. Two things have to hold for this to compile:
+///
+///   1. `Words` must be a valid EXCEPT name for `Anything` — the definition-site
+///      check (E2113) validates the carve-out against the closure, so this
+///      compiles only if the WRITTEN member `Words` survived closure. A
+///      destructive flatten to leaves deletes it and this line stops parsing as
+///      valid.
+///   2. `EXCEPT Words` must remove what `Words` MEANS, not just the four
+///      letters — `String` and `ByteBuffer` are excluded here, which is what
+///      `tests/test_group_closure.py` pins from the other side.
+TEMPLATE: GIVEN TYPE T IS Anything (EXCEPT Words):
+CLASS Strict OF T {
+    PRIVATE int32 n
+    INIT() { .n = 3 }
+    METHOD tag() RETURNS int32 { RETURN (.n) }
+}

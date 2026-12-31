@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0709] package:not-a-file: the package holds something that is not a file
+  in link/alias
+  'link/alias' is a link to a folder
+
+  Example:    epm package  (a staged lib/ entry is a link to a folder)
+  Corrected:  rm -rf dist/ && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)

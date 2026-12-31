@@ -121,7 +121,7 @@ CLASS CleanupPipeline {
             IF flagged > 0 THEN {
                 printline(("WARNING: $1 row(s) have a single-initial first_name — review by hand:")->format(flagged))
                 // Masked-read display. `FOR row IN t` mis-lowers when `t` is a
-                // REFERENCE DataFrame param (envzn-internals #143), so walk by index.
+                // REFERENCE DataFrame param, so walk by index.
                 int64 n := col->length()
                 int64 ri = 0
                 WHILE ri < n DO {

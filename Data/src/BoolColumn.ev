@@ -5,24 +5,34 @@
 // SPDX-License-Identifier: MIT
 //
 // Storage is `mda::Column[uint8]` holding 0/1 with the Arrow-style validity mask
-// carrying the nulls (Step-1.5 decision S1: one byte per cell, not a bit — the
+// carrying the nulls (one byte per cell, not a bit — the
 // `mda::Column` template already owns the null model, and a bool column is never
 // the memory bottleneck of a frame). A cell reads as `boolean`; a null cell has
 // no value and `get` on it is a contract violation, exactly as NumberColumn.
 //
-// ROUND-TRIP FIDELITY (§7.5): a column read from CSV keeps its `sourceText`
+// ROUND-TRIP FIDELITY: a column read from CSV keeps its `sourceText`
 // (`True`, `FALSE`, `true` stay as written); a column DERIVED by any transform
 // (`fillNull`, `filterRows`, `withName`) has no source text and serializes
 // canonically as `true` / `false`.
 MODULE Data
 
+/// A named column of booleans with nulls, optionally carrying each cell's
+/// original CSV text for a byte-exact round trip.
 CLASS BoolColumn IMPLEMENTS IColumn {
+    // The column's name.
     PRIVATE String colName
+    // The cells as 0/1, with the mask carrying the nulls.
     PRIVATE mda::Column[uint8] bits         // 0 = FALSE, 1 = TRUE; mask carries the nulls
-    PRIVATE mda::TextColumn sourceText      // EMPTY unless CSV-loaded (§7.5 fidelity)
+    // Each cell's original CSV text, or EMPTY for a derived column.
+    PRIVATE mda::TextColumn sourceText      // EMPTY unless CSV-loaded (round-trip fidelity)
 
-    /// Adopt a 0/1 backing. `src` is the original CSV text for byte-exact
-    /// round-trip, or EMPTY for a derived column.
+    /// Adopts a 0/1 backing and, optionally, its original CSV text.
+    ///
+    /// `src` is the original CSV text for byte-exact round-trip, or EMPTY for a
+    /// derived column.
+    ///
+    /// Expects: src, when present, has one row per cell of backing.
+    /// Fails:   never.
     INIT(REFERENCE String columnName, mda::Column[uint8] backing, mda::TextColumn src) {
         .colName := DUPLICATE columnName
         .bits := backing
@@ -30,60 +40,78 @@ CLASS BoolColumn IMPLEMENTS IColumn {
     }
 
     // ── IColumn ──────────────────────────────────────────────────────────
+
+    /// The number of cells.
+    ///
+    /// Fails:   never.
     METHOD length() RETURNS int64 {
         RETURN (.bits->length())
     }
 
+    /// A copy of the column's name.
+    ///
+    /// Fails:   never.
     METHOD name() RETURNS String {
         RETURN (DUPLICATE .colName)
     }
 
+    /// Whether cell i is null.
+    ///
+    /// Fails:   ASSERT! aborts when i is outside 0 ..< length().
     METHOD isNull(int64 i) RETURNS boolean {
         RETURN (.bits->isNull(i))
     }
 
+    /// The number of null cells.
+    ///
+    /// Fails:   never.
     METHOD nullCount() RETURNS int64 {
         RETURN (.bits->nullCount())
     }
 
+    /// Whether cell i is null.
+    ///
     /// A boolean is never blank: null is the only absence.
+    ///
+    /// Fails:   ASSERT! aborts when i is outside 0 ..< length().
     METHOD isNullOrBlank(int64 i) RETURNS boolean {
         RETURN (.bits->isNull(i))
     }
 
+    /// A fresh copy under newName, cells, nulls and source text verbatim.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD withName(REFERENCE String newName) RETURNS IColumn {
         RETURN (rebuildAs(newName, allRows()))
     }
 
+    /// A fresh copy keeping only the rows where keep[i] is TRUE, source text included.
+    ///
+    /// Expects: keep.length == length().
+    /// Cost:    O(n).
+    /// Fails:   PANIC IndexOutOfBoundsError when keep.length is not length().
     METHOD filterRows(REFERENCE boolean[] keep) RETURNS IColumn {
         String nm := DUPLICATE .colName
-        RETURN (rebuildAs(nm, rowsFromKeep(keep)))
+        RETURN (rebuildAs(nm, RowSelection.keptRows(keep, length())))
     }
 
-    /// A fresh owned copy whose cell `j` is source cell `rows[j]`; a `-1` row is a
-    /// null cell. Repeats and reorders are allowed — the gather seam every join,
-    /// sort and group-first rides.
+    /// A fresh owned copy whose cell `j` is source cell `rows[j]`.
+    ///
+    /// A `-1` row is a null cell. Repeats and reorders are allowed — the gather seam
+    /// every join, sort and group-first rides.
+    ///
+    /// Cost:    O(m), m = rows.length, plus the source-text bytes copied.
+    /// Fails:   ASSERT! aborts when a row is at or past length().
     METHOD gatherRows(REFERENCE int64[] rows) RETURNS IColumn {
         String nm := DUPLICATE .colName
         RETURN (rebuildAs(nm, rows))
     }
 
-    /// The row list a `keep` mask denotes — every index whose flag is TRUE, in order.
-    PRIVATE METHOD rowsFromKeep(REFERENCE boolean[] keep) RETURNS int64[] {
-        int64[] rows := CREATE(keep.length)
-        int64 n = keep.length
-        int64 i = 0
-        WHILE i < n DO {
-            boolean take = keep[i]
-            IF take THEN {
-                rows[rows.length] = i
-            }
-            i = i + 1
-        }
-        RETURN (rows)
-    }
-
-    /// Every row, in order.
+    /// Every row index, in order.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     PRIVATE METHOD allRows() RETURNS int64[] {
         int64[] rows := CREATE(length())
         int64 n = length()
@@ -97,18 +125,30 @@ CLASS BoolColumn IMPLEMENTS IColumn {
 
     // ── value access ─────────────────────────────────────────────────────
 
-    /// The cell as a boolean. Null cells have no value — check `isNull` first.
+    /// The cell as a boolean.
+    ///
+    /// Null cells have no value — check `isNull` first.
+    ///
+    /// Expects: cell i is present; a null cell reads FALSE.
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< length().
     METHOD get(int64 i) RETURNS boolean {
         REFERENCE uint8 v =@ .bits[i]
         uint8 raw = DUPLICATE v
         RETURN (raw != 0)
     }
 
+    /// Whether the column carries its original CSV text (TRUE only when CSV-loaded).
+    ///
+    /// Fails:   never.
     METHOD hasSourceText() RETURNS boolean {
         RETURN (.sourceText IS VALID)
     }
 
-    /// The cell's original CSV text (`True`, `FALSE`, …). Contract: `hasSourceText()`.
+    /// The cell's original CSV text (`True`, `FALSE`, …).
+    ///
+    /// Expects: hasSourceText().
+    /// Fails:   ASSERT! aborts when the column has no source text or i is outside
+    ///          0 ..< length().
     METHOD sourceTextAt(int64 i) RETURNS String {
         ASSERT!(.sourceText IS VALID) => "BoolColumn.sourceTextAt: column has no source text (derived)"
         RETURN (.sourceText->get(i))
@@ -117,6 +157,9 @@ CLASS BoolColumn IMPLEMENTS IColumn {
     // ── reductions ───────────────────────────────────────────────────────
 
     /// How many present cells are TRUE.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD trueCount() RETURNS int64 {
         int64 n = length()
         int64 c = 0
@@ -133,14 +176,21 @@ CLASS BoolColumn IMPLEMENTS IColumn {
     }
 
     /// How many present cells are FALSE.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD falseCount() RETURNS int64 {
         RETURN ((length() - nullCount()) - trueCount())
     }
 
     // ── transforms ───────────────────────────────────────────────────────
 
-    /// A copy with every null replaced by `v`. Derived: no source text, so the
-    /// filled cells (and the rest) write canonically.
+    /// A copy with every null replaced by `v`.
+    ///
+    /// Derived: no source text, so the filled cells (and the rest) write canonically.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD fillNull(boolean v) RETURNS BoolColumn {
         uint8 fill = 0
         IF v THEN {
@@ -153,8 +203,12 @@ CLASS BoolColumn IMPLEMENTS IColumn {
         RETURN (col)
     }
 
-    // ── rebuild helpers (the §7.6 structural-transform contract) ────────
+    // ── rebuild helpers (the structural-transform contract) ────────────
 
+    /// The 0/1 backing gathered by rows; a -1 row or a null source cell is null.
+    ///
+    /// Cost:    O(m), m = rows.length.
+    /// Fails:   ASSERT! aborts when a row is at or past length().
     PRIVATE METHOD rebuildBits(REFERENCE int64[] rows) RETURNS mda::Column[uint8] {
         uint8[] vals := CREATE(rows.length)
         boolean[] present := CREATE(rows.length)
@@ -178,6 +232,12 @@ CLASS BoolColumn IMPLEMENTS IColumn {
         RETURN (out)
     }
 
+    /// The source text gathered by rows; a -1 row or a null source cell is null.
+    ///
+    /// Expects: the column has source text.
+    /// Cost:    O(m + bytes copied), m = rows.length.
+    /// Fails:   UNREACHABLE! when the column has no source text; ASSERT! aborts when
+    ///          a row is at or past length().
     PRIVATE METHOD rebuildSource(REFERENCE int64[] rows) RETURNS mda::TextColumn {
         IF .sourceText IS VALID THEN {
             REFERENCE int64[] offs =@ .sourceText->offsets()
@@ -213,7 +273,10 @@ CLASS BoolColumn IMPLEMENTS IColumn {
         UNREACHABLE! => "BoolColumn.rebuildSource: no source text present"
     }
 
-    /// Bit-pack a per-row presence list into an Arrow validity mask (LSB first).
+    /// Bit-packs a per-row presence list into an Arrow validity mask (LSB first).
+    ///
+    /// Cost:    O(n), n = present.length.
+    /// Fails:   never.
     PRIVATE METHOD packMask(REFERENCE boolean[] present) RETURNS uint8[] {
         int64 kept = present.length
         uint8[] mask
@@ -237,6 +300,11 @@ CLASS BoolColumn IMPLEMENTS IColumn {
         RETURN (mask)
     }
 
+    /// A new column named newName from the cells at rows.
+    ///
+    /// It carries source text when this column has it.
+    ///
+    /// Fails:   ASSERT! aborts when a row is at or past length().
     PRIVATE METHOD rebuildAs(REFERENCE String newName, REFERENCE int64[] rows) RETURNS BoolColumn {
         mda::Column[uint8] backing := rebuildBits(rows)
         IF .sourceText IS VALID THEN {
@@ -251,6 +319,11 @@ CLASS BoolColumn IMPLEMENTS IColumn {
     // ── concat seam ──────────────────────────────────────────────────────
 
     /// This column's rows followed by `other`'s — the `DataFrame.concat` seam.
+    ///
+    /// The result keeps source text only when both sides have it.
+    ///
+    /// Cost:    O(n + m).
+    /// Fails:   PANIC DataError when otherCol is not a BoolColumn.
     METHOD appendColumn(REFERENCE IColumn otherCol) RETURNS BoolColumn {
         WHEN otherCol IS BoolColumn {
             int64 n = length()
@@ -292,8 +365,12 @@ CLASS BoolColumn IMPLEMENTS IColumn {
         }
     }
 
-    /// Both sides' source text concatenated when BOTH carry it (§7.5 fidelity
-    /// survives a concat of two loaded columns); EMPTY otherwise.
+    /// Both sides' source text concatenated, or EMPTY unless both carry it.
+    ///
+    /// Round-trip fidelity survives a concat of two loaded columns.
+    ///
+    /// Cost:    O(n + m), plus the text copied.
+    /// Fails:   PANIC DataError when otherCol is not a BoolColumn.
     PRIVATE METHOD mergeSource(REFERENCE IColumn otherCol) RETURNS mda::TextColumn {
         WHEN otherCol IS BoolColumn {
             mda::TextColumn none = EMPTY
@@ -339,8 +416,14 @@ CLASS BoolColumn IMPLEMENTS IColumn {
         }
     }
 
-    /// An mda text store from per-row strings + presence: a null row is a
-    /// zero-length slice with its validity bit clear.
+    /// An mda text store from per-row strings plus presence.
+    ///
+    /// A null row is a zero-length slice with its validity bit clear.
+    ///
+    /// Expects: present.length == vals.length.
+    /// Cost:    O(total bytes).
+    /// Fails:   PANIC IndexOutOfBoundsError when present is shorter than vals; ASSERT!
+    ///          aborts when present is longer by enough to change the mask size.
     PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
         int64 n = vals.length
         int64[] offsets
@@ -367,9 +450,13 @@ CLASS BoolColumn IMPLEMENTS IColumn {
         RETURN (store)
     }
 
-    // ── ordering seam (Step-2 B-4) ───────────────────────────────────────
+    // ── ordering seam ─────────────────────────────────────────────────────
 
-    /// Order cell `a` against cell `b`, FALSE before TRUE. Contract: both present.
+    /// Orders cell `a` against cell `b`, FALSE before TRUE.
+    ///
+    /// Expects: cells a and b are present.
+    /// Returns: -1 when a sorts before b, 0 when equal, 1 when after.
+    /// Fails:   PANIC IndexOutOfBoundsError when a or b is outside 0 ..< length().
     METHOD compareRows(int64 a, int64 b) RETURNS int32 {
         int32 x = 0
         IF get(a) THEN {

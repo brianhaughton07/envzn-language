@@ -1,0 +1,14 @@
+// diagnostics / core / src/TightCrate.ev — ported from smokes_archived/assignmentRecoverySmoke/TightCrate.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE:
+FINAL CLASS TightCrate[T] EXTENDS Crate[T] {
+    INIT() {
+        .count = 3
+    }
+}

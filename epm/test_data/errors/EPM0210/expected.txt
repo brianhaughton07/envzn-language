@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0210] manifest:include-symlink: a package.include path is a symbolic link
+  in inclink/inclink.json, "package", "include"
+  'NOTES.md'
+
+  Example:    "package": { "include": ["docs/guide.md"] }  (guide.md is a link)
+  Corrected:  cp docs/guide.md docs/guide.tmp && mv docs/guide.tmp docs/guide.md
+  See: docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block

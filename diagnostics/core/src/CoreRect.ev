@@ -1,0 +1,19 @@
+// diagnostics / core / src/CoreRect.ev — a second CoreShape.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreRect IMPLEMENTS CoreShape {
+    int32 w
+    int32 h
+
+    INIT(int32 w, int32 h) {
+        .w = w
+        .h = h
+    }
+
+    METHOD area() RETURNS int32 { RETURN (.w * .h) }
+}

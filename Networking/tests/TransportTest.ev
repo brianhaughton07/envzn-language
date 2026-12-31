@@ -38,6 +38,10 @@ CLASS TransportTest {
         testTlsCappedAt12NegotiatesTls12(r)
         testTlsBelowTheFloorIsRefused(r)
         testWrongHostnameIsRefused(r)
+        testAnIpTheVerifierCannotReadIsRefused(r)
+        testANearIpIsANameAndFailsByName(r)
+        testAnEmptyHostIsRefused(r)
+        testAServerNameTooLongForSniIsRefused(r)
         testUntrustedServerIsRefused(r)
         testUnloadedContextRefusesEveryOperation(r)
         testPendingBytesAreSeenAfterAPartialRead(r)
@@ -246,6 +250,68 @@ CLASS TransportTest {
         r->expectBool("and the refusal names verification", got->contains("verif"), TRUE)
     }
 
+    // "1.2.3.04" is four octets, each 0 to 255, so isIpLiteral reads it as an
+    // IP; OpenSSL refuses the leading zero, so the IP the certificate must
+    // carry cannot be set. The client must refuse before the handshake
+    // rather than accept any certificate the test CA signed. ("1." no longer
+    // reaches here: it is a name, see testANearIpIsANameAndFailsByName.)
+    METHOD testAnIpTheVerifierCannotReadIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got = ""
+        IF tlsClient("") THEN {
+            TlsContext ctx := $RETURNED
+            WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+            IF startServer(pool, tlsServer(), FALSE) THEN {
+                int32 port := $RETURNED
+                got := versionOver(port, ctx, "1.2.3.04")
+            }
+            ELSE { got := $ERR_MESSAGE }
+            pool->awaitIdle()
+            pool->shutdown()
+        }
+        ELSE { got := $ERR_MESSAGE }
+        r->expectBool(("an IP OpenSSL cannot read is refused ($1)")->format(got), got->startsWith("refused:"), TRUE)
+        r->expectBool("and the refusal names the expected IP address", got->contains("could not set the expected IP address"), TRUE)
+    }
+
+    // "1." is not four octets, so it is a host NAME: it is pinned as a name
+    // (and would be sent as SNI), and the handshake fails verification
+    // against the test certificate, which names localhost and 127.0.0.1.
+    METHOD testANearIpIsANameAndFailsByName(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got = ""
+        IF tlsClient("") THEN {
+            TlsContext ctx := $RETURNED
+            WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+            IF startServer(pool, tlsServer(), FALSE) THEN {
+                int32 port := $RETURNED
+                got := versionOver(port, ctx, "1.")
+            }
+            ELSE { got := $ERR_MESSAGE }
+            pool->awaitIdle()
+            pool->shutdown()
+        }
+        ELSE { got := $ERR_MESSAGE }
+        r->expectBool(("the host 1. is refused ($1)")->format(got), got->startsWith("refused:"), TRUE)
+        r->expectBool("by verification, not as an unreadable IP", got->contains("verif"), TRUE)
+    }
+
+    // An empty host would pin nothing, so any trusted certificate would pass.
+    METHOD testAnEmptyHostIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got = ""
+        IF tlsClient("") THEN {
+            TlsContext ctx := $RETURNED
+            WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+            IF startServer(pool, tlsServer(), FALSE) THEN {
+                int32 port := $RETURNED
+                got := versionOver(port, ctx, "")
+            }
+            ELSE { got := $ERR_MESSAGE }
+            pool->awaitIdle()
+            pool->shutdown()
+        }
+        ELSE { got := $ERR_MESSAGE }
+        r->expectBool(("a client with no host name is refused ($1)")->format(got), got->contains("needs the server's host name"), TRUE)
+    }
+
     // loadClient trusts the system store, which does not hold the test CA.
     METHOD testUntrustedServerIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
         TlsContext ctx := CREATE TlsContext()
@@ -417,5 +483,27 @@ CLASS TransportTest {
             RETURN (piece->size())
         }
         RETURN (0)
+    }
+
+    // gh #671: the SNI call's result was discarded. OpenSSL refuses a server
+    // name over 255 bytes; the client must stop there, naming SNI, rather
+    // than hand-shake without it and fail later on verification.
+    METHOD testAServerNameTooLongForSniIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        DynamicString name := CREATE()
+        FOR i = 0 UNTIL 256 { name->append('a') }
+        String got = ""
+        IF tlsClient("") THEN {
+            TlsContext ctx := $RETURNED
+            WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+            IF startServer(pool, tlsServer(), FALSE) THEN {
+                int32 port := $RETURNED
+                got := versionOver(port, ctx, name->toString())
+            }
+            ELSE { got := $ERR_MESSAGE }
+            pool->awaitIdle()
+            pool->shutdown()
+        }
+        ELSE { got := $ERR_MESSAGE }
+        r->expectBool(("a 256-byte server name is refused at SNI ($1)")->format(got), got->contains("could not set the server name (SNI)"), TRUE)
     }
 }

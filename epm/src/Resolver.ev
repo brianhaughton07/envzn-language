@@ -1,4 +1,4 @@
-// Resolver.ev
+// Resolver.ev — finds each dependency on disk and resolves a module's transitive graph.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,40 +6,85 @@
 
 MODULE epm
 
+/// Resolves dependency references to folders on disk, local-first and without
+/// fetching, and walks a manifest's transitive graph into a flat build order.
 CLASS Resolver {
+    // The project root.
     String baseDir       // project root (normally ".")
+    // The package cache folder.
     String cacheDir      // where remote packages land after fetch (global or local)
+    // The flat graph resolveGraph produced.
     INTERNAL ResolvedDep[] graphNodes   // resolveGraph output: the flat graph (one node per name)
-    INTERNAL String lastError           // resolveGraph diagnostic on FAILURE (conflict/cycle/unresolved)
+    // The concrete version of the last validated candidate.
     INTERNAL String matchedVersion      // concrete version of the last validated candidate (vs the range)
+    // The tag of the cache folder of the last cache hit.
+    INTERNAL String matchedCacheTag     // the tag of the cache folder the last cache hit came from
+    // The project's epm.lock.
+    INTERNAL LockFile lock              // <baseDir>/epm.lock: the tag each remote dependency is pinned to
+    // Whether epm.lock could not be read, and why (lockWhy).
+    INTERNAL boolean lockBad
+    // Why epm.lock could not be read; empty when it was (or is absent).
+    INTERNAL JsonFileError lockWhy
+    // Whether the last resolve() met a candidate whose manifest is not well-formed JSON.
+    INTERNAL boolean sawBadManifest
+    // That manifest's error (EPM0201, or EPM0206 when it cannot be read).
+    INTERNAL EpmError badManifest
 
+    /// Creates a resolver over a project root and a package cache folder.
+    ///
+    /// It also reads `<baseDir>/epm.lock` (none is an empty lock) for the tags
+    /// the cache lookup is pinned to.
+    ///
+    /// Cost:    one read and parse of epm.lock.
+    /// Fails:   never; an unreadable epm.lock is kept in .lockWhy and
+    ///          reported by resolveGraph (EPM0205, or EPM0206).
     INIT(REFERENCE String baseDir, REFERENCE String cacheDir) {
         .baseDir := DUPLICATE baseDir
         .cacheDir := DUPLICATE cacheDir
-        .lastError = ""
         .matchedVersion = ""
+        .matchedCacheTag = ""
+        .sawBadManifest = FALSE
+        .badManifest := CREATE EpmError("", "", "", "")
+        .lock := CREATE()
+        // INIT cannot fail: a malformed epm.lock is kept and reported by resolveGraph.
+        .lockBad = FALSE
+        .lockWhy := CREATE JsonFileError()
+        IF .lock->read(joinPath(baseDir, "epm.lock"), .lockWhy) IS FAILURE THEN { .lockBad = TRUE }
     }
 
-    // Resolve one PackageRef. Local-only (Phase 4) — does not fetch remotes.
-    // Returns ResolvedDep with found=FALSE and source="not_found" if nothing matched.
-    //
-    // `anchorDir` is the folder of the manifest that DECLARED this ref, and it is
-    // what a declared `path` resolves against. For the root module's own deps it
-    // IS `baseDir`, so direct dependencies resolve exactly as before; for a
-    // dependency's own deps it is that dependency's folder.
-    //
-    // It used to be `baseDir` for every ref at every depth. That is correct only
-    // while packages are siblings — `Data` declares `../mda`, and from a sibling
-    // consumer `../mda` happens to name the same directory. One level down it does
-    // not: resolving `Data`'s `../mda` from `Data/tests` asks for `Data/mda`, and
-    // the repo's own `Data/tests`, `mlearn/tests`, `quant/tests` and `stats/tests`
-    // could not be resolved at all. A path in a manifest means "relative to me" —
-    // which is what the compiler has always done (`_resolve_dep_path`, compiler/driver/dependencies.py).
-    //
-    // Only the declared-path branch moves. The four candidate searches below stay
-    // on `baseDir`/`cacheDir`: those are PROJECT roots, not manifest-relative, and
-    // repointing them would change path-less resolution — a separate decision.
+    /// Resolves one PackageRef on disk; it does not fetch remotes.
+    ///
+    /// `anchorDir` is the folder of the manifest that DECLARED this ref, and it is
+    /// what a declared `path` resolves against. For the root module's own deps it
+    /// IS `baseDir`, so direct dependencies resolve exactly as before; for a
+    /// dependency's own deps it is that dependency's folder.
+    ///
+    /// It used to be `baseDir` for every ref at every depth. That is correct only
+    /// while packages are siblings — `Data` declares `../mda`, and from a sibling
+    /// consumer `../mda` happens to name the same directory. One level down it does
+    /// not: resolving `Data`'s `../mda` from `Data/tests` asks for `Data/mda`, and
+    /// the repo's own `Data/tests`, `mlearn/tests`, `quant/tests` and `stats/tests`
+    /// could not be resolved at all. A path in a manifest means "relative to me" —
+    /// which is what the compiler has always done (`_resolve_dep_path`, compiler/driver/dependencies.py).
+    ///
+    /// Only the declared-path branch moves. The four candidate searches below stay
+    /// on `baseDir`/`cacheDir`: those are PROJECT roots, not manifest-relative, and
+    /// repointing them would change path-less resolution — a separate decision.
+    /// Both branches fall back to ENVZN_ROOT (fromEnvznRoot).
+    ///
+    /// The cache is searched by the concrete tag a fetch installed under
+    /// (`<cacheDir>/<name>@<tag>`, see cacheTagFor), never by the range.
+    ///
+    /// Returns: the resolved node, pinned to the candidate's concrete version; or
+    ///          found=FALSE and source="not_found" if nothing matched. On a
+    ///          cache hit `.matchedCacheTag` holds the folder's tag. When a
+    ///          candidate's manifest was not well-formed JSON, `.sawBadManifest`
+    ///          is TRUE and `.badManifest` says which (the first one met).
+    /// Cost:    at most six candidate checks, each a manifest read and parse,
+    ///          plus one listing of cacheDir when epm.lock pins no tag.
+    /// Fails:   never.
     MODIFY METHOD resolve(REFERENCE PackageRef ref, REFERENCE String anchorDir) RETURNS (ResolvedDep result) {
+        .sawBadManifest = FALSE
         // Manifest-declared local path: the path IS the answer. On a match,
         // `.matchedVersion` holds the candidate's concrete version (vs ref.version
         // which is the range) — that is what the resolved node / lockfile pins.
@@ -53,7 +98,7 @@ CLASS Resolver {
             RETURN (result)
         }
 
-        // Remote ref — 4-step local-first search before Phase 5 would fetch.
+        // Remote ref — 4-step local-first search; nothing is fetched here.
         String c1 := joinPath(.baseDir, ref.name)
         IF validateCandidate(c1, ref.name, ref.version) THEN {
             result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c1, "local", TRUE)
@@ -69,22 +114,60 @@ CLASS Resolver {
             result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c3, "bin", TRUE)
             RETURN (result)
         }
-        String c4 := joinPath(.cacheDir, ("$1@$2")->format(ref.name, ref.version))
-        IF validateCandidate(c4, ref.name, ref.version) THEN {
-            result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c4, "cache", TRUE)
-            RETURN (result)
+        String tag := cacheTagFor(ref)
+        IF tag->length() > 0 THEN {
+            String c4 := PackageCache.folderFor(.cacheDir, ref.name, tag)
+            IF validateCandidate(c4, ref.name, ref.version) THEN {
+                .matchedCacheTag := tag->clone()
+                result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c4, "cache", TRUE)
+                RETURN (result)
+            }
         }
 
         result := fromEnvznRoot(ref)
         RETURN (result)
     }
 
-    // ENVZN_ROOT — THE LAST RESORT (Brian, 2026-09-27). An ABSOLUTE path to an
-    // Envzn tree, read only after every relative lookup above has failed. Two
-    // places under it: the module's own folder (`<root>/<name>/<name>.json`), then
-    // the flat staged interface in `<root>/lib/` (`<root>/lib/<name>.json`, the
-    // layout `make install` and epm staging write). A relative value is ignored:
-    // a fallback that depends on where epm was started is not a fallback.
+    /// The tag whose cache folder, `<cacheDir>/<name>@<tag>`, is the cache
+    /// candidate for ref.
+    ///
+    /// When epm.lock pins the dependency to a fetched tag (a `git` entry), that
+    /// tag and no other, so a build uses what the lock records; a pinned tag
+    /// that no longer satisfies the range then finds nothing, and `epm install`
+    /// resolves afresh. With no pin, the highest cached tag that satisfies the
+    /// range, by Semver.selectHighest (a leading "v" is accepted; a tag that is
+    /// not a version is skipped).
+    ///
+    /// Returns: the tag, or "" when nothing is pinned and no cached tag fits.
+    /// Cost:    O(n) in the lock's entries, plus one listing of cacheDir when
+    ///          nothing is pinned.
+    /// Fails:   never.
+    METHOD cacheTagFor(REFERENCE PackageRef ref) RETURNS (String tag) {
+        tag = ""
+        LockEntry pinned = .lock->findByName(ref.name)
+        IF (pinned.name->length() > 0) AND (pinned.source->equals("git")) THEN {
+            tag := pinned.version->clone()
+            RETURN (tag)
+        }
+        String[] cached := PackageCache.cachedTags(.cacheDir, ref.name)
+        Semver sv := CREATE()
+        IF sv->selectHighest(cached, ref.version) THEN {
+            tag := $RETURNED
+        }
+        RETURN (tag)
+    }
+
+    /// The ENVZN_ROOT directory: the last resort of every lookup.
+    ///
+    /// An ABSOLUTE path to an Envzn tree, read only after every relative lookup
+    /// above has failed. Two places under it: the module's own folder
+    /// (`<root>/<name>/<name>.json`), then the flat staged interface in
+    /// `<root>/lib/` (`<root>/lib/<name>.json`, the layout `make install` and
+    /// epm staging write). A relative value is ignored: a fallback that depends
+    /// on where epm was started is not a fallback.
+    ///
+    /// Returns: the variable's value when it is set and absolute, else "".
+    /// Fails:   never.
     METHOD envznRoot() RETURNS (String root) {
         root = ""
         IF (System->getenv("ENVZN_ROOT")) THEN {
@@ -98,6 +181,10 @@ CLASS Resolver {
         RETURN (root)
     }
 
+    /// Tries the two ENVZN_ROOT places for ref, in order.
+    ///
+    /// Returns: the resolved node, or found=FALSE and source="not_found".
+    /// Fails:   never.
     MODIFY METHOD fromEnvznRoot(REFERENCE PackageRef ref) RETURNS (ResolvedDep result) {
         String root := envznRoot()
         IF root->length() > 0 THEN {
@@ -116,8 +203,13 @@ CLASS Resolver {
         RETURN (result)
     }
 
-    // Build the list of paths the resolver tried (for actionable error messages
-    // when resolve() returns not_found). Mirrors the order inside resolve().
+    /// The list of paths the resolver tried for one dependency.
+    ///
+    /// It serves actionable error messages when resolve() returns not_found.
+    ///
+    /// Mirrors the order inside resolve().
+    ///
+    /// Fails:   never.
     METHOD triedPathsFor(REFERENCE PackageRef ref, REFERENCE String anchorDir) RETURNS (String[] result) {
         IF NOT ref.path->equals("") THEN {
             result[result.length] := joinPath(anchorDir, ref.path)
@@ -126,7 +218,13 @@ CLASS Resolver {
             result[result.length] := joinPath(.baseDir, ref.name)
             result[result.length] := joinPath(joinPath(.baseDir, "lib"), ref.name)
             result[result.length] := joinPath(joinPath(.baseDir, "bin"), ref.name)
-            result[result.length] := joinPath(.cacheDir, ("$1@$2")->format(ref.name, ref.version))
+            String tag := cacheTagFor(ref)
+            IF tag->length() > 0 THEN {
+                result[result.length] := PackageCache.folderFor(.cacheDir, ref.name, tag)
+            }
+            ELSE {
+                result[result.length] := ("$1 (no cached tag satisfies '$2')")->format(PackageCache.folderFor(.cacheDir, ref.name, "*"), ref.version)
+            }
         }
         String root := envznRoot()
         IF root->length() > 0 THEN {
@@ -139,13 +237,81 @@ CLASS Resolver {
         RETURN (result)
     }
 
-    // Simple path join: "a" + "/" + "b", stripping a trailing slash on `a` if any.
-    //
-    // An ABSOLUTE `b` is already the answer and is returned untouched. Joining it
-    // produced `./​/Users/...`, which resolves to nothing, so a manifest written
-    // with an absolute `"path"` failed with "NOT FOUND (no gitUrl; tried local
-    // paths)" while the identical manifest with a relative path worked. Every
-    // in-repo module uses the relative form, which is why this went unnoticed.
+    /// The error for a dependency that resolved to nothing (EPM0301), or, when a
+    /// candidate folder held its manifest but that manifest is not well-formed JSON,
+    /// that manifest's error (EPM0201) — the reason it was passed over.
+    ///
+    /// `declaredIn` is the manifest that lists the dependency, as an error names it.
+    /// The detail names every place looked in; the suggestion is the closest name
+    /// among the module folders in anchorDir and the packages in the cache.
+    ///
+    /// Expects: resolve(ref, anchorDir) has just returned found=FALSE.
+    /// Cost:    triedPathsFor, plus one listing each of anchorDir and cacheDir.
+    /// Fails:   never.
+    METHOD notFound(REFERENCE PackageRef ref, REFERENCE String anchorDir, REFERENCE String declaredIn) RETURNS EpmError {
+        IF .sawBadManifest THEN { RETURN (DUPLICATE .badManifest) }
+        String[] tried = triedPathsFor(ref, anchorDir)
+        DynamicString places := CREATE DynamicString()
+        FOR i = 0 UNTIL tried.length {
+            IF i > 0 THEN { $? := places->append(", ") }
+            $? := places->append(ErrorReport.shownPath(tried[i]))
+        }
+        String version := DUPLICATE ref.version
+        IF version->isEmpty() THEN { version := "any" }
+        String detail := ("'$1' (version $2) — looked in $3")->format(ref.name, version, places->toString())
+        String location := ("in $1, \"dependencies\"")->format(declaredIn)
+        RETURN (ErrorReport.newError("EPM0301", location, detail, closestPackage(ref.name, anchorDir)))
+    }
+
+    /// The name closest to `name` among the module folders in `folder` and the
+    /// packages in the cache, or "" (the kernel's TextMatch.closest: at most two
+    /// edits, none on a tie). `name` itself is never suggested.
+    ///
+    /// Cost:    one listing each of folder and cacheDir, and one manifest scan per
+    ///          folder in `folder`.
+    /// Fails:   never; a folder that cannot be listed adds nothing.
+    METHOD closestPackage(REFERENCE String name, REFERENCE String folder) RETURNS String {
+        String[] names
+        Path here := CREATE Path(folder)
+        IF here->listFiles() THEN {
+            Array[Path] entries := $RETURNED
+            FOR i = 0 UNTIL entries->size() {
+                REFERENCE Path entry =@ entries[i]
+                IF NOT entry->isDirectory() THEN { CONTINUE }
+                String base := entry->basename()
+                IF base->equals(name) THEN { CONTINUE }
+                Manifest m := CREATE()
+                IF m->findManifestPath(entry->toString())->length() > 0 THEN { names[names.length] := base }
+            }
+        }
+        Path cache := CREATE Path(.cacheDir)
+        IF NOT cache->isDirectory() THEN { RETURN (TextMatch.closest(name, names)) }
+        IF cache->listFiles() THEN {
+            Array[Path] cached := $RETURNED
+            FOR i = 0 UNTIL cached->size() {
+                REFERENCE Path entry =@ cached[i]
+                IF NOT entry->isDirectory() THEN { CONTINUE }
+                String base := entry->basename()
+                IF base->find("@") THEN {
+                    int64 at = $RETURNED
+                    String package := base->substring(0, at)
+                    IF NOT package->equals(name) THEN { names[names.length] := package }
+                }
+            }
+        }
+        RETURN (TextMatch.closest(name, names))
+    }
+
+    /// Simple path join: "a" + "/" + "b", stripping a trailing slash on `a` if any.
+    ///
+    /// An ABSOLUTE `b` is already the answer and is returned untouched. Joining it
+    /// produced `./​/Users/...`, which resolves to nothing, so a manifest written
+    /// with an absolute `"path"` failed with "NOT FOUND (no gitUrl; tried local
+    /// paths)" while the identical manifest with a relative path worked. Every
+    /// in-repo module uses the relative form, which is why this went unnoticed.
+    /// An empty `a` returns `b`.
+    ///
+    /// Fails:   never.
     METHOD joinPath(REFERENCE String a, REFERENCE String b) RETURNS (String result) {
         IF a->length() == 0 THEN {
             result := b->clone()
@@ -170,36 +336,70 @@ CLASS Resolver {
         RETURN (result)
     }
 
-    // ── Transitive graph resolution (Phase 3) ─────────────────────────────────
+    // ── Transitive graph resolution ───────────────────────────────────────────
 
-    // Resolve the full transitive dependency graph from a root manifest's deps.
-    // On SUCCESS, the flat resolved graph (one node per package name) is in the
-    // `graphNodes` field; on FAILURE, `lastError` holds the conflict / cycle /
-    // unresolved diagnostic. (A whole value-array can't be returned — E2063 — so
-    // the graph is exposed as a field, per the EPM stash-into-fields convention.)
-    // Local-only: each name resolves to the single on-disk version, which must
-    // satisfy EVERY requirer's range (degenerate unification — Phase 4 generalises
-    // to multi-version selection). Assumes a fresh Resolver (graphNodes empty).
-    MODIFY METHOD resolveGraph(REFERENCE Manifest root) RETURNS STATUS {
-        .lastError = ""
+    /// Resolves the full transitive dependency graph from a root manifest's deps.
+    ///
+    /// When it succeeds, the flat resolved graph (one node per package name) is
+    /// in the `graphNodes` field, in build order. (A whole value-array can't be
+    /// returned — E2063 — so the graph is exposed as a field, per the EPM
+    /// stash-into-fields convention.) Each name resolves to the single on-disk
+    /// version, which must satisfy EVERY requirer's range; there is no
+    /// multi-version selection.
+    ///
+    /// `rootManifest` is the root manifest's path, which an error names when the
+    /// failing dependency is one the root declares.
+    ///
+    /// Expects: a fresh Resolver (graphNodes empty); this is not checked.
+    /// Returns: TRUE and an empty error; or FALSE and why — EPM0205/0206 (epm.lock),
+    ///          EPM0301 (a dependency resolves to nothing), EPM0302 (a version
+    ///          conflict), EPM0303 (a cycle), EPM0201/0206 (a dependency's manifest).
+    /// Cost:    one resolve() and one manifest read per distinct package, plus
+    ///          O(n) per edge for the name and ancestor scans.
+    /// Fails:   never; a failure is the returned error.
+    MODIFY METHOD resolveGraph(REFERENCE Manifest root, REFERENCE String rootManifest) RETURNS (boolean ok, EpmError why) {
+        ok = FALSE
+        IF .lockBad THEN {
+            why := .lockWhy->toError()
+            RETURN (ok, why)
+        }
+        String rootName := root->topLevelString("name")
+        String shownRoot := ErrorReport.shownPath(rootManifest)
         String[] rootAncestors
         FOR i = 0 UNTIL root.dependencies.length {
             PackageRef ref = root.dependencies[i]
-            STATUS s = visit("(root)", ref, rootAncestors, .baseDir)
-            IF s IS FAILURE THEN {
-                RETURN (s)
+            boolean visited, EpmError failed := visit(rootName, shownRoot, ref, rootAncestors, .baseDir)
+            IF NOT visited THEN {
+                why := failed
+                RETURN (ok, why)
             }
         }
-        RETURN (SUCCESS)
+        ok = TRUE
+        why := CREATE EpmError("", "", "", "")
+        RETURN (ok, why)
     }
 
-    // DFS visit of one dependency edge. `ancestors` = the names on the current
-    // path from the root (for cycle detection — no mutable stack, each level gets
-    // a fresh extended copy). Appends newly-resolved nodes to .graphNodes.
-    MODIFY METHOD visit(REFERENCE String requirer, REFERENCE PackageRef ref, REFERENCE String[] ancestors, REFERENCE String anchorDir) RETURNS STATUS {
+    /// DFS visit of one dependency edge.
+    ///
+    /// `ancestors` = the names on the current path from the root (for cycle
+    /// detection — no mutable stack, each level gets a fresh extended copy).
+    /// Appends newly-resolved nodes to .graphNodes after their own dependencies
+    /// (post-order).
+    ///
+    /// `requirer` is the name of the module whose manifest, `declaredIn` (as an
+    /// error names it), lists ref.
+    ///
+    /// Returns: TRUE and an empty error; or FALSE and the error, for a cycle, a
+    ///          version conflict, a reference that does not resolve, or a
+    ///          manifest that cannot be read, here or anywhere below.
+    /// Fails:   never; a failure is the returned error.
+    MODIFY METHOD visit(REFERENCE String requirer, REFERENCE String declaredIn, REFERENCE PackageRef ref,
+                        REFERENCE String[] ancestors, REFERENCE String anchorDir) RETURNS (boolean ok, EpmError why) {
+        ok = FALSE
+        String location := ("in $1, \"dependencies\"")->format(declaredIn)
         IF ancestorsContain(ancestors, ref.name) THEN {
-            .lastError := ("dependency cycle: '$1' depends transitively on itself (via '$2')")->format(ref.name, requirer)
-            RETURN (FAILURE(.lastError))
+            why := ErrorReport.newError("EPM0303", location, ("'$1' depends on itself through '$2'")->format(ref.name, requirer), "")
+            RETURN (ok, why)
         }
         // Already resolved elsewhere in the graph: the chosen version must satisfy
         // this requirer's range too, else the constraints are unsatisfiable.
@@ -210,16 +410,19 @@ CLASS Resolver {
             boolean okSat = FALSE
             IF sv->satisfies(existing.version, ref.version) THEN { okSat = $= }
             IF okSat THEN {
-                RETURN (SUCCESS)
+                ok = TRUE
+                why := CREATE EpmError("", "", "", "")
+                RETURN (ok, why)
             }
-            .lastError := ("version conflict for '$1': resolved $2, but '$3' requires '$4'")->format(ref.name, existing.version, requirer, ref.version)
-            RETURN (FAILURE(.lastError))
+            String conflict := ("'$1': $2 is in use, but '$3' needs '$4'")->format(ref.name, existing.version, requirer, ref.version)
+            why := ErrorReport.newError("EPM0302", location, conflict, "")
+            RETURN (ok, why)
         }
         // First requirer of this name: resolve a satisfying on-disk candidate.
         ResolvedDep node = resolve(ref, anchorDir)
         IF NOT node.found THEN {
-            .lastError := ("cannot resolve '$1@$2' (required by '$3') — no satisfying candidate")->format(ref.name, ref.version, requirer)
-            RETURN (FAILURE(.lastError))
+            why := notFound(ref, anchorDir, declaredIn)
+            RETURN (ok, why)
         }
         String nodePath := node.path->clone()      // capture before the append consumes `node`
         // Recurse into the resolved module's own dependencies FIRST, and append
@@ -246,7 +449,12 @@ CLASS Resolver {
         // rejects it as a cycle before `nodeIndex` is ever consulted.
         Manifest childM := CREATE()
         String childPath := ("$1/$2.json")->format(nodePath, ref.name)
-        childM->read(childPath)
+        JsonFileError childWhy := CREATE JsonFileError()
+        IF childM->read(childPath, childWhy) IS FAILURE THEN {
+            why := childWhy->toError()
+            RETURN (ok, why)
+        }
+        String shownChild := ErrorReport.shownPath(childPath)
         String[] childAncestors
         FOR a = 0 UNTIL ancestors.length {
             childAncestors[childAncestors.length] := ancestors[a]->clone()
@@ -256,16 +464,22 @@ CLASS Resolver {
             PackageRef childRef = childM.dependencies[j]
             // `nodePath` — the folder this child's manifest was just read from — is
             // the anchor for ITS declared paths. This is the whole fix.
-            STATUS cs = visit(ref.name, childRef, childAncestors, nodePath)
-            IF cs IS FAILURE THEN {
-                RETURN (cs)
+            boolean visited, EpmError failed := visit(ref.name, shownChild, childRef, childAncestors, nodePath)
+            IF NOT visited THEN {
+                why := failed
+                RETURN (ok, why)
             }
         }
         .graphNodes[.graphNodes.length] := node
-        RETURN (SUCCESS)
+        ok = TRUE
+        why := CREATE EpmError("", "", "", "")
+        RETURN (ok, why)
     }
 
-    // Index of an already-resolved node by name, or -1.
+    /// Index of an already-resolved node by name, or -1.
+    ///
+    /// Cost:    O(n) in the nodes resolved so far.
+    /// Fails:   never.
     METHOD nodeIndex(REFERENCE String name) RETURNS (int64 idx) {
         FOR i = 0 UNTIL .graphNodes.length {
             IF .graphNodes[i].name->equals(name) THEN {
@@ -277,6 +491,10 @@ CLASS Resolver {
         RETURN (idx)
     }
 
+    /// Whether name is among ancestors.
+    ///
+    /// Cost:    O(n) in the number of ancestors.
+    /// Fails:   never.
     METHOD ancestorsContain(REFERENCE String[] ancestors, REFERENCE String name) RETURNS (boolean found) {
         FOR i = 0 UNTIL ancestors.length {
             IF ancestors[i]->equals(name) THEN {
@@ -288,11 +506,19 @@ CLASS Resolver {
         RETURN (found)
     }
 
-    // Check that `folder` is a directory whose <name>.json matches `name` and
-    // whose concrete version SATISFIES the requested range `version` (Phase 2 —
-    // via Semver, not exact string-equals; a bare range is caret, §4). The name
-    // is the resolution target, so it is known here. A candidate whose own
-    // version is unparseable, or a malformed range, is rejected (not satisfied).
+    /// Checks that `folder` holds a module that satisfies `name` and `version`.
+    ///
+    /// Checks that `folder` is a directory whose <name>.json matches `name` and
+    /// whose concrete version SATISFIES the requested range `version` (via
+    /// Semver, not exact string-equals; a bare range is caret).
+    ///
+    /// The name is the resolution target, so it is known here. A candidate
+    /// whose own version is unparseable, or a malformed range, is rejected (not
+    /// satisfied). On a match the concrete version is left in
+    /// `.matchedVersion`.
+    ///
+    /// Cost:    one manifest read and parse.
+    /// Fails:   never.
     MODIFY METHOD validateCandidate(REFERENCE String folder, REFERENCE String name, REFERENCE String version) RETURNS (boolean ok) {
         Path p := CREATE(folder)
         IF NOT p->isDirectory() THEN {
@@ -305,14 +531,19 @@ CLASS Resolver {
             ok = FALSE
             RETURN (ok)
         }
-        String src := mp->readText()
-        JsonParser j := CREATE()
-        JsonValue root := j->parse(src)
         String mName = ""
         String mVer = ""
-        FOR i = 0 UNTIL root.fieldNames.length {
-            IF root.fieldNames[i]->equals("name") THEN { mName := root.fieldValues[i].strVal->clone() }
-            IF root.fieldNames[i]->equals("version") THEN { mVer  := root.fieldValues[i].strVal->clone() }
+        // A manifest that is not well-formed JSON is rejected, like an unparseable
+        // version, and kept so a dependency that resolves to nothing names it.
+        JsonFileError why := CREATE JsonFileError()
+        IF JsonRead.parseFile(manifestPath, why) THEN {
+            DataValue doc := $RETURNED
+            mName := JsonRead.stringField(doc, doc->root(), "name")
+            mVer := JsonRead.stringField(doc, doc->root(), "version")
+        }
+        ELSE IF NOT .sawBadManifest THEN {
+            .sawBadManifest = TRUE
+            .badManifest := why->toError()
         }
         IF NOT mName->equals(name) THEN {
             ok = FALSE

@@ -1,32 +1,40 @@
-// SecureWebSocketServer.ev
+// SecureWebSocketServer.ev — the TLS WebSocket server.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// WebSocketServer over TLS (design §5.1): the same protocol, a server-role
-// TlsContext's transport underneath.
-//
-// DEVIATION (gh #519): the design has SecureWebSocketServer EXTENDS
-// SecureServer, whose INIT(TlsContext) would be reached by passing the owning
-// parameter on — which emits a copy of the handle (clang: call to deleted
-// constructor of '_ev_unique<TlsContext>'). So, as SecureHttpServer does, it
-// extends Server and builds the transport inside SUPER(CREATE …). Back onto
-// SecureServer when #519 is fixed.
+/// WebSocketServer over TLS: the same protocol, a server-role TlsContext's
+/// transport underneath.
+///
+/// It extends Server, not SecureServer: reaching SecureServer's
+/// INIT(TlsContext) means passing the owning parameter on, which copies the
+/// handle and does not compile. So, as SecureHttpServer does, it builds the
+/// transport inside SUPER(CREATE …).
 CLASS SecureWebSocketServer EXTENDS Server {
+    // The factory each connection's protocol clones to build its handlers.
     PRIVATE WebSocketHandlerFactory factory
+    // The session options each connection's protocol gets a clone of.
     PRIVATE WebSocketOptions options
 
+    /// Creates a TLS server over the server-role context tls that builds each
+    /// session's handler from f and runs it under the options o.
+    ///
+    /// Fails:   never; nothing listens until run.
     INIT(TlsContext tls, WebSocketHandlerFactory f, WebSocketOptions o) {
         SUPER(CREATE TlsTransport(tls))
         .factory := f
         .options := o
     }
 
-    // Accept thread: a WebSocketProtocol over this connection's own clone of
-    // the factory and options; the factory's SHARED state is shared, not copied.
+    /// A WebSocketProtocol over this connection's own clone of the factory
+    /// and options.
+    ///
+    /// Runs on the accept thread; the factory's SHARED state is shared, not
+    /// copied.
+    ///
+    /// Fails:   whatever the factory's clone() raises.
     PROTECTED METHOD newProtocol() RETURNS Protocol {
         Protocol p := CREATE WebSocketProtocol(.factory->clone(), .options->clone())
         RETURN (p)

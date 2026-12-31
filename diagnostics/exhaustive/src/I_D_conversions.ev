@@ -1,0 +1,266 @@
+// diagnostics / exhaustive / src/I_D_conversions.ev — Part I.D.viii and Part I.D.i,
+// the conversions at the values where they are hardest: the surrogate gap, the
+// exponent past every width, the float that needs all its digits, and the decimal
+// whose scale passes int128.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE exhaustive
+
+CLASS ExhIDConversions {
+    INIT() { }
+
+    // TRUE when `v AS char32` fails.
+    METHOD f64AsChar32Fails(float64 v) RETURNS boolean {
+        IF v AS char32 THEN { RETURN (FALSE) }
+        RETURN (TRUE)
+    }
+
+    // As f64AsChar32Fails, from float32.
+    METHOD f32AsChar32Fails(float32 v) RETURNS boolean {
+        IF v AS char32 THEN { RETURN (FALSE) }
+        RETURN (TRUE)
+    }
+
+    // TRUE when x is +infinity: inf - inf is NaN, which equals nothing.
+    METHOD isPosInf64(float64 x) RETURNS boolean {
+        float64 probe = x - x
+        RETURN ((probe != 0.0) AND (x > 0.0))
+    }
+
+    // As isPosInf64, for float32.
+    METHOD isPosInf32(float32 x) RETURNS boolean {
+        float32 zero = 0.0
+        float32 probe = x - x
+        RETURN ((probe != zero) AND (x > zero))
+    }
+
+    // I.D.viii — `AS char32` refuses every value in the surrogate range
+    // 0xD800..0xDFFF, from both float widths, and accepts its two neighbours.
+    METHOD exh_I_D_viii_floatAsChar32Surrogates(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii float AS char32 refuses the surrogate range")
+        r->expectBool("55296.0 (0xD800) float64 AS char32 fails", f64AsChar32Fails(55296.0), TRUE)
+        r->expectBool("56191.0 float64 AS char32 fails", f64AsChar32Fails(56191.0), TRUE)
+        r->expectBool("57343.0 (0xDFFF) float64 AS char32 fails", f64AsChar32Fails(57343.0), TRUE)
+        r->expectBool("55295.0 float64 AS char32 succeeds", f64AsChar32Fails(55295.0), FALSE)
+        r->expectBool("57344.0 float64 AS char32 succeeds", f64AsChar32Fails(57344.0), FALSE)
+        float32 lo = 55296.0
+        float32 mid = 56191.0
+        float32 hi = 57343.0
+        float32 below = 55295.0
+        float32 above = 57344.0
+        r->expectBool("55296.0 (0xD800) float32 AS char32 fails", f32AsChar32Fails(lo), TRUE)
+        r->expectBool("56191.0 float32 AS char32 fails", f32AsChar32Fails(mid), TRUE)
+        r->expectBool("57343.0 (0xDFFF) float32 AS char32 fails", f32AsChar32Fails(hi), TRUE)
+        r->expectBool("55295.0 float32 AS char32 succeeds", f32AsChar32Fails(below), FALSE)
+        r->expectBool("57344.0 float32 AS char32 succeeds", f32AsChar32Fails(above), FALSE)
+    }
+
+    // Parses text INTO decimal128 and reports it: TRUE when the parse failed,
+    // with a PANIC counted as a failed check of its own.
+    METHOD decimalParseRefused(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String text) RETURNS boolean {
+        boolean refused = FALSE
+        boolean panicked = FALSE
+        TRY {
+            IF (text INTO decimal128) THEN { refused = FALSE }
+            ELSE { refused = TRUE }
+        }
+        RECOVER (MathError e) {
+            panicked = TRUE
+        }
+        r->expectBool(("\"$1\" INTO decimal128 does not PANIC")->format(text), panicked, FALSE)
+        RETURN (refused)
+    }
+
+    // I.D.viii — a decimal exponent past int32 is refused with FAILURE, at
+    // both signs, never a PANIC and never a silent wrap.
+    METHOD exh_I_D_viii_decimalExponentOverflow(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii decimal128 text with an exponent past int32 fails")
+        String up := "1e99999999999"
+        String down := "1e-99999999999"
+        r->expectBool("\"1e99999999999\" INTO decimal128 returns FAILURE", decimalParseRefused(r, up), TRUE)
+        r->expectBool("\"1e-99999999999\" INTO decimal128 returns FAILURE", decimalParseRefused(r, down), TRUE)
+    }
+
+    // Parses text INTO float64; a failed parse is a failed check and gives 1.0.
+    METHOD parse64(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String text) RETURNS float64 {
+        IF (text INTO float64) THEN {
+            float64 v = $=
+            RETURN (v)
+        }
+        r->fail(("\"$1\" INTO float64")->format(text), "the text did not parse")
+        RETURN (1.0)
+    }
+
+    // As parse64, for float32.
+    METHOD parse32(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String text) RETURNS float32 {
+        IF (text INTO float32) THEN {
+            float32 v = $=
+            RETURN (v)
+        }
+        r->fail(("\"$1\" INTO float32")->format(text), "the text did not parse")
+        float32 one = 1.0
+        RETURN (one)
+    }
+
+    // I.D.viii — a float text past the width's range reads as infinity, and one
+    // below its smallest denormal as zero, however many digits or however large
+    // an exponent the text carries.
+    METHOD exh_I_D_viii_floatTextHugeExponent(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii float text with a huge exponent saturates")
+        String big64 := "1e400"
+        String small64 := "1e-400"
+        r->expectBool("\"1e400\" INTO float64 is +infinity", isPosInf64(parse64(r, big64)), TRUE)
+        r->expectBool("\"1e-400\" INTO float64 is 0.0", parse64(r, small64) == 0.0, TRUE)
+
+        float32 zero32 = 0.0
+        String big32 := "1e39"
+        String small32 := "1e-46"
+        r->expectBool("\"1e39\" INTO float32 is +infinity", isPosInf32(parse32(r, big32)), TRUE)
+        r->expectBool("\"1e-46\" INTO float32 is 0.0", parse32(r, small32) == zero32, TRUE)
+
+        // Thirty significant digits, so the mantissa alone passes uint64.
+        String longUp := "123456789012345678901234567890e99999999999"
+        String longDown := "123456789012345678901234567890e-99999999999"
+        r->expectBool("30 digits e99999999999 INTO float64 is +infinity", isPosInf64(parse64(r, longUp)), TRUE)
+        r->expectBool("30 digits e-99999999999 INTO float64 is 0.0", parse64(r, longDown) == 0.0, TRUE)
+    }
+
+    // One round trip: x INTO String, then back INTO float64, must give x bit for bit.
+    METHOD checkRoundTrip(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String name, float64 x) {
+        String text := x INTO String
+        String label := ("$1 INTO String is \"$2\" and reads back exactly")->format(name, text)
+        IF (text INTO float64) THEN {
+            float64 back = $=
+            r->expectBool(label, back == x, TRUE)
+        }
+        ELSE {
+            r->fail(label, "the text did not parse")
+        }
+    }
+
+    // I.D.viii — float64 INTO String is the shortest text that reads back as the
+    // same value. These are the values whose power-of-five factors are largest,
+    // the extremes of the range, and the first integer float64 cannot hold.
+    METHOD exh_I_D_viii_floatShortestRoundTrip(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii float64 INTO String round-trips at the hard values")
+        checkRoundTrip(r, "1e21", 1e21)
+        checkRoundTrip(r, "1e22", 1e22)
+        checkRoundTrip(r, "1e23", 1e23)
+        checkRoundTrip(r, "5e-324", 5e-324)
+        checkRoundTrip(r, "1.7976931348623157e308", 1.7976931348623157e308)
+        checkRoundTrip(r, "9007199254740993.0", 9007199254740993.0)
+        checkRoundTrip(r, "4.35e21", 4.35e21)
+        checkRoundTrip(r, "7.62939453125e-6", 7.62939453125e-6)
+        checkRoundTrip(r, "2.384185791015625e-7", 2.384185791015625e-7)
+        checkRoundTrip(r, "2.0e21", 2.0e21)
+        checkRoundTrip(r, "3.814697265625e-6", 3.814697265625e-6)
+    }
+
+    // I.D.i — decimal128 where the scale passes what int128 can hold as a power
+    // of ten: rounding far coarser than the value, an exact-integer test on a
+    // value far below one, and exact text below 1e-38.
+    METHOD exh_I_D_i_decimalNearInt128Edge(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i decimal128 past the int128 power of ten")
+        decimal128 tiny = 1e-45
+        decimal128 zero = 0
+        decimal128 one = 1
+        decimal128 whole = 12345
+        decimal128 hugeUnit = 1e45
+        boolean panicked = FALSE
+        TRY {
+            // 45 places coarser: the answer is 0, or one unit when rounding away.
+            decimal128 even = tiny->roundTo(0)
+            decimal128 up = tiny->roundTo(0, RoundingMode.UP)
+            decimal128 coarse = whole->roundTo(-45)
+            decimal128 coarseUp = whole->roundTo(-45, RoundingMode.UP)
+            r->expectBool("1e-45 roundTo(0) is 0", even == zero, TRUE)
+            r->expectBool("1e-45 roundTo(0, UP) is 1", up == one, TRUE)
+            r->expectBool("12345 roundTo(-45) is 0", coarse == zero, TRUE)
+            r->expectBool("12345 roundTo(-45, UP) is 1e45", coarseUp == hugeUnit, TRUE)
+        }
+        RECOVER (MathError e) {
+            panicked = TRUE
+        }
+        r->expectBool("roundTo far coarser than the value does not PANIC", panicked, FALSE)
+
+        // Not an exact integer, the same answer 0.5 gets.
+        decimal128 farBelow = 1e-40
+        decimal128 half = 0.5
+        boolean farFails = FALSE
+        boolean halfFails = FALSE
+        boolean asPanicked = FALSE
+        TRY {
+            IF farBelow AS int64 THEN { farFails = FALSE }
+            ELSE { farFails = TRUE }
+            IF half AS int64 THEN { halfFails = FALSE }
+            ELSE { halfFails = TRUE }
+        }
+        RECOVER (MathError e) {
+            asPanicked = TRUE
+        }
+        r->expectBool("1e-40 AS int64 does not PANIC", asPanicked, FALSE)
+        r->expectBool("1e-40 AS int64 returns FAILURE", farFails, TRUE)
+        r->expectBool("0.5 AS int64 returns FAILURE", halfFails, TRUE)
+
+        // Exact text below 1e-38 reads back as the same value.
+        String tinyText := tiny INTO String
+        IF (tinyText INTO decimal128) THEN {
+            decimal128 back = $=
+            r->expectBool(("1e-45 INTO String (\"$1\") reads back equal")->format(tinyText), back == tiny, TRUE)
+        }
+        ELSE {
+            r->fail("1e-45 INTO String reads back equal", ("\"$1\" did not parse")->format(tinyText))
+        }
+    }
+
+    // One row of the decimal-to-float table: the decimal parsed from text, AS each
+    // float width, against the same text parsed straight INTO that width.
+    METHOD checkDecimalToFloat(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String text) {
+        IF (text INTO decimal128) THEN {
+            decimal128 d = $=
+            float64 direct64 = parse64(r, text)
+            float32 direct32 = parse32(r, text)
+            IF d AS float64 THEN {
+                float64 via64 = $=
+                r->expectBool(("decimal $1 AS float64 equals \"$1\" INTO float64")->format(text), via64 == direct64, TRUE)
+            }
+            ELSE {
+                r->fail(("decimal $1 AS float64")->format(text), "returned FAILURE")
+            }
+            IF d AS float32 THEN {
+                float32 via32 = $=
+                r->expectBool(("decimal $1 AS float32 equals \"$1\" INTO float32")->format(text), via32 == direct32, TRUE)
+            }
+            ELSE {
+                r->fail(("decimal $1 AS float32")->format(text), "returned FAILURE")
+            }
+        }
+        ELSE {
+            r->fail(("\"$1\" INTO decimal128")->format(text), "the text did not parse")
+        }
+    }
+
+    // I.D.viii — decimal128 AS float rounds to the nearest float, the same value
+    // the correctly rounding float parser gives for the same text; past the
+    // width's range it fails.
+    METHOD exh_I_D_viii_decimalToFloatRounding(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii decimal128 AS float rounds to nearest")
+        checkDecimalToFloat(r, "0.1")
+        checkDecimalToFloat(r, "0.3")
+        checkDecimalToFloat(r, "1e-7")
+        checkDecimalToFloat(r, "3.4028235e38")
+        checkDecimalToFloat(r, "1e-45")
+        checkDecimalToFloat(r, "123456789.123456789")
+        checkDecimalToFloat(r, "9007199254740993")
+        checkDecimalToFloat(r, "2.2250738585072014e-308")
+
+        decimal128 tooBig = 1e39
+        boolean refused = FALSE
+        IF tooBig AS float32 THEN { refused = FALSE }
+        ELSE { refused = TRUE }
+        r->expectBool("decimal 1e39 AS float32 returns FAILURE", refused, TRUE)
+    }
+}

@@ -1,4 +1,4 @@
-// ConsoleSink.ev
+// ConsoleSink.ev — the default sink: one line per record on stdout or stderr.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,20 +6,32 @@
 
 MODULE Logger
 
-// Default backend: writes each encoded record to stdout (stderr for ERROR/FATAL).
-// Owns its encoder (moved in). No level threshold of its own — the Logger gates;
-// a sink writes what it is handed. emit/flush/close are MODIFY to satisfy LogSink.
+/// Default backend: writes each encoded record to stdout (stderr for ERROR/FATAL).
+/// Owns its encoder (moved in). No level threshold of its own — the Logger gates;
+/// a sink writes what it is handed. emit/flush/close are MODIFY to satisfy LogSink.
 CLASS ConsoleSink IMPLEMENTS LogSink {
+    // Renders each record as one line.
     LogEncoder encoder
 
+    /// Creates a console sink that takes ownership of enc.
+    ///
+    /// Fails:   never.
     INIT(LogEncoder enc) {
         .encoder := enc
     }
 
+    /// Always TRUE: the Logger gates by level, so a sink writes what it is handed.
+    ///
+    /// Fails:   never.
     METHOD isEnabled(LogLevel level) RETURNS boolean {
         RETURN (TRUE)
     }
 
+    /// Prints record's encoded line.
+    ///
+    /// The line goes to stderr for ERROR and FATAL, to stdout otherwise.
+    ///
+    /// Fails:   never; a print failure is not reported.
     MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS {
         String line := .encoder->encode(record)
         LogLevel lvl = record->getLevel()
@@ -32,10 +44,16 @@ CLASS ConsoleSink IMPLEMENTS LogSink {
         RETURN (SUCCESS)
     }
 
+    /// Does nothing.
+    ///
+    /// Fails:   never.
     MODIFY METHOD flush() RETURNS STATUS {
         RETURN (SUCCESS)
     }
 
+    /// Does nothing.
+    ///
+    /// Fails:   never.
     MODIFY METHOD close() RETURNS STATUS {
         RETURN (SUCCESS)
     }

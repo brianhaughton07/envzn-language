@@ -1,35 +1,44 @@
 // Signer.ev — every Mach-O in a staged package, signed ad hoc.
 //
-// Design §8, ruling R12, step 1b.7. arm64 macOS refuses to run unsigned code,
-// and the package's relink and strip leave images whose signature is gone or
-// void, so signing is the LAST change to bin/ and lib/ before they are archived.
-// Ad hoc (`codesign -s - -f`) always; a configured Developer ID is P7.
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// arm64 macOS refuses to run unsigned code, and the package's relink and
+// strip leave images whose signature is gone or void, so signing is the LAST
+// change to bin/ and lib/ before they are archived. Ad hoc (`codesign -s - -f`)
+// always; a configured Developer ID is not supported yet.
 //
 // An image is found by its first four bytes (Mach-O 32/64-bit, either byte
 // order, or a universal "fat" file), never by its name: bin/ may hold a shell
 // script, and lib/ a non-library file, which are left as they are. The order is
 // sorted, so two runs do the same thing in the same order. `codesign` is the one
-// `xcrun -f` found (Toolchain.codesignPath), never PATH's (E20).
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
+// `xcrun -f` found (Toolchain.codesignPath), never PATH's.
 
 MODULE epm
 
+/// Ad hoc code signing of the Mach-O images in a staged package.
 NAMESPACE Signer {
 
-    /// Sign every Mach-O directly in `<root>/bin` and `<root>/lib` with
-    /// `codesign` (an absolute path). Returns what it signed, as "bin/<file>" and
-    /// "lib/<file>", sorted; or the first failure, naming the file.
-    METHOD signTree(REFERENCE String root, REFERENCE String codesign) RETURNS (String[] signed | STATUS s) {
+    /// Signs every Mach-O directly in `<root>/bin` and `<root>/lib` with
+    /// `codesign` (an absolute path).
+    ///
+    /// A missing folder is skipped.
+    ///
+    /// Returns: what it signed, as "bin/<file>" and "lib/<file>", sorted within
+    ///          each folder.
+    /// Cost:    one codesign subprocess per Mach-O file.
+    /// Fails:   STATUS FAILURE, with the error in `why`, at the first folder that
+    ///          cannot be listed (EPM0206) or the first file codesign refuses
+    ///          (EPM0717, the tool named in the detail).
+    METHOD signTree(REFERENCE String root, REFERENCE String codesign, MUTABLE REFERENCE EpmError why) RETURNS (String[] signed | STATUS s) {
         String[] subs
         subs[subs.length] := "bin"
         subs[subs.length] := "lib"
         FOR sub IN subs {
             Path dir := CREATE Path(("$1/$2")->format(root, sub))
             IF dir->isDirectory() THEN {
-                STATUS done = signDir(dir, sub, codesign, signed)
+                STATUS done = signDir(dir, sub, codesign, signed, why)
                 IF done IS FAILURE THEN {
                     s = done
                     RETURN (s)
@@ -39,10 +48,16 @@ NAMESPACE Signer {
         RETURN (signed)
     }
 
+    /// Signs the Mach-O files of one directory, in name order.
+    ///
     /// The Mach-O files of one directory, signed in name order, each recorded
     /// as "<sub>/<file>" in `signed`.
+    ///
+    /// Cost:    O(n log n) to sort n names, plus one codesign per Mach-O file.
+    /// Fails:   STATUS FAILURE, the error in `why`, when the directory cannot be
+    ///          listed or a file cannot be signed.
     METHOD signDir(REFERENCE Path dir, REFERENCE String sub, REFERENCE String codesign,
-                   MUTABLE REFERENCE String[] signed) RETURNS STATUS {
+                   MUTABLE REFERENCE String[] signed, MUTABLE REFERENCE EpmError why) RETURNS STATUS {
         OrderedArray[String] names := CREATE()
         IF dir->listFiles() THEN {
             Array[Path] children := $RETURNED
@@ -50,13 +65,16 @@ NAMESPACE Signer {
                 IF child->isFile() THEN { names->append(child->basename()) }
             }
         }
-        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        ELSE {
+            why := ErrorReport.newError("EPM0206", ("in $1")->format(ErrorReport.shownPath(dir->toString())), $ERR_MESSAGE, "")
+            RETURN (FAILURE($ERR_MESSAGE))
+        }
         names->sort()
         FOR name IN names {
             Path file := dir->join(name)
             IF isMachO(file->toString()) THEN {
                 String shown := ("$1/$2")->format(sub, name)
-                STATUS done = sign(codesign, file->toString(), shown)
+                STATUS done = sign(codesign, file->toString(), shown, why)
                 IF done IS FAILURE THEN { RETURN (done) }
                 signed[signed.length] := shown
             }
@@ -65,6 +83,9 @@ NAMESPACE Signer {
     }
 
     /// TRUE when the file starts with a Mach-O or universal-binary magic number.
+    ///
+    /// Returns: FALSE when the file cannot be opened or holds under four bytes.
+    /// Fails:   never.
     METHOD isMachO(REFERENCE String path) RETURNS boolean {
         File f := CREATE(path)
         IF f->openRead() IS FAILURE THEN { RETURN (FALSE) }
@@ -85,7 +106,13 @@ NAMESPACE Signer {
     }
 
     /// `codesign -s - -f <path>`: ad hoc, replacing whatever signature it had.
-    METHOD sign(REFERENCE String codesign, REFERENCE String path, REFERENCE String shown) RETURNS STATUS {
+    ///
+    /// `shown` names the file in the failure message.
+    ///
+    /// Fails:   STATUS FAILURE when it exits non-zero, EPM0717 in `why`: located
+    ///          at the file, codesign's exit code and stderr the detail.
+    METHOD sign(REFERENCE String codesign, REFERENCE String path, REFERENCE String shown,
+                MUTABLE REFERENCE EpmError why) RETURNS STATUS {
         String[] args
         args[args.length] := "-s"
         args[args.length] := "-"
@@ -93,6 +120,10 @@ NAMESPACE Signer {
         args[args.length] := path->clone()
         ProcessResult r = Process->run(codesign, args)
         IF r.exitCode != 0 THEN {
+            String said := r.err->trim()
+            String detail := ("codesign exited $1")->format(r.exitCode)
+            IF NOT said->isEmpty() THEN { detail := ("codesign exited $1$: $2")->format(r.exitCode, said) }
+            why := ErrorReport.newError("EPM0717", ("in $1")->format(ErrorReport.shownPath(path)), detail, "")
             RETURN (FAILURE(("Signer: codesign failed: '$1' ($2)")->format(shown, r.err->trim())))
         }
         RETURN (SUCCESS)

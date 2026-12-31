@@ -1,34 +1,45 @@
-// ServerHooks.ev
+// ServerHooks.ev — the Server hooks as an interface, for customizing without subclassing.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// Server's five hooks as an interface, so another module can customise them
-// without subclassing (gh #516 / #519 keep a cross-module EXTENDS
-// Networking::Server from compiling). Not in the design doc. Every method
-// runs on the accept thread, as the Server hooks do.
+/// Server's five hooks as an interface, so another module can customize them
+/// without subclassing (a cross-module EXTENDS Networking::Server does not
+/// compile yet). Every method runs on the accept thread, as the Server hooks
+/// do.
 INTERFACE ServerHooks {
-    // Called once the listener is bound, before the first accept, with the
-    // real port (useful when the server listened on 0). A FAILURE closes the
-    // listener and run() returns it.
+    /// Called once the listener is bound, before the first accept.
+    ///
+    /// Receives the real port (useful when the server listened on 0).
+    ///
+    /// Fails:   STATUS FAILURE closes the listener, and run() returns it.
     MODIFY METHOD onStart(int32 boundPort) RETURNS STATUS
 
-    // Called for every accepted socket before the capacity check. FALSE
-    // drops the connection silently: it is neither counted nor rejected.
+    /// Called for every accepted socket before the capacity check.
+    ///
+    /// FALSE drops the connection silently: it is neither counted nor
+    /// rejected.
+    ///
+    /// Fails:   never by contract.
     METHOD admit(REFERENCE Endpoint peer) RETURNS boolean
 
-    // Called when an admitted connection is turned away because the server
-    // is full (workers + queueCapacity already in flight).
+    /// Called when an admitted connection is turned away because the server
+    /// is full (workers + queueCapacity already in flight).
+    ///
+    /// Fails:   never by contract.
     MODIFY METHOD onRejected(REFERENCE Endpoint peer)
 
-    // Called when accept fails for a reason other than its poll timing out
-    // (e.g. no descriptors left), or the worker pool refuses a job.
+    /// Called when accept fails for a reason other than its poll timing out
+    /// (e.g. no descriptors left), or the worker pool refuses a job.
+    ///
+    /// Fails:   never by contract.
     MODIFY METHOD onAcceptFailure(REFERENCE String reason)
 
-    // Called once, after the listener has closed and every connection in
-    // flight has finished.
+    /// Called once, after the listener has closed and every connection in
+    /// flight has finished.
+    ///
+    /// Fails:   never by contract.
     MODIFY METHOD onStop()
 }

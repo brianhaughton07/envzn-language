@@ -1,0 +1,18 @@
+// diagnostics / core / src/Viewer.ev — ported from smokes_archived/referenceHolderShapesSmoke/Viewer.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// A holder whose borrow can be re-pointed by a method call after construction.
+CLASS Viewer {
+    PRIVATE REFERENCE Src s
+
+    INIT(REFERENCE Src src) { .s =@ src }
+
+    MODIFY METHOD point(REFERENCE Src src) { .s =@ src }
+
+    METHOD id() RETURNS int32 { RETURN (.s.id) }
+}

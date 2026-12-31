@@ -1,0 +1,1 @@
+EV_COMPILER=$ROOT/bin/evc build app

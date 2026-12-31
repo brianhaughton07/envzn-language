@@ -1,0 +1,8 @@
+exit: 2
+error [EPM0110] cli:format-not-built: that package format isn't available yet
+  at the command line: epm package --format oci
+  'oci' — only tarball is built today
+
+  Example:    epm package --format oci
+  Corrected:  epm package --format tarball
+  See: docs/specifications-drafted/epm-package-publish-design.md §14. Phases — each one ships something usable

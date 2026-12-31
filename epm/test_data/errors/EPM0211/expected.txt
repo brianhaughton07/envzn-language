@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0211] manifest:include-folder: a package.include path is a folder
+  in incdir/incdir.json, "package", "include"
+  'docs'
+
+  Example:    "package": { "include": ["docs"] }
+  Corrected:  "package": { "include": ["docs/guide.md"] }
+  See: docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block

@@ -1,0 +1,69 @@
+// Uint32Io.ev — a type the surf_I_D_x_foreignNativeArraySmoke case uses, ported from smokes/foreignNativeArraySmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// `uint32[]` across a FOREIGN BIND (gh #412): read by C as `const uint32_t *` and, under LOAD,
+// written by C as `uint32_t *`. The C side is native/typed_arrays.c, whose prototypes the
+// C signature catalog checks exactly, so this binding is a positive case for the
+// pointer rule that compiler-battery/e2165_foreignNativeArraySmoke is the negative of.
+// `count` counts elements and is checked against the array before C runs.
+
+MODULE surface
+
+FOREIGN BIND ta_last_uint32(uint32[] a, C.size_t count) RETURNS uint32
+FOREIGN BIND ta_fill_uint32(LOAD uint32[] a, C.size_t count, uint32 value)
+FOREIGN BIND ta_first_uint32(uint32[] a, C.ssize_t count) RETURNS uint32
+
+CLASS Uint32Io {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("uint32[] as const uint32_t * and, under LOAD, uint32_t *")
+        uint32[] data = [1, 4294967295, 305419896, 0]
+        r->expectBool("C reads the fourth of 4 elements", FOREIGN::ta_last_uint32(data, 4) == 0, TRUE)
+        r->expectBool("C reads the third of 3 elements", FOREIGN::ta_last_uint32(data, 3) == 305419896, TRUE)
+
+        uint32[] back = [0, 0, 0, 0]
+        FOREIGN::ta_fill_uint32(back, 3, 4294967295)
+        FOR i = 0 UNTIL 3 {
+            r->expectBool("C wrote the element", back[i] == 4294967295, TRUE)
+        }
+        r->expectInt("an array longer than count keeps its length", back.length, 4)
+        r->expectBool("and C left the fourth element alone", back[3] == 0, TRUE)
+        uint32[] fresh := CREATE(4)
+        FOREIGN::ta_fill_uint32(fresh, 4, 4294967295)
+        r->expectInt("an empty buffer's length becomes count", fresh.length, 4)
+        r->expectBool("holding C's value", fresh[3] == 4294967295, TRUE)
+
+        boolean readRaised = FALSE
+        TRY {
+            uint32 never = FOREIGN::ta_last_uint32(data, 5)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            readRaised = TRUE
+        }
+        r->expectBool("reading past the array raises", readRaised, TRUE)
+        boolean writeRaised = FALSE
+        TRY {
+            FOREIGN::ta_fill_uint32(back, 4096, 4294967295)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            writeRaised = TRUE
+        }
+        r->expectBool("writing past the capacity raises", writeRaised, TRUE)
+
+        r->beginSection("uint32[] with a signed count")
+        r->expectBool("C reads the first element", FOREIGN::ta_first_uint32(data, 4) == 1, TRUE)
+        boolean negRaised = FALSE
+        TRY {
+            int64 negative = -2
+            uint32 never2 = FOREIGN::ta_first_uint32(data, negative)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            negRaised = TRUE
+        }
+        r->expectBool("a negative signed count raises", negRaised, TRUE)
+    }
+}

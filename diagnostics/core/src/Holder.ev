@@ -1,0 +1,68 @@
+// diagnostics / core / src (ported from smokes_archived/fixedConstSmoke) / Holder.ev — fixed-size T[N] CONSTANT arrays
+// (2026-05-25 feature). Three element-type families covered:
+//   1. primitive uint8[6]
+//   2. class-nested PRIVATE ENUM CharClass[5]
+//   3. class-nested PRIVATE STRUCT FirstUnitInfo[4]
+//
+// All three forms are the "self-documenting" T[N] declaration — the
+// parser validates literal-count == N (E1086 on mismatch).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Holder {
+    PRIVATE ENUM Stage {
+        BEGIN,
+        MIDDLE,
+        END
+    }
+
+    PRIVATE ENUM CharClass {
+        ASCII,
+        EXTENDED
+    }
+
+    PRIVATE STRUCT FirstUnitInfo {
+        uint8 firstOctet
+        Stage nextState
+    }
+
+    PRIVATE CONSTANT uint8[6] masks = [
+        0xFF, 0x7F, 0x3F, 0x1F, 0x0F, 0x07
+    ]
+
+    PRIVATE CONSTANT CharClass[5] cats = [
+        CharClass.ASCII, CharClass.ASCII, CharClass.EXTENDED,
+        CharClass.ASCII, CharClass.EXTENDED
+    ]
+
+    PRIVATE CONSTANT FirstUnitInfo[4] firstUnits = [
+        FirstUnitInfo(0x00, Stage.BEGIN),
+        FirstUnitInfo(0x01, Stage.BEGIN),
+        FirstUnitInfo(0x80, Stage.MIDDLE),
+        FirstUnitInfo(0xFF, Stage.END)
+    ]
+
+    METHOD selfTest() RETURNS boolean {
+        boolean ok = TRUE
+
+        IF masks[0] != 0xFF THEN { ok = FALSE }
+        IF masks[5] != 0x07 THEN { ok = FALSE }
+
+        IF cats[0] != CharClass.ASCII THEN { ok = FALSE }
+        IF cats[2] != CharClass.EXTENDED THEN { ok = FALSE }
+
+        FirstUnitInfo fu = firstUnits[2]
+        IF fu.firstOctet != 0x80 THEN { ok = FALSE }
+        IF fu.nextState != Stage.MIDDLE THEN { ok = FALSE }
+
+        FirstUnitInfo fu3 = firstUnits[3]
+        IF fu3.firstOctet != 0xFF THEN { ok = FALSE }
+        IF fu3.nextState != Stage.END THEN { ok = FALSE }
+
+        RETURN (ok)
+    }
+}

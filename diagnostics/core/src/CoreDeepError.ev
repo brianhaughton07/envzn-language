@@ -1,0 +1,13 @@
+// diagnostics / core / src/CoreDeepError.ev — an Error three levels down (Error → MathError → CoreMidError →
+// CoreDeepError): a RECOVER naming any ancestor catches it, the kernel's MathError
+// included (Q3's parent walk across the module boundary, X22).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreDeepError EXTENDS CoreMidError {
+    INIT(REFERENCE String msg) { SUPER(msg) }
+}

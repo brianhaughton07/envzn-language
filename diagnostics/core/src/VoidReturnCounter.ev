@@ -1,0 +1,27 @@
+// VoidReturnCounter.ev — the object whose methods return VOID.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+CLASS VoidReturnCounter {
+    PRIVATE int32 total
+
+    INIT() { .total = 0 }
+
+    /// A VOID method: called for its effect, yields nothing.
+    MODIFY METHOD mark(int32 by) RETURNS VOID {
+        .total = .total + by
+    }
+
+    /// VOID with an early bare RETURN — the other half of the shape.
+    MODIFY METHOD markIfPositive(int32 by) RETURNS VOID {
+        IF by <= 0 THEN {
+            RETURN
+        }
+        .total = .total + by
+    }
+
+    METHOD value() RETURNS int32 { RETURN (.total) }
+}

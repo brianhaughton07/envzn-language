@@ -1,0 +1,9 @@
+exit: 2
+error [EPM0101] cli:add-form: epm add needs a git URL and a version
+  at the command line: epm add foo
+
+  Example:    epm add foo
+  Corrected:
+    1. epm add https://github.com/owner/foo@^1.2.0
+    2. epm add foo --path ../foo
+  See: epm/README.md §Examples

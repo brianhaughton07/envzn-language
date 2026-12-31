@@ -1,4 +1,4 @@
-// Config.ev
+// Config.ev — the `.epmrc` settings file: read, queried and written back.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,9 +6,15 @@
 
 MODULE epm
 
+/// The settings in one `.epmrc`: the install location, the package cache
+/// folder, the compiler setting, and every other key kept in file order so a
+/// write never drops it.
 CLASS Config {
+    // Where packages install.
     String installLocation       // "local" or "global"
+    // The package cache folder.
     String cacheDir
+    // The compiler setting.
     String compiler              // "auto" or explicit path
     // Every key this class does not name, in file order, parallel arrays.
     //
@@ -18,17 +24,28 @@ CLASS Config {
     // to prevent. And external-dependency prefix overrides live here, as
     // `external.<package>.prefix`, because this file's grammar is flat
     // `key = value` with no section support.
+    // The keys this class does not name, in file order.
     INTERNAL String[] extraKeys
+    // The value of each extra key, at the same index.
     INTERNAL String[] extraValues
 
+    /// Creates the defaults: install location "local", cache "./.epm/packages", compiler "auto".
+    ///
+    /// Fails:   never.
     INIT() {
         .installLocation = "local"
         .cacheDir = "./.epm/packages"
         .compiler = "auto"
     }
 
-    // Read .epmrc. Missing file leaves defaults in place.
-    // Format: `key = value` per line. '#' starts a comment. Whitespace around '=' is trimmed.
+    /// Reads the `.epmrc` at filePath.
+    ///
+    /// A missing file leaves the defaults in place. The format is `key = value` per
+    /// line; `#` starts a comment, also after a value, and whitespace around `=` is
+    /// trimmed. A line with no `=` is skipped.
+    ///
+    /// Cost:    O(n) in the file's length, plus O(k) per unknown key kept.
+    /// Fails:   never; an unreadable file reads as empty.
     MODIFY METHOD read(REFERENCE String filePath) {
         Path p := CREATE(filePath)
         IF NOT p->exists() THEN {
@@ -71,6 +88,9 @@ CLASS Config {
     /// siblings — rung 2 of the resolution ladder, and the place a PATH belongs,
     /// since a module author cannot know the layout of a machine they have never
     /// seen.
+    ///
+    /// Cost:    O(k) in the number of unknown keys.
+    /// Fails:   never.
     METHOD get(REFERENCE String key) RETURNS (String value) {
         value = ""
         FOR i = 0 UNTIL .extraKeys.length {
@@ -82,7 +102,14 @@ CLASS Config {
         RETURN (value)
     }
 
-    METHOD write(REFERENCE String filePath) {
+    /// Writes the configuration to filePath as `key = value` lines.
+    ///
+    /// Writes the three known keys, then every other key in the order it was
+    /// read, as `key = value` lines to filePath, replacing the file.
+    ///
+    /// Fails:   STATUS FAILURE carrying the system's message when the file cannot be
+    ///          written; the caller names the file (EPM0207).
+    METHOD write(REFERENCE String filePath) RETURNS STATUS {
         DynamicString out := CREATE()
         $? := out->append(("install_location = $1\n")->format(.installLocation))
         $? := out->append(("cache_dir = $1\n")->format(.cacheDir))
@@ -92,6 +119,8 @@ CLASS Config {
             $? := out->append(("$1 = $2\n")->format(.extraKeys[i], .extraValues[i]))
         }
         Path p := CREATE(filePath)
-        p->writeText(out->toString())
+        STATUS written = p->writeText(out->toString())
+        IF written IS FAILURE THEN { RETURN (written) }
+        RETURN (SUCCESS)
     }
 }

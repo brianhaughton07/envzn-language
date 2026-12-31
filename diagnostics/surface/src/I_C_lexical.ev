@@ -1,0 +1,302 @@
+// diagnostics / surface / src/I_C_lexical.ev — Section I.C, lexical forms: comments,
+// statement ends, identifiers, numeric, complex, character and string literals.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIC {
+    INIT() { }
+
+    // I.C(e) — decimal, 0x hexadecimal and 0b binary spell the same values.
+    // I.C(e.i) — an underscore between digits is for the reader only.
+    METHOD surf_I_C_numericBases(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.C(e) numeric bases, (e.i) digit separators")
+        r->expectInt("0xFF is 255", 0xFF, 255)
+        r->expectInt("0x1f is 31: hex digits in either case", 0x1f, 31)
+        r->expectInt("0b1010 is 10", 0b1010, 10)
+        r->expectInt("1_000_000 is 1000000", 1_000_000, 1000000)
+        r->expectInt("separators inside hex", 0xFF_FF, 65535)
+        r->expectInt("separators inside binary", 0b1111_0000, 240)
+    }
+
+    // a1_I_C_b_comments — the three comment forms (I.C(b)).
+    //
+    // COVERS: I.C.b
+    //
+    // Extracted VERBATIM from Constitution Article I, line 184. Nothing in the repo
+    // compiled the constitution's own examples until now, so an example could rot
+    // without any gate noticing.
+    //
+    // The block below is the example exactly as the constitution prints it. The
+    // assertion after it checks the one claim the example makes that is checkable:
+    // `1_000_000` is one million, i.e. the digit separator is not part of the value.
+    //
+    // Ported from smokes/a1_I_C_b_comments.
+    METHOD surf_I_C_b_comments(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_b_comments")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        // a single-line comment
+
+        /* a comment that
+           spans several lines */
+
+        int32 total = 1_000_000                  // trailing comment after code
+        IF total > 0 THEN {
+            /* inline, inside a block */
+            printline("positive")
+        }
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The separator is layout, not value.
+        r->expectBool("total != 1000000", total != 1000000, FALSE)
+    }
+
+    // a1_I_C_e_floatExponent — exponent float literals (I.C(e.iii)).
+    //
+    // COVERS: I.C.e.iii
+    //
+    // Verbatim from Constitution Article I, line 308. The rule's point is that an
+    // exponent form is a float literal even with NO decimal point (`1e-12`, `1e5`),
+    // and that decimal128 takes the same spelling while decomposing it exactly
+    // rather than through a binary float.
+    //
+    // The example states its own expected value in a comment — `1e5` // 100000.0 —
+    // so that is asserted rather than merely compiled. "Runs as advertised" is the
+    // claim being tested, not "parses".
+    //
+    // Ported from smokes/a1_I_C_e_floatExponent.
+    METHOD surf_I_C_e_floatExponent(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_e_floatExponent")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        float64 small = 1e-12                    // no decimal point — still a float literal
+        float64 milli = 2.0e-3
+        float64 big   = 1e5                      // 100000.0
+        decimal128 d  = 1e-30                    // decomposed exactly, not via binary float
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The constitution's own stated value for `big`.
+        r->expectBool("big != 100000.0", big != 100000.0, FALSE)
+        r->expectBool("milli != 0.002", milli != 0.002, FALSE)
+        r->expectBool("small <= 0.0", small <= 0.0, FALSE)
+
+        // decimal128 accepts the exponent spelling and is non-zero.
+        decimal128 zero = 0
+        r->expectBool("d->equals(zero)", d->equals(zero), FALSE)
+    }
+
+    // a1_I_C_f_complexSum — real + imaginary is commutative (I.C(f.i)).
+    //
+    // COVERS: I.C.f.i
+    //
+    // Verbatim from Constitution Article I, line 334. The rule's whole content is
+    // that `3 + 4im` and `4im + 3` denote the SAME complex value — the operand order
+    // does not matter.
+    //
+    // That is asserted through `INTO String` rather than through `.real`/`.imaginary`,
+    // because the complex accessors do not lower (E9039, gh #171). Comparing the two
+    // canonical renderings tests the commutativity claim without depending on the
+    // broken accessors, and without hard-coding what the canonical form looks like.
+    //
+    // Ported from smokes/a1_I_C_f_complexSum.
+    METHOD surf_I_C_f_complexSum(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_f_complexSum")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        complex p = 3 + 4im                      // denotes (3, 4)
+        complex q = 4im + 3                      // also denotes (3, 4) — commutative
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        String ps := (p INTO String)
+        String qs := (q INTO String)
+        r->expectBool("ps->equals(qs)", ps->equals(qs), TRUE)
+    }
+
+    // a1_I_C_f_imaginaryLiterals — the `im` suffix (I.C(f)).
+    //
+    // COVERS: I.C.f
+    //
+    // Verbatim from Constitution Article I, line 320. The rule covers the imaginary
+    // suffix in its several spellings AND makes a lexing claim worth pinning: `i` on
+    // its own is an ORDINARY IDENTIFIER, not a suffix. A lexer that grabbed `i`
+    // would break the last line, which is why the example includes it.
+    //
+    // NOTE — what this smoke deliberately does NOT assert. `complex` accessors
+    // (`.real`, `.magnitude`) and `^` do not lower; they fail with E9039
+    // (gh #171). So the values here cannot be read back component-wise. The
+    // identifier claim is asserted instead, and the rest is a compile+run check.
+    // When #171 lands, add component assertions here.
+    //
+    // Ported from smokes/a1_I_C_f_imaginaryLiterals.
+    METHOD surf_I_C_f_imaginaryLiterals(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_f_imaginaryLiterals")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        complex a = 4im                          // 4 * im
+        complex b = 3.14im
+        complex c = 2.0e-3im
+        number  ip = 5.0
+        complex d = ip im                        // variable coefficient — ip * im
+        int32   i = 0                            // 'i' is an ordinary identifier, not a suffix
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The lexing claim the example exists to make.
+        i = i + 1
+        r->expectBool("i != 1", i != 1, FALSE)
+    }
+
+    // a1_I_C_g_charEscapes — char literal escapes (I.C(g)).
+    //
+    // COVERS: I.C.g
+    //
+    // Verbatim from Constitution Article I, line 355. Seven char literals across the
+    // escape forms: the short escapes, NUL, a hex escape, a non-ASCII literal, and a
+    // full 32-bit `\U` astral escape.
+    //
+    // The checkable claim is the one the example annotates: `'\x41'` "names a code
+    // point directly", so it must equal `'a'`'s upper-case neighbour `'A'`. A lexer
+    // treating `\x41` as text rather than a code point fails that.
+    //
+    // Ported from smokes/a1_I_C_g_charEscapes.
+    METHOD surf_I_C_g_charEscapes(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_g_charEscapes")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        char newline = '\n'
+        char tab     = '\t'
+        char letter  = 'a'
+        char nul     = '\0'
+        char hexEsc  = '\x41'                     // names a code point directly (I.D.i)
+        char uEsc    = 'é'
+        char bigEsc  = '\U0001F600'
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // `\x41` is a CODE POINT, so it is 'A'.
+        r->expectBool("hexEsc != 'A'", hexEsc != 'A', FALSE)
+        r->expectBool("letter != 'a'", letter != 'a', FALSE)
+        // The short escapes are single control characters, distinct from each other.
+        r->expectBool("newline == tab", newline == tab, FALSE)
+        // The astral escape is one code point, not a surrogate pair or four bytes.
+        r->expectBool("bigEsc == uEsc", bigEsc == uEsc, FALSE)
+    }
+
+    // a1_I_C_g_multilineString — the /" … "/ multi-line String (I.C(g.iv)).
+    //
+    // COVERS: I.C.g.iv
+    //
+    // Verbatim from Constitution Article I, line 400. Envzn spells a multi-line
+    // string `/"` … `"/` rather than with tripled quotes, so this form has no
+    // analogue in the languages a reader arrives from — worth pinning precisely
+    // because the spelling is unusual.
+    //
+    // Asserted by length rather than by an equality against a re-spelled literal:
+    // the point is that the interior newlines are PRESENT in the value, which a
+    // form that silently joined lines would fail.
+    //
+    // Ported from smokes/a1_I_C_g_multilineString.
+    METHOD surf_I_C_g_multilineString(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_g_multilineString")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        String block = /"
+This string
+spans several
+source lines
+"/
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // Three text lines are present, so the value is well past one line's worth
+        // and is not empty.
+        r->expectBool("block->isEmpty()", block->isEmpty(), FALSE)
+        r->expectBool("block->length() < 30", block->length() < 30, FALSE)
+    }
+
+    // a1_I_C_g_stringEscapes — escapes inside a String (I.C(g.iii)).
+    //
+    // COVERS: I.C.g.iii
+    //
+    // Verbatim from Constitution Article I, line 389. Three escapes that a naive
+    // lexer gets wrong in three different ways: `\t`/`\n` (two chars in the source,
+    // one in the value), `\\` (two chars in the source, ONE backslash in the value),
+    // and `\"` (a quote that must not end the literal).
+    //
+    // Each is asserted by LENGTH, which is what actually distinguishes "the escape
+    // was processed" from "the escape was copied through". Comparing the value
+    // against the same escape spelling would be tautological — it would pass even if
+    // escapes were ignored entirely.
+    //
+    // Ported from smokes/a1_I_C_g_stringEscapes.
+    METHOD surf_I_C_g_stringEscapes(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_g_stringEscapes")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        String line  = "col1\tcol2\n"            // tab, then newline
+        String path  = "C:\\Users"               // an escaped backslash
+        String quote = "she said \"hi\""         // an escaped double quote
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // "col1" + TAB + "col2" + NEWLINE = 10 code points, not 12.
+        r->expectBool("line->length() != 10", line->length() != 10, FALSE)
+        // C : \ U s e r s = 8 code points — ONE backslash, not two.
+        r->expectBool("path->length() != 8", path->length() != 8, FALSE)
+        // she said "hi" = 13 code points, quotes included, literal not terminated early.
+        r->expectBool("quote->length() != 13", quote->length() != 13, FALSE)
+    }
+
+    // a1_I_C_g_stringLiteral — the interned String constant (I.C(g.i)).
+    //
+    // COVERS: I.C.g.i
+    //
+    // Verbatim from Constitution Article I, line 370 — a one-line rule, and the
+    // smallest example in the article.
+    //
+    // The rule says the compiler INTERNS the constant. Interning is not observable
+    // from Envzn (there is no identity operator on String — `equals` is by value, by
+    // design), so what is asserted is the part that IS observable: the literal
+    // carries its five characters and compares equal by value.
+    //
+    // Ported from smokes/a1_I_C_g_stringLiteral.
+    METHOD surf_I_C_g_stringLiteral(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_C_g_stringLiteral")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        String greeting = "Hello"                // a constant the compiler interns
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        r->expectBool("greeting->equals(\"Hello\")", greeting->equals("Hello"), TRUE)
+        r->expectBool("greeting->length() != 5", greeting->length() != 5, FALSE)
+        r->expectBool("greeting->isEmpty()", greeting->isEmpty(), FALSE)
+    }
+
+    // sciNotationSmoke — scientific-notation float literals, end-to-end
+    // (float-literal-and-reading Phases 2+3). float64 reads the exponent; decimal128
+    // folds it into an EXACT (coeff, exp), so `1e-1` is bit-for-bit `0.1`.
+    //
+    // Ported from smokes/sciNotationSmoke.
+    METHOD surf_I_C_sciNotationSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("sciNotationSmoke: float64 scientific notation (both forms, E/e, sign)")
+        float64 a = 1e3
+        r->expectFloat("1e3 == 1000", a, 1000.0, 0.0001)
+        float64 b = 1.5e-3
+        r->expectFloat("1.5e-3 == 0.0015", b, 0.0015, 0.000000001)
+        float64 c = 6.02E23
+        r->expectFloat("6.02E23 (uppercase)", c, 602000000000000000000000.0, 1000000000.0)
+        float64 d = 2e-2
+        r->expectFloat("2e-2 == 0.02 (no-dot form)", d, 0.02, 0.000000001)
+
+        r->beginSection("sciNotationSmoke: decimal128 exponent is EXACT (folds to coeff×10^exp)")
+        decimal128 e1 = 1e-1
+        decimal128 e2 = 0.1
+        r->expectBool("1e-1 == 0.1 (exact, same decimal)", e1 == e2, TRUE)
+        decimal128 f1 = 1.5e-3
+        decimal128 f2 = 0.0015
+        r->expectBool("1.5e-3 == 0.0015 (exact)", f1 == f2, TRUE)
+        decimal128 g1 = 6.02e2
+        decimal128 g2 = 602.0
+        r->expectBool("6.02e2 == 602.0 (exact)", g1 == g2, TRUE)
+    }
+}

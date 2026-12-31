@@ -1177,9 +1177,44 @@ def _lambda_ctx(ctx):
     Inside a lambda a RETURN answers to the lambda, so the enclosing method's return
     contract is not consulted; every other check keeps the enclosing body's context.
     """
+    if len(ctx) > _IN_TASK_SLOT and ctx[_IN_TASK_SLOT]:
+        # A lambda written in a task body: its RETURN answers to the lambda, not the task.
+        return tuple(ctx[:_IN_LAMBDA_SLOT]) + (True, False) + tuple(ctx[_IN_TASK_SLOT + 1 :])
     if len(ctx) > _IN_LAMBDA_SLOT:
         return ctx
     return tuple(ctx) + (None,) * (_IN_LAMBDA_SLOT - len(ctx)) + (True,)
+
+
+# Slot 16, appended only on entering a PARALLEL body, says the statements being walked are
+# a task's own (I.L.ii(d)): a task body is a VOID body, so a RETURN there answers to the
+# task, never to the enclosing method. A LAMBDA written in a task clears it again.
+_IN_TASK_SLOT = 16
+
+
+def _task_ctx(ctx):
+    """Does:    marks a walk context as inside a PARALLEL body, by setting slot 16.
+    When:    _walk_stmt, before walking a ParallelStmt's body.
+    Expects: ctx: the walk context tuple.
+    Returns: a copy padded with None up to slot 16, which holds True; slot 15 (in a lambda)
+             is kept, so a task written in a lambda is still a task.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    base = tuple(ctx[:_IN_TASK_SLOT]) + (None,) * max(0, _IN_TASK_SLOT - len(ctx))
+    return base + (True,) + tuple(ctx[_IN_TASK_SLOT + 1 :])
+
+
+def _in_task(ctx) -> bool:
+    """Does:    tests whether a walk context is a PARALLEL body's own (not a lambda's in it).
+    When:    _walk_stmt, before applying the enclosing method's RETURN checks.
+    Expects: ctx: the walk context tuple.
+    Returns: True when slot 16 exists and is set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return len(ctx) > _IN_TASK_SLOT and bool(ctx[_IN_TASK_SLOT])
 
 
 def _in_lambda(ctx) -> bool:
@@ -1360,7 +1395,11 @@ def _walk_stmt(stmt, ctx) -> None:
         )
     # E2017 — RETURN expression type must match declared return type.
     # E2052/E2053 — RETURN value-presence + arity vs declared return.
-    if isinstance(stmt, ReturnStmt):
+    if isinstance(stmt, (ReturnStmt, MultiReturnStmt)) and _in_task(ctx):
+        # I.L.ii(d): a task body is a VOID body. A bare RETURN ends the task (legal); a
+        # value has nowhere to go, so the method's return contract is not consulted.
+        _check_task_return(stmt, source_file)
+    elif isinstance(stmt, ReturnStmt):
         method_or_init = ctx[4] if len(ctx) > 4 else None
         # A RETURN inside a LAMBDA returns from the lambda, not from the method
         # that holds it; the method's return contract does not apply (the walk
@@ -1395,7 +1434,7 @@ def _walk_stmt(stmt, ctx) -> None:
                     source_file,
                     ctx[14] if len(ctx) > 14 else None,
                 )
-    if isinstance(stmt, MultiReturnStmt):
+    elif isinstance(stmt, MultiReturnStmt):
         method_or_init = ctx[4] if len(ctx) > 4 else None
         if isinstance(method_or_init, MethodDecl) and not _in_lambda(ctx):
             _check_return_shape(stmt, method_or_init, source_file)
@@ -1485,7 +1524,8 @@ def _walk_stmt(stmt, ctx) -> None:
     # replaces missed VALUE MATCH's DEFAULT arm, both WHEN IMPLEMENTS arms, a
     # C-style FOR's init and step, and every VALUE MATCH arm's pattern (a
     # `WhenValueClause` holds `pattern`; the walk read `cond`).
-    _walk_nested(stmt, ctx)
+    # A PARALLEL's body is a task's own: its RETURNs answer to the task (_IN_TASK_SLOT).
+    _walk_nested(stmt, _task_ctx(ctx) if type(stmt).__name__ == "ParallelStmt" else ctx)
 
 
 def _walk_expr(expr, ctx) -> None:
@@ -9876,6 +9916,36 @@ def _declared_return_slots(method: MethodDecl) -> int:
     if rt is None or rname in _VOID_RETURN_NAMES:
         return 0
     return 1 + len(getattr(method, "extra_returns", []) or [])
+
+
+def _check_task_return(stmt, source_file: str = "") -> None:
+    """Does:    refuses a RETURN that carries a value out of a PARALLEL body.
+    When:    _walk_stmt, at a ReturnStmt or MultiReturnStmt whose nearest body is a task's.
+    Expects: stmt: the RETURN. source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, and for a bare RETURN,
+             which ends the task.
+    Errors:  E2077, fatal, at the RETURN, with the `task` situation.
+
+    I.L.ii(d), design §4.8 (gh #746): a task body is a VOID body. The value of `RETURN (v)`
+    there goes nowhere (the task's lowering is a void lambda) and the enclosing method does
+    not return; `RETURN (FAILURE)` is no exception, because a task fails only by PANIC.
+    """
+    if not ces._ces:
+        return
+    if isinstance(stmt, ReturnStmt) and stmt.expr is None:
+        return
+    ces._ces.report_fatal(
+        2077,
+        source_file,
+        getattr(stmt, "line", 0) or 0,
+        getattr(stmt, "col", 0) or 0,
+        at=stmt,
+        detail="a RETURN in a PARALLEL body ends the task, not the method, and carries "
+        "no value; end the task with a bare RETURN, or PANIC to fail it",
+        situation="task",
+    )
 
 
 def _check_return_shape(stmt, method: MethodDecl, source_file: str = "") -> None:

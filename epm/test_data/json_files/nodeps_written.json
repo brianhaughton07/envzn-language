@@ -1,0 +1,6 @@
+{
+  "name": "bare",
+  "version": "0.1.0",
+  "x-notes": "epm does not know this member",
+  "dependencies": []
+}

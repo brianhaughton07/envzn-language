@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0203] manifest:missing-field: the manifest needs a name and a version
+  in nover/nover.json
+  "version" is missing
+
+  Example:    { "name": "hello", "target": "executable" }
+  Corrected:  { "name": "hello", "version": "0.1.0", "target": "executable" }
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)

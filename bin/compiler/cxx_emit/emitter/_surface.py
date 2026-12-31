@@ -240,6 +240,7 @@ if TYPE_CHECKING:
         #    reassigned per emit_class/emit_method; types match shell.py) ────────
         _cur_owner: IrClass | IrNamespace | None
         _cur_slots: list | None
+        _task_exit: list | None
         _cur_move_params: frozenset[str]
         _cur_borrowed_class_params: set[str]
         _cur_ref_var_names: set[str]
@@ -257,6 +258,8 @@ if TYPE_CHECKING:
         _when_bounds: dict[str, str]
         _lens_narrowed: dict[str, bool]
         _scope_stack: list[str]
+        _join_guard_n: int  # shell.py __init__: names a CONCURRENT body's join guards
+        _recover_guard_n: int  # shell.py __init__: names a TRY's recover-type table
         _cur_class: IrClass | None
         _in_unsafe: bool
 

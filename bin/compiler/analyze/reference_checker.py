@@ -885,8 +885,9 @@ def _check_no_ref_chain(source, bindings, source_file: str, line: int) -> None:
 
 
 def _check_call_arg_aliasing(program, source_file: str, index=None) -> None:
-    """Does:    refuses a call that passes the SAME place to two MUTABLE REFERENCE parameters: the
-             prover cannot relate two aliases of one referent across a call (C3).
+    """Does:    refuses a call that passes two OVERLAPPING places where at least one parameter is
+             MUTABLE REFERENCE: the same place twice, or a place and a place inside it (`h` with
+             `h.child`). Shared-XOR-mutable (E6047) carried across the call boundary (C3, #712).
     When:    check_references, before the per-body walks.
     Expects: program: the Program. source_file: the fallback file. index: the node index, or None to
              build one.
@@ -901,6 +902,11 @@ def _check_call_arg_aliasing(program, source_file: str, index=None) -> None:
     Sound only where the callee is resolvable: the receiver's type comes from the resolved types, so
     the right overload is picked. Every call in every executable body is checked, CLEANUP and
     CONVERSIONS operators included.
+
+    Two REFERENCE arguments may alias freely; a VALUE argument is a copy and takes no part. Until
+    #712 only two MUTABLE REFERENCE arguments naming the identical key were compared, so
+    `poke(h, h)` at (REFERENCE, MUTABLE REFERENCE) and `poke(h, h.child)` at two MUTABLE
+    REFERENCEs both compiled and read freed memory once the callee replaced `h.child`.
     """
     expr_types = resolved_table(program, index)
     if expr_types is None:
@@ -923,22 +929,44 @@ def _check_call_arg_aliasing(program, source_file: str, index=None) -> None:
         kinds = sigtab.get(cls, {}).get(call.method)
         if kinds is None:
             continue
-        seen: dict = {}
+        # (key, kind, arg) for every argument at a REFERENCE parameter of either kind.
+        placed: list = []
         for i, arg in enumerate(call.args or []):
-            if i < len(kinds) and kinds[i] == _REF_MUT:
+            if i < len(kinds) and kinds[i] in (_REF_MUT, _REF_IMMUT):
                 key = _source_key(arg, ref_returning)
                 if key is not None:
-                    if key in seen:
-                        line = getattr(getattr(call, "obj", None), "line", 0) or 0
-                        _fire(
-                            6055,
-                            entry.source_file or source_file,
-                            line,
-                            f"the place '{key}' is passed to two MUTABLE REFERENCE "
-                            f"parameters of `{call.method}` — call-argument aliasing is "
-                            f"outside the provable fragment (C3); pass distinct places.",
-                        )
-                    seen[key] = i
+                    placed.append((key, kinds[i], arg))
+        for j, (key_b, kind_b, arg_b) in enumerate(placed):
+            for key_a, kind_a, _arg_a in placed[:j]:
+                if _REF_MUT not in (kind_a, kind_b) or not _places_overlap(key_a, key_b):
+                    continue
+                line = getattr(arg_b, "line", 0) or getattr(call, "line", 0) or 0
+                _fire(
+                    6055,
+                    entry.source_file or source_file,
+                    line,
+                    f"the places '{key_a}' and '{key_b}' overlap and one is passed to a MUTABLE "
+                    f"REFERENCE parameter of `{call.method}` — call-argument aliasing is "
+                    f"outside the provable fragment (C3); pass distinct places.",
+                    at=arg_b,
+                )
+
+
+def _places_overlap(a: str, b: str) -> bool:
+    """Does:    tests whether two place keys name overlapping storage: the same place, or one a
+             place inside the other.
+    When:    _check_call_arg_aliasing, for each pair of REFERENCE arguments.
+    Expects: a, b: keys from _source_key (`var:h`, `var:h.child`, `self.f[#0]`, `var:h->m()`).
+    Returns: True when they are equal or one extends the other at a path boundary (`.`, `[` or
+             `->`); False otherwise, so `var:h` and `var:hx` are disjoint.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return long_.startswith(short) and long_[len(short)] in ".[-"
 
 
 def _walk_rule2(stmts, bindings, ref_state, depth: int, ctx: "_RefCtx") -> None:

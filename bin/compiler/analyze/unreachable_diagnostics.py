@@ -50,13 +50,15 @@ def _first_terminator(block) -> int:
              CONTINUE and their kin) in a statement list.
     When:    _is_live and diagnose_unreachable.
     Expects: block: a statement list.
-    Returns: its position; -1 when the list holds none.
+    Returns: its position; -1 when the list holds none. A BREAK or CONTINUE the parser refused
+             (`refused`, E4004 / E4005: it has no loop to leave) is not a terminator, so its
+             follower is not E4001 for the same mistake.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
     """
     for i, s in enumerate(block):
-        if type(s).__name__ in _TERMINATORS:
+        if type(s).__name__ in _TERMINATORS and not getattr(s, "refused", False):
             return i
     return -1
 

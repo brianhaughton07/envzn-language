@@ -4,7 +4,7 @@
     "AUTHORED \u2014 edit this file to build on a new machine, port to Linux, or",
     "cross-compile. Nothing generates it; the compiler never reads it and never",
     "writes it. `install.sh` renders it to build/platform.mk for make; epm reads",
-    "it directly. See docs/specifications-drafted/build-orchestration-design.md."
+    "it directly."
   ],
   "toolchain": {
     "cc": {
@@ -664,11 +664,22 @@
       ]
     },
     "make": {
-      "min": "3.81",
+      "_why": [
+        "The Makefile needs GNU make 4.3 or later and refuses an older one. macOS ships GNU make",
+        "3.81 as `make` and cannot ship a newer one (3.82 and later are GPLv3), so there it is",
+        "Homebrew's `gmake`. `candidates` are tried in order and the first new enough is used;",
+        "`hint` is the install command install.sh names when none is."
+      ],
+      "min": "4.3",
       "probe": [
         "make",
         "--version"
-      ]
+      ],
+      "candidates": [
+        "make",
+        "gmake"
+      ],
+      "hint": "brew install make"
     },
     "ld": {
       "min": "ld-1200",
@@ -846,12 +857,16 @@
           "resolve": null
         },
         "make": {
-          "_why": "the Makefile is GNU make; BSD make is `make` on FreeBSD",
-          "min": "3.81",
+          "_why": "the Makefile is GNU make 4.3 or later; BSD make is `make` on FreeBSD",
+          "min": "4.3",
           "probe": [
             "gmake",
             "--version"
-          ]
+          ],
+          "candidates": [
+            "gmake"
+          ],
+          "hint": "pkg install gmake"
         }
       }
     }

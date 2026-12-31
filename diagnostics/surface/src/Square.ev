@@ -1,0 +1,12 @@
+// Square.ev — a type the surf_I_H_v_groupMatchSmoke case uses, ported from smokes/groupMatchSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+CLASS Square {
+    PRIVATE int32 s
+    INIT(int32 side) { .s = side }
+    METHOD side() RETURNS int32 { RETURN (.s) }
+}

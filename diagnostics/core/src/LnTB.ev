@@ -1,0 +1,19 @@
+// diagnostics / core / src/LnTB.ev — the middle of the teardown chain (§14 L3).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS LnTB EXTENDS LnTA {
+    INIT(MUTABLE REFERENCE CoreLog log) {
+        SUPER(log)
+    }
+
+    OVERRIDE METHOD level() RETURNS int32 { RETURN (2) }
+
+    CLEANUP {
+        .sink->note(2)
+    }
+}

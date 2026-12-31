@@ -1,4 +1,4 @@
-// Fetcher.ev
+// Fetcher.ev — downloads tagged releases of a dependency hosted on GitHub.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,17 +6,41 @@
 
 MODULE epm
 
+/// Talks to GitHub over HTTPS for a dependency's git URL: lists its tags,
+/// picks the highest one satisfying a range, downloads a tag's tarball into
+/// the package cache, and extracts it with `tar`.
 CLASS Fetcher {
 
+    // The HTTPS scheme prefix.
     CONSTANT String httpsLit = "https://"
+    // The HTTP scheme prefix.
     CONSTANT String httpLit = "http://"
+    // The git repository suffix.
     CONSTANT String gitLit = ".git"
+    // The GitHub host prefix.
     CONSTANT String ghLit = "github.com/"
+    // The GitHub REST API base URL.
+    CONSTANT String apiLit = "https://api.github.com/"
+    // The tags API serves at most 100 tags a page. 30 pages is 3,000 tags,
+    // more than any repository epm is meant to depend on, and half of
+    // GitHub's 60-request hourly budget for an unauthenticated client. The
+    // bound is what stops a server whose `next` link never runs out.
+    CONSTANT int64 maxTagPages = 30
 
+    /// Creates a fetcher; it holds no state.
+    ///
+    /// Fails:   never.
     INIT() { }
 
-    // Parse "github.com/user/repo" (possibly with trailing slashes or ".git") into
-    // (user, repo). Returns ("","") on anything the parser doesn't understand.
+    /// Parses a GitHub URL into (user, repo).
+    ///
+    /// Parses "github.com/user/repo" (with an optional http:// or https://
+    /// prefix, a ".git" suffix, or further path components after the repo) into
+    /// (user, repo).
+    ///
+    /// Returns: ("", "") on anything the parser doesn't understand, an
+    ///          scp-style `git@github.com:user/repo` URL included.
+    /// Fails:   never.
     METHOD splitGitHubUrl(REFERENCE String gitUrl) RETURNS (GitHubRepo result) {
         String user
         String repo
@@ -60,13 +84,27 @@ CLASS Fetcher {
         RETURN (CREATE GitHubRepo(user->clone(), repo->clone()))
     }
 
-    // Download the tarball for (user, repo, tag) to <cacheDir>/<repo>@<tag>.tar.gz.
-    // Pipe-XOR: SUCCESS yields the written path; FAILURE on network / write error.
-    METHOD downloadTarball(REFERENCE String gitUrl, REFERENCE String tag, REFERENCE String cacheDir) RETURNS (String path | STATUS result) {
+    /// Downloads the tarball for (user, repo, tag) into cacheDir.
+    ///
+    /// The file is `<cacheDir>/<repo>@<tag>.tar.gz`; cacheDir is made if it is
+    /// missing.
+    ///
+    /// `location` is where an error says the dependency was named (the command
+    /// line, or a manifest's "dependencies"); `why` receives the error.
+    ///
+    /// Returns: the written path.
+    /// Cost:    one HTTPS download.
+    /// Fails:   STATUS FAILURE, with the error in `why`, when the URL is not a
+    ///          GitHub repository (EPM0308), there is no answer (EPM0315), the
+    ///          response is not HTTP 200 (EPM0305), or the file cannot be
+    ///          written (EPM0207).
+    METHOD downloadTarball(REFERENCE String gitUrl, REFERENCE String tag, REFERENCE String cacheDir,
+                           REFERENCE String location, MUTABLE REFERENCE EpmError why) RETURNS (String path | STATUS result) {
         GitHubRepo gh := splitGitHubUrl(gitUrl)
         String user := gh.user
         String repo := gh.repo
         IF (user->length() == 0) OR (repo->length() == 0) THEN {
+            why := notGitHub(gitUrl, location)
             result = FAILURE(("unrecognized git URL: $1")->format(gitUrl))
             RETURN (result)
         }
@@ -79,6 +117,7 @@ CLASS Fetcher {
         // HttpClient follows it, so the response here is the final hop's:
         // 200 is the only success.
         IF resp.statusCode != 200 THEN {
+            why := httpError(url, resp, location)
             result = FAILURE(("GET $1 → HTTP $2")->format(url, resp.statusCode))
             RETURN (result)
         }
@@ -95,91 +134,229 @@ CLASS Fetcher {
         IF f->write(tarBytes) THEN {
             RETURN (path)
         }
+        String failedSave := ("the download of $1 at $2 could not be saved")->format(gitUrl, tag)
+        why := ErrorReport.newError("EPM0207", ("in $1")->format(ErrorReport.shownPath(path)), failedSave, "")
         result = FAILURE(("failed to write tarball to $1")->format(path))
         RETURN (result)
     }
 
-    // List tags for (user, repo) via GitHub REST API.
-    // Pipe-XOR: SUCCESS yields the parsed Tag[]; FAILURE on network error.
-    METHOD listTags(REFERENCE String gitUrl) RETURNS (Tag[] tags | STATUS result) {
+    /// The error for a git URL epm cannot fetch from (EPM0308).
+    ///
+    /// Fails:   never.
+    METHOD notGitHub(REFERENCE String gitUrl, REFERENCE String location) RETURNS EpmError {
+        RETURN (ErrorReport.newError("EPM0308", location, ("'$1'")->format(gitUrl), ""))
+    }
+
+    /// The error for a request that did not come back HTTP 200: EPM0315 when
+    /// nothing answered (HttpClient's status 0, the transport's reason in its
+    /// status text), EPM0305 for any HTTP status.
+    ///
+    /// Fails:   never.
+    METHOD httpError(REFERENCE String url, REFERENCE Networking::HttpResponse resp, REFERENCE String location) RETURNS EpmError {
+        IF resp.statusCode == 0 THEN {
+            RETURN (ErrorReport.newError("EPM0315", location, ("$1 did not answer$: $2")->format(url, resp.statusText), ""))
+        }
+        RETURN (ErrorReport.newError("EPM0305", location, ("$1 answered HTTP $2")->format(url, resp.statusCode), ""))
+    }
+
+    /// The error for a repository with no tag that matches `wanted` (EPM0304): its
+    /// tags listed (the first ten), and the closest tag as a suggestion.
+    ///
+    /// Fails:   never.
+    METHOD noMatchingTag(REFERENCE String gitUrl, REFERENCE String wanted, REFERENCE Tag[] tags,
+                         REFERENCE String location) RETURNS EpmError {
+        String[] names
+        DynamicString listed := CREATE DynamicString()
+        FOR i = 0 UNTIL tags.length {
+            names[names.length] := tags[i].name->clone()
+            IF i < 10 THEN {
+                IF i > 0 THEN { $? := listed->append(", ") }
+                $? := listed->append(tags[i].name)
+            }
+        }
+        IF tags.length > 10 THEN { $? := listed->append(", …") }
+        IF tags.length == 0 THEN { $? := listed->append("none") }
+        String detail := ("'$1' has no tag matching '$2'; its tags: $3")->format(gitUrl, wanted, listed->toString())
+        RETURN (ErrorReport.newError("EPM0304", location, detail, TextMatch.closest(wanted, names)))
+    }
+
+    /// Lists every tag of (user, repo) through the GitHub REST API.
+    ///
+    /// Lists the tags of (user, repo) via the GitHub REST API, 100 to a page,
+    /// following each response's `Link: <...>; rel="next"` until there is none.
+    ///
+    /// `location` is where an error says the dependency was named; `why`
+    /// receives the error.
+    ///
+    /// Returns: each tag's name and commit SHA, in the API's order; entries
+    ///          with no name are skipped.
+    /// Cost:    one HTTPS request per 100 tags, at most maxTagPages.
+    /// Fails:   STATUS FAILURE, with the error in `why`, when the URL is not a
+    ///          GitHub repository (EPM0308), there is no answer (EPM0315), a
+    ///          response is not HTTP 200 (EPM0305), a body is not valid UTF-8 or
+    ///          not well-formed JSON (EPM0309), or the tags run past
+    ///          maxTagPages pages (EPM0310: a partial list could miss the
+    ///          highest tag a range accepts, so none is returned).
+    METHOD listTags(REFERENCE String gitUrl, REFERENCE String location, MUTABLE REFERENCE EpmError why) RETURNS (Tag[] tags | STATUS result) {
         GitHubRepo gh := splitGitHubUrl(gitUrl)
         String user := gh.user
         String repo := gh.repo
         IF (user->length() == 0) OR (repo->length() == 0) THEN {
+            why := notGitHub(gitUrl, location)
             result = FAILURE(("unrecognized git URL: $1")->format(gitUrl))
             RETURN (result)
         }
 
-        String url := ("https://api.github.com/repos/$1/$2/tags")->format(user, repo)
+        String url := ("https://api.github.com/repos/$1/$2/tags?per_page=100")->format(user, repo)
         Networking::HttpClient client := CREATE()
-        Networking::HttpResponse resp := client->get(url)
-        IF resp.statusCode != 200 THEN {
-            result = FAILURE(("GET $1 → HTTP $2")->format(url, resp.statusCode))
-            RETURN (result)
-        }
-
-        // GitHub tags API returns [{"name":"v1.0.0","commit":{"sha":"abc..."}}, ...].
-        JsonParser j := CREATE()
-        String bodyText := ""
-        IF resp.body INTO String THEN {
-            bodyText := $=
-        }
-        ELSE {
-            result = FAILURE("response body is not valid UTF-8")
-            RETURN (result)
-        }
-        JsonValue parsed := j->parse(bodyText)
-        IF parsed.kind->equals("array") THEN {
-            int64 itemsLen = parsed.items->size()
-            FOR i = 0 UNTIL itemsLen {
-                REFERENCE JsonValue entry =@ parsed.items[i]
-                IF entry.kind->equals("object") THEN {
-                    String name = ""
-                    String sha = ""
-                    FOR j2 = 0 UNTIL entry.fieldNames.length {
-                        REFERENCE String k =@ entry.fieldNames[j2]
-                        REFERENCE JsonValue v =@ entry.fieldValues[j2]
-                        IF (k->equals("name")) AND (v.kind->equals("string")) THEN { name := v.strVal->clone() }
-                        IF (k->equals("commit")) AND (v.kind->equals("object")) THEN {
-                            FOR k2 = 0 UNTIL v.fieldNames.length {
-                                IF (v.fieldNames[k2]->equals("sha")) AND (v.fieldValues[k2].kind->equals("string")) THEN {
-                                    sha := v.fieldValues[k2].strVal->clone()
-                                }
-                            }
-                        }
-                    }
-                    IF name->length() > 0 THEN {
-                        Tag t = CREATE(name, sha)
-                        tags[tags.length] := t
-                    }
-                }
+        int64 pages = 0
+        WHILE url->length() > 0 DO {
+            IF pages == maxTagPages THEN {
+                String tooMany := ("'$1' has more than $2 pages of tags")->format(gitUrl, maxTagPages)
+                why := ErrorReport.newError("EPM0310", location, tooMany, "")
+                result = FAILURE(tooMany)
+                RETURN (result)
             }
+            Networking::HttpResponse resp := client->get(url)
+            IF resp.statusCode != 200 THEN {
+                why := httpError(url, resp, location)
+                result = FAILURE(("GET $1 → HTTP $2")->format(url, resp.statusCode))
+                RETURN (result)
+            }
+            String bodyText := ""
+            IF resp.body INTO String THEN {
+                bodyText := $=
+            }
+            ELSE {
+                String notText := ("the tag list for $1$: the reply is not valid UTF-8")->format(gitUrl)
+                why := ErrorReport.newError("EPM0309", location, notText, "")
+                result = FAILURE(notText)
+                RETURN (result)
+            }
+            STATUS appended = appendTags(bodyText, tags)
+            IF appended IS FAILURE THEN {
+                String reason = ""
+                MATCH appended {
+                    WHEN SUCCESS: { }
+                    WHEN PARTIAL_SUCCESS(msg): { }
+                    WHEN FAILURE(msg): { reason := DUPLICATE msg }
+                }
+                String notJson := ("the tag list for $1$: $2")->format(gitUrl, reason)
+                why := ErrorReport.newError("EPM0309", location, notJson, "")
+                result = appended
+                RETURN (result)
+            }
+            url := nextPageUrl(resp->getHeaderValue("Link"))
+            pages = pages + 1
         }
         RETURN (tags)
     }
 
-    // Extract a downloaded tarball into destDir. Shells out to `tar -xzf`.
-    METHOD extractTarball(REFERENCE String tarballPath, REFERENCE String destDir) RETURNS STATUS {
+    /// Appends the tags in one page of the tags API to tags.
+    ///
+    /// A page reads `[{"name":"v1.0.0","commit":{"sha":"abc..."}}, ...]`.
+    ///
+    /// An entry with no name is skipped; a body that is not an array adds
+    /// nothing.
+    ///
+    /// Cost:    O(n) in the length of the body.
+    /// Fails:   STATUS FAILURE, naming the line and the column, when the body is
+    ///          not well-formed JSON; no tag is added.
+    METHOD appendTags(REFERENCE String bodyText, MUTABLE REFERENCE Tag[] tags) RETURNS STATUS {
+        DataValue doc := CREATE DataValue()
+        IF JsonRead.parseText(bodyText, "the tags API's response") THEN { doc := $RETURNED }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        int64 page = doc->root()
+        int64 n = JsonRead.arrayLength(doc, page)
+        FOR i = 0 UNTIL n {
+            int64 entry = JsonRead.elementAt(doc, page, i)
+            String name := JsonRead.stringField(doc, entry, "name")
+            String sha := JsonRead.stringField(doc, JsonRead.field(doc, entry, "commit"), "sha")
+            IF name->length() > 0 THEN {
+                Tag t = CREATE(name, sha)
+                tags[tags.length] := t
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// The `rel="next"` target of a GitHub Link header, or "" when there is none.
+    ///
+    /// The header is RFC 8288's, as GitHub sends it for a paged list:
+    /// `<https://api.github.com/...&page=2>; rel="next", <...>; rel="last"`.
+    ///
+    /// Only a target on https://api.github.com/ is returned, so a page cannot
+    /// send the next request anywhere else. Links are split at commas, which
+    /// GitHub's URLs never contain.
+    ///
+    /// Returns: the URL, or "" when there is no next page (or no header).
+    /// Cost:    O(n) in the length of the header.
+    /// Fails:   never.
+    METHOD nextPageUrl(REFERENCE String linkHeader) RETURNS (String url) {
+        url = ""
+        String[] links := linkHeader->split(",")
+        FOR i = 0 UNTIL links.length {
+            String[] parts := links[i]->split(";")
+            IF parts.length >= 2 THEN {
+                String target := parts[0]->trim()
+                IF (target->length() > 2) AND (target->startsWith("<")) AND (target->endsWith(">")) THEN {
+                    FOR k = 1 UNTIL parts.length {
+                        String param := parts[k]->trim()
+                        IF (param->equals("rel=\"next\"")) OR (param->equals("rel=next")) THEN {
+                            String candidate := target->substring(1, target->length() - 2)
+                            IF candidate->startsWith(apiLit) THEN {
+                                url := candidate
+                                RETURN (url)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RETURN (url)
+    }
+
+    /// Extracts a downloaded tag tarball into destDir, making destDir if it is
+    /// missing.
+    ///
+    /// A GitHub archive holds one top-level folder, `<repo>-<tag>/`; its
+    /// contents land directly in destDir (`--strip-components=1`), so destDir
+    /// is the module folder and its `<name>.json` sits at the top. Shells out
+    /// to `tar -xzf`.
+    ///
+    /// Cost:    one tar subprocess.
+    /// Fails:   STATUS FAILURE carrying tar's exit code and stderr when it fails,
+    ///          with EPM0312 in `why` (the tarball named, tar's stderr the detail).
+    METHOD extractTarball(REFERENCE String tarballPath, REFERENCE String destDir, MUTABLE REFERENCE EpmError why) RETURNS STATUS {
         Path dest := CREATE(destDir)
         IF NOT dest->isDirectory() THEN { dest->makeDir() }
 
         String[] args
         args[args.length] := "-xzf"
         args[args.length] := tarballPath->clone()
+        args[args.length] := "--strip-components=1"
         args[args.length] := "-C"
         args[args.length] := destDir->clone()
         ProcessResult r := Process->run("tar", args)
         IF r.exitCode != 0 THEN {
+            // tar names itself at the start of its message; the detail names it once.
+            String said := r.err->trim()
+            IF NOT said->startsWith("tar") THEN { said := ("tar$: $1")->format(said) }
+            why := ErrorReport.newError("EPM0312", ("in $1")->format(ErrorReport.shownPath(tarballPath)), said, "")
             RETURN (FAILURE(("tar -xzf $1 → exit $2$: $3")->format(tarballPath, r.exitCode, r.err)))
         }
         RETURN (SUCCESS)
     }
 
-    // Look up the commit SHA for a specific tag.
-    // Pipe-XOR: SUCCESS yields the SHA; FAILURE if the tag is absent.
-    METHOD resolveSha(REFERENCE String gitUrl, REFERENCE String tag) RETURNS (String sha | STATUS result) {
+    /// Looks up the commit SHA for a specific tag.
+    ///
+    /// Cost:    one listTags request.
+    /// Fails:   STATUS FAILURE, with the error in `why`, when listTags fails (its
+    ///          error) or the tag is absent (EPM0304).
+    METHOD resolveSha(REFERENCE String gitUrl, REFERENCE String tag, REFERENCE String location,
+                      MUTABLE REFERENCE EpmError why) RETURNS (String sha | STATUS result) {
         Tag[] tags
-        IF listTags(gitUrl) THEN {
+        IF listTags(gitUrl, location, why) THEN {
             tags = $=
         }
         ELSE {
@@ -193,17 +370,25 @@ CLASS Fetcher {
                 RETURN (sha)
             }
         }
+        why := noMatchingTag(gitUrl, tag, tags, location)
         result = FAILURE(("tag $1 not found in $2")->format(tag, gitUrl))
         RETURN (result)
     }
 
-    // Select the highest tag satisfying a semver range (Phase 4): enumerate the
-    // repo's tags, run them through Semver.selectHighest (which tolerates a
-    // leading "v" and skips non-semver tags), and return the winning Tag — its
-    // `name` is the concrete tag to download, `commitSha` the pinned commit.
-    METHOD resolveVersion(REFERENCE String gitUrl, REFERENCE String range) RETURNS (Tag chosen | STATUS result) {
+    /// Selects the highest tag of a repo that satisfies a semver range.
+    ///
+    /// It enumerates the repo's tags, runs them through Semver.selectHighest
+    /// (which tolerates a leading "v" and skips non-semver tags), and returns
+    /// the winning Tag — its `name` is the concrete tag to download,
+    /// `commitSha` the pinned commit.
+    ///
+    /// Cost:    one listTags request.
+    /// Fails:   STATUS FAILURE, with the error in `why`, when listTags fails (its
+    ///          error) or no tag satisfies range (EPM0304).
+    METHOD resolveVersion(REFERENCE String gitUrl, REFERENCE String range, REFERENCE String location,
+                          MUTABLE REFERENCE EpmError why) RETURNS (Tag chosen | STATUS result) {
         Tag[] tags
-        IF listTags(gitUrl) THEN {
+        IF listTags(gitUrl, location, why) THEN {
             tags = $=
         }
         ELSE {
@@ -221,6 +406,7 @@ CLASS Fetcher {
             chosenName := $=
         }
         ELSE {
+            why := noMatchingTag(gitUrl, range, tags, location)
             result = FAILURE(("no tag in $1 satisfies '$2'")->format(gitUrl, range))
             RETURN (result)
         }
@@ -231,6 +417,8 @@ CLASS Fetcher {
                 RETURN (chosen)
             }
         }
+        // selectHighest picks from names, built from tags: unreachable.
+        why := ErrorReport.newError("EPM0900", location, ("the tag $1 was chosen from a list that lacks it")->format(chosenName), "")
         result = FAILURE(("selected tag $1 not found")->format(chosenName))
         RETURN (result)
     }

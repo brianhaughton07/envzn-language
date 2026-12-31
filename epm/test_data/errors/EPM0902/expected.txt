@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0902] epm:selftest-failed: a selftest check failed
+  at the command line: epm selftest toolchain-load
+  1 check(s) failed: 0 flags after one load, 0 after two
+
+  Example:    epm selftest semver
+  Corrected:  report it, with the output of epm selftest semver
+  See: epm/CLAUDE.md §Hidden test harness in `Main.ev`

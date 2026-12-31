@@ -1,0 +1,16 @@
+// diagnostics / core / src/Reboxable.ev — ported from smokes_archived/covariantDelegateReturnSmoke/Reboxable.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+// Bug #317 regression: an interface CovariantDelegateReturnCrate implements, whose method returns the
+// interface. The concrete override's return is covariant-narrowed to `CovariantDelegateReturnCrate*`;
+// the fix makes a self-delegate that returns the interface wrap by that same
+// narrowed type instead of the interface (which mismatched: `Reboxable*` vs
+// `CovariantDelegateReturnCrate*` — clang: "cannot initialize return object of type 'CovariantDelegateReturnCrate *'").
+INTERFACE Reboxable {
+    METHOD rebuild() RETURNS Reboxable
+    METHOD tag() RETURNS int32
+}

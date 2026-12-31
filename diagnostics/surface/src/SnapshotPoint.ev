@@ -1,0 +1,19 @@
+// SnapshotPoint.ev — a type the surf_I_O_snapshotSmoke case uses, ported from smokes/snapshotSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// snapshotSmoke / SnapshotPoint.ev — a tiny class object for the SNAPSHOT A.1 smoke.
+// In subphase A.1 a `SnapshotPoint` local renders as `p@SnapshotPoint` (no field recursion).
+
+MODULE surface
+
+CLASS SnapshotPoint {
+    INTERNAL int32 px
+    INTERNAL int32 py
+    INIT(int32 ax, int32 ay) {
+        .px = ax
+        .py = ay
+    }
+}

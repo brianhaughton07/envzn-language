@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0515] extern:bad-library-list: the known-libraries list is not valid JSON
+  in cfg/build-config.json, line 3, column 37
+  trailing ',' in object
+
+  Example:    epm build  (build-config.json has a trailing comma)
+  Corrected:  git checkout epm/build-config.json
+  See: docs/specifications-implemented/external-dependencies-design.md §3. Where this lives — epm owns it, evc consumes it

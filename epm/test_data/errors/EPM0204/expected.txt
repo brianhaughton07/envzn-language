@@ -1,0 +1,7 @@
+exit: 1
+error [EPM0204] manifest:already-exists: this folder already has a manifest
+  in hello/hello.json
+
+  Example:    epm init  (hello.json is already here)
+  Corrected:  epm build
+  See: epm/README.md §Creating a module

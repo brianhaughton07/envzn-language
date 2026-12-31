@@ -1,0 +1,97 @@
+// JsonError.ev — why a JSON document could not be read, in parts.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Json
+
+
+/// Why a JSON document could not be read, in parts. message() is the text Json's FAILURE
+/// has always carried, assembled from the parts.
+///
+/// A failure at a place in the document has a line and a column, both counted from 1, the
+/// column in code points; one with no place (a sink that refused an event, a builder with
+/// no finished tree) has line 0 and column 0, and its reason is the whole message. A new
+/// JsonError is empty: line 0, column 0, reason "".
+///
+/// Filled by `Codec.parseValue` / `parseValueBytes` (the overloads that take one) and
+/// answered by `JsonReader.lastError()`.
+CLASS JsonError IMPLEMENTS Cloneable {
+    // The line of the failure, from 1; 0 when it has no position.
+    INTERNAL int64 atLine
+    // The column of the failure, from 1, in code points; 0 when it has no position.
+    INTERNAL int64 atColumn
+    // What was wrong, in Json's words ("unterminated object").
+    INTERNAL String why
+
+    /// Creates an empty error: line 0, column 0, reason "".
+    ///
+    /// Fails:   never.
+    INIT() {
+        .atLine = 0
+        .atColumn = 0
+        .why := ""
+    }
+
+    /// Creates an error from its parts.
+    ///
+    /// Fails:   never.
+    INIT(int64 line, int64 column, REFERENCE String reason) {
+        .atLine = line
+        .atColumn = column
+        .why := DUPLICATE reason
+    }
+
+    /// Returns a copy that shares no storage with this one.
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS JsonError {
+        JsonError c := CREATE(.atLine, .atColumn, .why)
+        RETURN (c)
+    }
+
+    /// The line of the failure, from 1.
+    ///
+    /// Returns: 0 when the failure has no position.
+    /// Fails:   never.
+    METHOD line() RETURNS int64 {
+        RETURN (.atLine)
+    }
+
+    /// The column of the failure, from 1, counted in code points.
+    ///
+    /// Returns: 0 when the failure has no position.
+    /// Fails:   never.
+    METHOD column() RETURNS int64 {
+        RETURN (.atColumn)
+    }
+
+    /// What was wrong, in Json's words: "unterminated object", "expected ':' after key".
+    ///
+    /// Returns: the whole message for a failure with no position; "" when empty.
+    /// Fails:   never.
+    METHOD reason() RETURNS String {
+        RETURN (DUPLICATE .why)
+    }
+
+    /// The text the FAILURE carried.
+    ///
+    /// "Json parse error at line N, col M: <reason>" for a failure with a position; the
+    /// reason alone for one without.
+    ///
+    /// Cost:    O(length of the reason).
+    /// Fails:   never.
+    METHOD message() RETURNS String {
+        IF .atLine == 0 THEN { RETURN (DUPLICATE .why) }
+        RETURN (("Json parse error at line $1, col $2$: $3")->format(.atLine, .atColumn, .why))
+    }
+
+    /// Makes this error the one given.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD set(int64 line, int64 column, REFERENCE String reason) {
+        .atLine = line
+        .atColumn = column
+        .why := DUPLICATE reason
+    }
+}

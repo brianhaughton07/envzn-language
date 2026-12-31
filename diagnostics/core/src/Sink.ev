@@ -1,0 +1,12 @@
+// diagnostics / core / src/Sink.ev — ported from smokes_archived/ndObjectArraySmoke/Sink.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+INTERFACE Sink EXTENDS Cloneable {
+    METHOD clone() RETURNS Sink
+    METHOD take() RETURNS int32
+}

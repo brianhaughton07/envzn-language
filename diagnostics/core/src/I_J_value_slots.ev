@@ -1,0 +1,101 @@
+// diagnostics / core / src/I_J_value_slots.ev — Part I.J.vi: an array slot is
+// default-constructed, for every element kind and every array form.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A slot nothing was written to — the gap a growing write opens, a cell of
+// `T[N]`, a cell of an N-D array — holds T's default. For a STRUCT that is its
+// zero bytes; for a VALUE CLASS it is its INIT(), tag included, so the slot can
+// be read through an interface (E1159 refuses a value class with no INIT()).
+// CoreTally's INIT() sets 5, so a defaulted slot is told apart from zeroed bytes.
+
+MODULE core
+
+CLASS CoreIJSlots {
+    INIT() { }
+
+    METHOD core_I_J_vi_growableGapStruct(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a STRUCT gap in a growable array reads as zero")
+        CoreSlotXY[] rows
+        rows[2] := CREATE CoreSlotXY(1, 2)
+        r->expectInt("the write past the end grows to it", rows.length, 3)
+        r->expectInt("a gap slot is zero (x)", rows[0].x, 0)
+        r->expectInt("a gap slot is zero (y)", rows[1].y, 0)
+        r->expectInt("the written slot", rows[2].y, 2)
+    }
+
+    METHOD core_I_J_vi_growableGapValueClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a VALUE CLASS gap in a growable array is its INIT()")
+        CoreTally[] tallies
+        tallies[3] := CREATE CoreTally(9)
+        r->expectInt("the write past the end grows to it", tallies.length, 4)
+        r->expectInt("a gap slot ran INIT()", tallies[1].n, 5)
+        r->expectInt("the written slot", tallies[3].n, 9)
+        REFERENCE CoreCounted c =@ tallies[2]
+        r->expectInt("a gap slot answers through its interface", c->count(), 5)
+    }
+
+    METHOD core_I_J_vi_fixedArrayStruct(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a STRUCT T[N] starts at zero")
+        CoreSlotXY[3] cells
+        r->expectInt("every cell is zero", cells[1].x + cells[2].y, 0)
+        r->expectInt("its length is N", cells.length, 3)
+    }
+
+    METHOD core_I_J_vi_fixedArrayValueClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a VALUE CLASS T[N] starts at INIT()")
+        CoreTally[3] cells
+        r->expectInt("the first cell ran INIT()", cells[0].n, 5)
+        r->expectInt("the last cell ran INIT()", cells[2].n, 5)
+        REFERENCE CoreCounted c =@ cells[1]
+        r->expectInt("a cell answers through its interface", c->count(), 5)
+    }
+
+    METHOD core_I_J_vi_ndArrayStruct(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a STRUCT N-D array starts at zero")
+        int64 m = 2
+        CoreSlotXY[m, m] grid
+        r->expectInt("a runtime-extent cell is zero", grid[1, 0].y, 0)
+        CoreSlotXY[2, 3] fixed
+        r->expectInt("a fixed-extent cell is zero", fixed[1, 2].x, 0)
+    }
+
+    METHOD core_I_J_vi_ndArrayValueClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a VALUE CLASS N-D array starts at INIT()")
+        int64 m = 2
+        CoreTally[m, m] grid
+        r->expectInt("a runtime-extent cell ran INIT()", grid[1, 1].n, 5)
+        REFERENCE CoreCounted c =@ grid[0, 1]
+        r->expectInt("a runtime-extent cell answers through its interface", c->count(), 5)
+        CoreTally[2, 3] fixed
+        r->expectInt("a fixed-extent cell ran INIT()", fixed[1, 2].n, 5)
+    }
+
+    METHOD core_I_J_vi_whenValueClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.i WHEN T IS VALUE CLASS names value classes only")
+        CoreKindProbe[CoreTally] v := CREATE CoreKindProbe[CoreTally]()
+        CoreKindProbe[CoreSlotXY] s := CREATE CoreKindProbe[CoreSlotXY]()
+        CoreKindProbe[int64] p := CREATE CoreKindProbe[int64]()
+        r->expectBool("a value class", v->isValueClass(), TRUE)
+        r->expectBool("a struct", s->isValueClass(), FALSE)
+        r->expectBool("a primitive", p->isValueClass(), FALSE)
+    }
+
+    METHOD core_I_J_vi_defaultLocal(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a T local with no initializer is T's default")
+        CoreKindProbe[CoreTally] v := CREATE CoreKindProbe[CoreTally]()
+        CoreTally[] tallies
+        v->appendDefault(tallies)
+        r->expectInt("a value class runs INIT()", tallies[0].n, 5)
+        CoreKindProbe[CoreSlotXY] s := CREATE CoreKindProbe[CoreSlotXY]()
+        CoreSlotXY[] rows
+        s->appendDefault(rows)
+        r->expectInt("a struct is zero", rows[0].x, 0)
+        CoreKindProbe[int64] p := CREATE CoreKindProbe[int64]()
+        int64[] nums
+        p->appendDefault(nums)
+        r->expectInt("a primitive is zero", nums[0], 0)
+    }
+}

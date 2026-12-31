@@ -1,0 +1,16 @@
+// diagnostics / core / src/GroupOfGroupsHolder.ev — ported from smokes_archived/groupOfGroupsSmoke/Holder.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// Constrained by the group-of-groups. Every instantiation below reaches the
+/// qualifier through a NESTED group — none is a direct member of `Anything`.
+TEMPLATE: GIVEN TYPE T IS Anything:
+CLASS GroupOfGroupsHolder OF T {
+    PRIVATE int32 n
+    INIT() { .n = 7 }
+    METHOD tag() RETURNS int32 { RETURN (.n) }
+}

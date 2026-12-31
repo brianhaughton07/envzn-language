@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0507] extern:no-headers: the external library lists no headers
+  in m0507/m0507.json, "external-dependencies"[0], "headers"
+  'pcre2'
+
+  Example:    { "package": "pcre2", "link": "library", "form": "shared", "libraries": ["pcre2-8"] }
+  Corrected:  add "headers": ["pcre2.h"]
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

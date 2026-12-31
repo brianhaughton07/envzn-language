@@ -1,0 +1,13 @@
+// diagnostics / core / src/ZError.ev — ported from smokes_archived/ctorPanicOrderSmoke/ZError.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+/// Bug #281 regression — an Error subclass that sorts AFTER its constructor site.
+/// Out-of-line bodies mean Alpha's ctor (which PANICs ZError) is emitted at
+/// namespace scope after every class def, so ZError is complete there.
+CLASS ZError EXTENDS Error {
+    INIT(REFERENCE String msg) { SUPER(msg) }
+}

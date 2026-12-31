@@ -1,0 +1,21 @@
+// Point.ev — a type the surf_I_K_v_b_superFirst case uses, ported from smokes/a1_I_K_v_b_superFirst.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS Point {
+    PROTECTED int32 x
+    PROTECTED int32 y
+
+    INIT(int32 px, int32 py) {
+        .x = px
+        .y = py
+    }
+
+    METHOD sum() RETURNS int32 {
+        RETURN (.x + .y)
+    }
+}

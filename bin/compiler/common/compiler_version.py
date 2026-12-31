@@ -13,7 +13,7 @@ The compiler is a component like the kernel and every module, versioned
 ``bin/compiler.version``, a one-line file OUTSIDE the compiler-sync promote payload: a
 commit-time BUILD bump to it is never overwritten by the next promote, and epm — which
 is Envzn and cannot import Python — reads the same file.
-Both trees read that one file: ``bin/compiler/`` and ``compiler-development/compiler/``
+Both trees read that one file: ``bin/compiler/`` and the development copy's ``compiler/``
 sit at the same depth under the repository root.
 
 It lives in ``common/`` because ``ces`` (common) and ``compiler/version.py`` (the

@@ -1,12 +1,15 @@
-// diagnostics / src/interfaces.ev — the one interface case 11 dispatches on.
+// interfaces.ev — the one interface case 11 dispatches on.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-//
 
 MODULE diagnostics
 
+/// A type that can name itself with a short label.
 INTERFACE Labelled {
+    /// Returns the type's label.
+    ///
+    /// Fails:   never.
     METHOD label() RETURNS String
 }

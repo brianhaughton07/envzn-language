@@ -18,12 +18,18 @@ could collide in build_ir (or vice-versa). This module is the single source of t
 for the token so the two phases cannot drift.
 """
 
-# Sentinel `conv_fn` marking the compiler-assembled `String INTO decimal128`
-# conversion: no kernel operator can construct the value-class primitive, so
-# build_ir tags the IrConvert with this name and the emitter renders an inline
-# parse-and-construct (DecimalText.parseDecimalParts → Decimal128(coeff, exp)),
-# instead of a `<ns>::<fn>(value)` registry call. Shared so the two phases agree.
+# Sentinel `conv_fn` marking a compiler-assembled conversion INTO decimal128 (from a
+# String, float, number, complex, ByteBuffer, int128 or uint128; I.D): no kernel
+# operator can construct the value-class primitive, so build_ir tags the IrConvert
+# with this name, a kernel parts helper returns (DecimalParts | STATUS), and on
+# SUCCESS the value is Decimal128(coefficient, exponent). The IrConvert states the
+# helper's and the INIT's symbols and the fields read (stamp_symbols), so no backend
+# derives them (translate/REQUEST_derived_e7_decimal_parse.md). Shared so the phases agree.
 DECIMAL_PARSE_FN = "__ev_decimal_parse"
+
+# The DecimalParts fields a DECIMAL_PARSE_FN conversion reads, in the order
+# Decimal128's INIT(int128 coeff, int32 exp) takes them.
+DECIMAL_PARTS_FIELDS = ("coefficient", "exponent")
 
 # A conversion into or out of a FOREIGN_TYPE scalar (`n AS Nfds`,
 # `f INTO int128`). The type is module-local, so no kernel CONVERSIONS

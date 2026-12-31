@@ -1,6 +1,6 @@
 {
   "name": "Networking",
-  "version": "4.0.5+4d",
+  "version": "5.0.0+4f",
   "target": "shared_library",
   "allows-foreign": true,
   "dependencies": [],
@@ -19,6 +19,7 @@
       "openssl/x509.h",
       "openssl/x509_vfy.h",
       "netinet/in.h",
+      "arpa/inet.h",
       "signal.h",
       "pthread.h",
       "openssl/evp.h"

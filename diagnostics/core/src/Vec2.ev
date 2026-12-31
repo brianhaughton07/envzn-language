@@ -1,0 +1,13 @@
+// Vec2.ev — a module-level STRUCT in its OWN file (Tier 1: own-file structs,
+// 2026-06-29). Before the structs.ev relaxation this had to live in structs.ev;
+// now a struct may sit alone in StructName.ev, parallel to one-CLASS-per-file.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+STRUCT Vec2 {
+    float64 x
+    float64 y
+}

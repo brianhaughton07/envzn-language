@@ -220,6 +220,12 @@ def analyze_program(
 
     # Run 1 is the resolution prefix; run 2, over the program with its instances, is the
     # analysis — and its program is what lowers.
+    # A FOREIGN Dictionary return is written out as the statements that build it
+    # (I.N(h.xi)), once, before run 1: its CREATE is a use COLLECT reads, and a call
+    # that is not a whole initializer is reported here (E2202), not once per run.
+    from compiler.analyze.foreign_marshal import expand_foreign_dictionary_returns
+
+    expand_foreign_dictionary_returns(program)
     from compiler.analyze.pass_registry import resolution_prefix
 
     run_pipeline(resolution_prefix(build_pipeline()), program, analysis_context)
@@ -370,6 +376,13 @@ def analyze_single_file(
     from compiler.analyze.pass_registry import resolution_prefix
     from compiler.analyze.format_calls import rewrite_format_calls
     from compiler.analyze.templates import crossmodule as template_crossmodule
+
+    # A FOREIGN Dictionary return is written out as the statements that build it
+    # (I.N(h.xi)), once, before run 1: its CREATE is a use COLLECT reads, and a call
+    # that is not a whole initializer is reported here (E2202), not once per run.
+    from compiler.analyze.foreign_marshal import expand_foreign_dictionary_returns
+
+    expand_foreign_dictionary_returns(program)
 
     run_pipeline(resolution_prefix(build_pipeline()), program, analysis_context)
     from compiler.analyze.opaque_calls import rewrite_opaque_boundaries

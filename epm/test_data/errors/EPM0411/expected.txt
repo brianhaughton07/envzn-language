@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0411] build:no-plan-written: evc finished but wrote no build plan
+  in noplan
+  expected noplan/build/module_plan.json
+
+  Example:    epm build  (evc exited 0 without writing build/module_plan.json)
+  Corrected:  epm build --force --verbose
+  See: epm/docs/DESIGN.md §§9 — Build integration & profiles

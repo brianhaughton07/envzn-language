@@ -1,0 +1,23 @@
+// MutableReferenceWidget.ev — a type the surf_I_I_iv_b_mutableReference case uses, ported from smokes/a1_I_I_iv_b_mutableReference.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS MutableReferenceWidget {
+    PRIVATE Color shade
+
+    INIT() {
+        .shade = Color.BLUE
+    }
+
+    MODIFY METHOD recolor(Color c) RETURNS VOID {
+        .shade = c
+    }
+
+    METHOD shadeOf() RETURNS Color {
+        RETURN (.shade)
+    }
+}

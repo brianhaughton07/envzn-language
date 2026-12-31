@@ -23,6 +23,25 @@ else:
     _MixinBase = object
 
 
+# THE STATEMENTS AFTER WHICH A VALUE-LESS SPLICE MUST SAY `(void)0;`.
+#
+# A GCC statement-expression `({ ...; x; })` takes the value of its LAST
+# expression statement, and that value is a COPY of it (a prvalue initialised
+# from the expression). C++ assignment yields an lvalue of the slot it wrote,
+# so a splice whose body ends in one copies the slot:
+#
+#   - `arr[i] = v`   yields the `_Ref` proxy, which is not copyable (gh #362);
+#   - `.f := DUPLICATE s` on a `String` field yields `_ev_unique<String>&`, and
+#     `_ev_unique`'s copy constructor is deleted — "call to deleted constructor
+#     of '_ev_unique<ENVZN::String>'" for every call of Json's `keepSticky`
+#     once it was small enough to splice.
+#
+# The value is never wanted: a void method, or a result the caller discards.
+# Any assignment can end such a body, so the rule is keyed on the statement
+# kind, not on whether the slot's type happens to be copyable.
+_ASSIGNS = (ir.IrAssign, ir.IrIndexAssign)
+
+
 class InlineMixin(_MixinBase):
     def _inline_target(self, e):
         """Does:    decides whether a call can be spliced inline as a FINAL-class method body, and
@@ -328,7 +347,7 @@ class InlineMixin(_MixinBase):
                  has_value: True when the call's value is used.
         Returns: the statement-expression text. With a used value and a terminal RETURN it
                  yields the value (by `std::move`, or as is for a REFERENCE return); a void
-                 or discarded result that would end in a value-array element write ends in
+                 or discarded result that would end in an assignment (_ASSIGNS) ends in
                  `(void)0;` instead.
         Mutates: increments self._inline_counter. Sets the splice context (_inline_recv,
                  _inline_renames, _inline_self_class, _inline_recv_sep, _suppress_line)
@@ -463,13 +482,13 @@ class InlineMixin(_MixinBase):
                     inner.append(self.emit_stmt(s, 0))
                 term = body[-1]
                 # A DISCARDED result drops the terminal RETURN, so the body
-                # before it is the whole splice. If that body ends in a value-array
-                # element write, the stmt-expr would yield the non-copyable _Ref
-                # proxy; end it with a void no-op, as the arm below does.
+                # before it is the whole splice. If that body ends in an
+                # assignment, the stmt-expr would yield a copy of what it wrote;
+                # end it with a void no-op, as the arm below does.
                 if (
                     not (has_value and term.value is not None)
                     and len(body) > 1
-                    and isinstance(body[-2], ir.IrIndexAssign)
+                    and isinstance(body[-2], _ASSIGNS)
                 ):
                     inner.append("(void)0;")
                 if has_value and term.value is not None:
@@ -491,10 +510,10 @@ class InlineMixin(_MixinBase):
             else:
                 for s in body:
                     inner.append(self.emit_stmt(s, 0))
-                # A void method ending in a value-array element write
-                # (`arr[i] = v`) yields the non-copyable _Ref proxy; terminate with
-                # a void no-op so the stmt-expr yields void.
-                if body and isinstance(body[-1], ir.IrIndexAssign):
+                # A void method ending in an assignment would make the stmt-expr
+                # yield a COPY of what the assignment wrote (see _ASSIGNS);
+                # terminate with a void no-op so the stmt-expr yields void.
+                if body and isinstance(body[-1], _ASSIGNS):
                     inner.append("(void)0;")
         finally:
             (

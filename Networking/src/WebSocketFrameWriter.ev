@@ -1,58 +1,82 @@
-// WebSocketFrameWriter.ev
+// WebSocketFrameWriter.ev — RFC 6455 frame encoding, masked or not by role.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// Encodes RFC 6455 frames (design §7.2), each a single unfragmented frame
-// with FIN set. A CLIENT writer masks every frame with a fresh random 4-byte
-// key (§5.3: from a strong source); a SERVER writer never masks. The encode
-// methods are MODIFY because the client's key source is.
-//
-// A control frame carries at most 125 bytes (§5.5): a longer ping or pong
-// payload is cut to 125, and a close reason to the 123 bytes after its code.
+/// Encodes RFC 6455 frames, each a single unfragmented frame with FIN set. A
+/// CLIENT writer masks every frame with a fresh random 4-byte key (§5.3: from
+/// a strong source); a SERVER writer never masks. The encode methods are
+/// MODIFY because the client's key source is.
+///
+/// A control frame carries at most 125 bytes (§5.5): a longer ping or pong
+/// payload is cut to 125, and a close reason to at most the 123 bytes after
+/// its code, ending on a whole UTF-8 character.
 CLASS WebSocketFrameWriter {
+    // Which end this writer serves; CLIENT masks every frame.
     PRIVATE WebSocketRole role
+    // The source of mask keys.
     PRIVATE SecureRandom keys       // the mask keys; drawn from only in the CLIENT role
 
+    /// Creates a writer for role: CLIENT masks, SERVER does not.
+    ///
+    /// Fails:   never.
     INIT(WebSocketRole role) {
         .role = role
         .keys := CREATE SecureRandom()
     }
 
-    // One text frame carrying text's UTF-8.
+    /// One text frame carrying text's UTF-8.
+    ///
+    /// Cost:    O(n), n = the UTF-8 length of text.
+    /// Fails:   never.
     MODIFY METHOD encodeText(REFERENCE String text) RETURNS ByteBuffer {
         ByteBuffer utf8 := text INTO ByteBuffer
         RETURN (frame(0x01, utf8))
     }
 
-    // One binary frame carrying data as is.
+    /// One binary frame carrying data as is.
+    ///
+    /// Cost:    O(n), n = the size of data.
+    /// Fails:   never.
     MODIFY METHOD encodeBinary(REFERENCE ByteBuffer data) RETURNS ByteBuffer {
         RETURN (frame(0x02, data))
     }
 
-    // A text or binary frame, as the message says.
+    /// A text or binary frame, as the message says.
+    ///
+    /// Cost:    O(n), n = the message's size.
+    /// Fails:   never.
     MODIFY METHOD encode(REFERENCE WebSocketMessage m) RETURNS ByteBuffer {
         ByteBuffer bytes := m->bytes()
         IF m->isText() THEN { RETURN (frame(0x01, bytes)) }
         RETURN (frame(0x02, bytes))
     }
 
-    // A ping; payload clipped to 125 bytes.
+    /// A ping frame carrying payload, clipped to 125 bytes.
+    ///
+    /// Fails:   never.
     MODIFY METHOD encodePing(REFERENCE ByteBuffer payload) RETURNS ByteBuffer {
         RETURN (frame(0x09, clipped(payload, 125)))
     }
 
-    // A pong echoing payload, clipped to 125 bytes.
+    /// A pong echoing payload, clipped to 125 bytes.
+    ///
+    /// Fails:   never.
     MODIFY METHOD encodePong(REFERENCE ByteBuffer payload) RETURNS ByteBuffer {
         RETURN (frame(0x0A, clipped(payload, 125)))
     }
 
-    // A close frame: the 2-byte status code, then the reason's UTF-8. A code
-    // that is never sent on the wire (1005 "none received", 1006, 1015, or 0)
-    // makes an empty close body.
+    /// A close frame: the 2-byte status code, then the reason's UTF-8.
+    ///
+    /// The reason is cut to the last whole character within 123 bytes, so the body stays valid
+    /// UTF-8 (§5.5.1). A code that is never sent on the wire (1005 "none
+    /// received", 1006, 1015, or 0) makes an empty close body — the echo of a
+    /// close that carried no code.
+    ///
+    /// Expects: code fits in 16 bits; only its low 16 bits are written.
+    /// Fails:   never.
     MODIFY METHOD encodeClose(int32 code, REFERENCE String reason) RETURNS ByteBuffer {
         DynamicByteBuffer body := CREATE()
         boolean silent = (((code == 0) OR (code == 1005)) OR (code == 1006)) OR (code == 1015)
@@ -62,15 +86,20 @@ CLASS WebSocketFrameWriter {
             $? := body->append(high)
             $? := body->append(low)
             ByteBuffer text := reason INTO ByteBuffer
-            $? := body->append(clipped(text, 123))
+            $? := body->append(utf8Prefix(text, 123))
         }
         RETURN (frame(0x08, body->toByteBuffer()))
     }
 
     // ---- framing --------------------------------------------------------
 
-    // FIN + opcode, the mask bit and the shortest length form (7, 16 or 64
-    // bits), the key when masking, then the payload — masked or as is.
+    /// One whole frame of opcode around payload.
+    ///
+    /// FIN + opcode, the mask bit and the shortest length form (7, 16 or 64
+    /// bits), the key when masking, then the payload — masked or as is.
+    ///
+    /// Cost:    O(n), n = the size of payload.
+    /// Fails:   never.
     PRIVATE MODIFY METHOD frame(binary opcode, REFERENCE ByteBuffer payload) RETURNS ByteBuffer {
         int64 n = payload->size()
         boolean masking = .role == WebSocketRole.CLIENT
@@ -107,7 +136,10 @@ CLASS WebSocketFrameWriter {
         RETURN (framed)
     }
 
-    // n, most significant byte first, as `width` bytes.
+    /// Appends n to out, most significant byte first, as `width` bytes.
+    ///
+    /// Cost:    O(width).
+    /// Fails:   never.
     PRIVATE METHOD appendBigEndian(MUTABLE REFERENCE binary[] out, int64 n, int64 width) {
         FOR i = 0 UNTIL width {
             int64 shift = ((width - 1) - i) * 8
@@ -116,7 +148,29 @@ CLASS WebSocketFrameWriter {
         }
     }
 
-    // At most the first `limit` bytes of b.
+    /// The longest prefix of text, at most limit bytes, that ends on a whole
+    /// UTF-8 character.
+    ///
+    /// When the byte just past the cut continues a sequence
+    /// (0b10xxxxxx), the cut backs up to that sequence's lead byte and the
+    /// split character is left out whole.
+    ///
+    /// Expects: text is valid UTF-8 (it comes from a String).
+    /// Cost:    O(min(size, limit)); the back-up is at most 3 bytes.
+    /// Fails:   never.
+    PRIVATE METHOD utf8Prefix(REFERENCE ByteBuffer text, int64 limit) RETURNS ByteBuffer {
+        IF text->size() <= limit THEN { RETURN (text->clone()) }
+        int64 cut = limit
+        WHILE (cut > 0) AND ((text[cut] BAND 0xC0) == 0x80) DO { cut = cut - 1 }
+        RETURN (text->subBuffer(0, cut))
+    }
+
+    /// A copy of at most the first `limit` bytes of b, cut anywhere.
+    ///
+    /// For ping and pong payloads, which are bytes, not text.
+    ///
+    /// Cost:    O(min(size, limit)).
+    /// Fails:   never.
     PRIVATE METHOD clipped(REFERENCE ByteBuffer b, int64 limit) RETURNS ByteBuffer {
         IF b->size() <= limit THEN { RETURN (b->clone()) }
         RETURN (b->subBuffer(0, limit))

@@ -1,0 +1,19 @@
+// diagnostics / core / src/CoreDefaults.ev — fields left unassigned by INIT,
+// for I.E(e.i): primitives and String read their defaults.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreDefaults {
+    int32 count
+    float64 ratio
+    boolean flag
+    String label
+    CONSTANT int32 LIMIT = 100
+    CONSTANT String NAME = "core"
+
+    INIT() { }
+}

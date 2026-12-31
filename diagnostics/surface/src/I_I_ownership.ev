@@ -1,0 +1,127 @@
+// diagnostics / surface / src/I_I_ownership.ev — Section I.I, ownership and references: owning vs borrowing, reference forms.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfII {
+    INIT() { }
+
+    METHOD ownVsBorrowMakeWidget() RETURNS OwnVsBorrowWidget {
+        RETURN (CREATE OwnVsBorrowWidget())
+    }
+
+    // a1_I_I_i_a_ownVsBorrow — owning handle vs borrow (I.I.i(a)).
+    //
+    // COVERS: I.I.i.a
+    //
+    // Verbatim from Constitution Article I, line 2196. The rule separates the two
+    // things a name can be: an OWNING handle (`:=`, one owner, non-copyable) and a
+    // BORROW (`=@`, observes, owns nothing).
+    //
+    // The commented ERROR line is left exactly as the constitution has it — it is
+    // part of the example, not something to uncomment. What it asserts (`=` cannot
+    // duplicate an owning handle) is a REJECTION and therefore the battery's job,
+    // not a smoke's; a smoke can only prove the positive direction.
+    //
+    // Context added: `OwnVsBorrowWidget` and `makeWidget()`, which the surrounding prose assumes
+    // and the block does not declare.
+    //
+    // Ported from smokes/a1_I_I_i_a_ownVsBorrow.
+    METHOD surf_I_I_i_a_ownVsBorrow(MUTABLE REFERENCE evTest::TestRunner t) {
+        // The runner is `t` here: the constitution's example names its own borrow `r`.
+        t->beginSection("a1_I_I_i_a_ownVsBorrow")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        OwnVsBorrowWidget w := CREATE OwnVsBorrowWidget()            // owns — constructed via :=
+        OwnVsBorrowWidget w2 := .ownVsBorrowMakeWidget()             // owns — moved from a method result
+        // OwnVsBorrowWidget w3 = w                        // ERROR — owning handle is non-copyable; no two owners
+        REFERENCE OwnVsBorrowWidget r =@ w                // borrow — observes w, owns nothing
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // Both owning handles are live and independent.
+        t->expectBool("w->identifier() != 7", w->identifier() != 7, FALSE)
+        t->expectBool("w2->identifier() != 7", w2->identifier() != 7, FALSE)
+        // The borrow observes the same object it was taken from.
+        t->expectBool("r->identifier() != w->identifier()", r->identifier() != w->identifier(), FALSE)
+    }
+
+    // a1_I_I_iv_b_mutableReference — writing through a borrow (I.I.iv(b)).
+    //
+    // COVERS: I.I.iv.b
+    //
+    // Verbatim from Constitution Article I, line 2336. A MUTABLE REFERENCE is the
+    // writable borrow, and the rule shows it working over both element kinds: a
+    // PRIMITIVE, where the write is a plain assignment through the name, and a CLASS,
+    // where it is "ordinary method syntax" with no special spelling at the call site.
+    //
+    // The point being made is that a mutable borrow does NOT change how you write the
+    // code — only what you are permitted to do — so both halves are asserted by
+    // observing the effect on the ORIGINAL, which is what a borrow write must reach.
+    //
+    // The commented line is the rule's rejection half (MUTABLE REFERENCE may not be a
+    // class FIELD) and is left exactly as the article has it; rejections belong to
+    // the battery.
+    //
+    // Context added: `counts` and `w`, which the block does not declare. The enum
+    // `Color` (with RED) lives in enums.ev, per E9031.
+    //
+    // Ported from smokes/a1_I_I_iv_b_mutableReference.
+    METHOD surf_I_I_iv_b_mutableReference(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_I_iv_b_mutableReference")
+        int32[] counts = [10, 20]
+        MutableReferenceWidget w := CREATE MutableReferenceWidget()
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        MUTABLE REFERENCE int32 m =@ counts[0]
+        m = m + 1                              // write through a MUTABLE REFERENCE to a primitive
+        MUTABLE REFERENCE MutableReferenceWidget mw =@ w
+        mw->recolor(RED)                       // write through one to a class — ordinary method syntax
+        // CLASS C { MUTABLE REFERENCE MutableReferenceWidget field }   // ERROR — MUTABLE REFERENCE not allowed on a class field
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The primitive write reached the ORIGINAL array, not a copy.
+        r->expectBool("counts[0] != 11", counts[0] != 11, FALSE)
+        r->expectBool("counts[1] != 20", counts[1] != 20, FALSE)
+        // The method call through the borrow mutated the ORIGINAL widget.
+        r->expectBool("w->shadeOf() != Color.RED", w->shadeOf() != Color.RED, FALSE)
+    }
+
+    // a1_I_I_iv_d_referenceLifetime — a borrow's lifetime ends at last use (I.I.iv(d)).
+    //
+    // COVERS: I.I.iv.d
+    //
+    // Verbatim from Constitution Article I, line 2374. The rule is non-lexical
+    // lifetimes: the container cannot be mutated WHILE a borrow is alive, but the
+    // borrow dies at its LAST USE, not at the end of the block — so the same mutation
+    // that was rejected above becomes legal below, and the name can then be rebound.
+    //
+    // That ordering is the whole content of the rule, and it is what this smoke
+    // pins: the append AFTER the last use must compile and take effect.
+    //
+    // Context added: `scores`, which the block does not declare.
+    //
+    // Ported from smokes/a1_I_I_iv_d_referenceLifetime.
+    METHOD surf_I_I_iv_d_referenceLifetime(MUTABLE REFERENCE evTest::TestRunner t) {
+        // The runner is `t` here: the constitution's example names its own borrow `r`.
+        t->beginSection("a1_I_I_iv_d_referenceLifetime")
+        Array[int32] scores := CREATE Array[int32]()
+        $? := scores->append(10)
+        $? := scores->append(20)
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        REFERENCE int32 r =@ scores[0]        // reference established
+        // scores->append(99)                  // ERROR — cannot mutate scores while r is alive
+        printline((r INTO String))          // last use of r — its lifetime ends here
+        scores->append(99)                    // permitted now — r's lifetime has ended
+        r =@ scores[1]                        // OK — rebind after the previous lifetime ended
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The mutation after the borrow died actually took effect...
+        t->expectBool("scores->size() != 3", scores->size() != 3, FALSE)
+        // ...and the rebind observes the second element.
+        t->expectBool("r != 20", r != 20, FALSE)
+    }
+}

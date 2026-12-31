@@ -1,4 +1,4 @@
-// Regex.ev
+// Regex.ev — a compiled PCRE2 regular expression over String input.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -8,8 +8,8 @@ MODULE Regex
 
 // PCRE2 is bound directly wherever the boundary allows. The five `ev_regex_*`
 // calls are the C functions in native/regex_native.c, each standing in for one
-// PCRE2 call the compiler cannot bind yet (see regex_native.h for which, and
-// the issue that removes it). All logic lives here and in MatchIterator.ev.
+// PCRE2 call the compiler cannot bind yet (see regex_native.h for which).
+// All logic lives here and in MatchIterator.ev.
 
 FOREIGN_TYPE BIND (pcre2_code_8 *) Pcre2Code
 FOREIGN_TYPE BIND (pcre2_match_data_8 *) Pcre2MatchData
@@ -51,15 +51,30 @@ FOREIGN BIND pcre2_match_8(Pcre2Code code, binary[] subject, C.size_t length, C.
 /// says why, `match` is FALSE, the `find` family fails, and `replace` returns
 /// its input unchanged.
 CLASS Regex {
+    // The pattern text as given.
     PRIVATE String source
+    // The flag letters as given.
     PRIVATE String flags
+    // Why compiling failed, or "".
     PRIVATE String error
+    // The compiled pattern, valid only while compiled and not released.
     PRIVATE opaque code
+    // Whether the pattern compiled.
     PRIVATE boolean compiled
+    // Whether close() has run.
     PRIVATE boolean released
+    // The number of capture groups, not counting group 0.
     PRIVATE int32 groups
+    // Slot g: group g's name, "" when unnamed.
     PRIVATE String[] names
 
+    /// Compiles pattern with the flags in flagStr (see the class).
+    ///
+    /// A pattern that fails to compile still makes a Regex; getError() says
+    /// why. Flag letters other than i, m, s, x and a are ignored.
+    ///
+    /// Cost:    one PCRE2 compile (two when it fails), plus O(pattern length).
+    /// Fails:   never.
     INIT(REFERENCE String pattern, REFERENCE String flagStr) {
         .source := pattern->clone()
         .flags := flagStr->clone()
@@ -84,7 +99,7 @@ CLASS Regex {
             options = options BOR FOREIGN::PCRE2_EXTENDED
         }
         binary[] patternBytes = Utf8Bytes.bytesOf(pattern)
-        // TODO(gh #387): store `compiledCode` straight into `.code` once a typed
+        // TODO: store `compiledCode` straight into `.code` once a typed
         // local can be assigned to an opaque field. Until then the field takes a
         // copy (a call result, which does lower) and the local is freed: one
         // wasted pattern copy per CREATE. The local itself is needed, because
@@ -110,7 +125,12 @@ CLASS Regex {
         }
     }
 
-    /// TRUE iff the pattern matches anywhere in `input`.
+    /// Whether the pattern matches anywhere in `input`.
+    ///
+    /// FALSE when the pattern did not compile or the Regex is closed.
+    ///
+    /// Cost:    O(length of input) to encode it, plus one PCRE2 search.
+    /// Fails:   never.
     METHOD match(REFERENCE String input) RETURNS (boolean result) {
         result = FALSE
         IF usable() THEN {
@@ -128,7 +148,12 @@ CLASS Regex {
         RETURN (result)
     }
 
-    /// The first match in `input`. FAILURE when there is none.
+    /// The first match in `input`.
+    ///
+    /// Cost:    O(length of input), plus up to three PCRE2 searches (the walk
+    ///          looks one match ahead).
+    /// Fails:   STATUS FAILURE when nothing matches, the pattern did not
+    ///          compile, or the Regex is closed.
     METHOD find(REFERENCE String input) RETURNS (Match m | STATUS s) {
         IF find(input, 0) THEN {
             m := $=
@@ -138,8 +163,13 @@ CLASS Regex {
         RETURN (s)
     }
 
-    /// The first match that starts at or after character `fromIndex`. FAILURE
-    /// when there is none, or `fromIndex` is outside `0..input->length()`.
+    /// The first match that starts at or after character `fromIndex`.
+    ///
+    /// Cost:    O(length of input), plus up to three PCRE2 searches (the walk
+    ///          looks one match ahead).
+    /// Fails:   STATUS FAILURE when fromIndex is outside 0 ... input->length(),
+    ///          nothing matches, the pattern did not compile, or the Regex is
+    ///          closed.
     METHOD find(REFERENCE String input, int64 fromIndex) RETURNS (Match m | STATUS s) {
         IF (fromIndex < 0) OR (fromIndex > input->length()) THEN {
             s = FAILURE(("fromIndex $1 is outside the input (length $2)")->format(fromIndex, input->length()))
@@ -154,8 +184,13 @@ CLASS Regex {
         RETURN (s)
     }
 
-    /// Every match in `input`, found lazily as the loop asks:
-    /// `FOR m IN re->matches(s) { … }`.
+    /// Every match in `input`, found lazily as the loop asks.
+    ///
+    /// For `FOR m IN re->matches(s) { … }`. Empty when the pattern did not
+    /// compile or the Regex is closed.
+    ///
+    /// Cost:    O(length of input) to copy it; matches are found as iterated.
+    /// Fails:   never.
     METHOD matches(REFERENCE String input) RETURNS (MatchSequence sequence) {
         IF usable() THEN {
             UNSAFE {
@@ -172,6 +207,11 @@ CLASS Regex {
     }
 
     /// Every match in `input`, collected.
+    ///
+    /// Empty when the pattern did not compile or the Regex is closed.
+    ///
+    /// Cost:    O(length of input), plus the searches.
+    /// Fails:   never.
     METHOD findAll(REFERENCE String input) RETURNS (Match[] all) {
         MatchIterator it := walk(input, 0)
         WHILE it->hasNext() DO {
@@ -183,9 +223,13 @@ CLASS Regex {
         RETURN (all)
     }
 
-    /// The pieces of `input` between matches. Every piece is kept, including
-    /// empty ones at either end, and capture groups are not spliced in: `,`
-    /// over "a,,b," gives ["a", "", "b", ""]. No match gives [input].
+    /// The pieces of `input` between matches.
+    ///
+    /// Every piece is kept, including empty ones at either end, and capture
+    /// groups are not spliced in: `,` over "a,,b," gives ["a", "", "b", ""]. No
+    /// match gives [input].
+    ///
+    /// Fails:   never.
     METHOD split(REFERENCE String input) RETURNS (String[] parts) {
         int64 last = 0
         MatchIterator it := walk(input, 0)
@@ -200,10 +244,14 @@ CLASS Regex {
         RETURN (parts)
     }
 
-    /// `input` with every match replaced. In `replacement`, `$n` and `${n}`
-    /// insert group n, `${name}` inserts a named group, and `$$` is a literal
-    /// `$`. A group that does not exist or did not take part inserts nothing;
-    /// any other `$` is literal.
+    /// A copy of `input` with every match replaced.
+    ///
+    /// In `replacement`, `$n` and `${n}` insert group n, `${name}` inserts a
+    /// named group, and `$$` is a literal `$`. A group that does not exist or
+    /// did not take part inserts nothing; any other `$` is literal.
+    ///
+    /// Cost:    O(length of input + output), plus the searches.
+    /// Fails:   never; an unusable pattern returns input unchanged.
     METHOD replace(REFERENCE String input, REFERENCE String replacement) RETURNS (String result) {
         DynamicString out := CREATE()
         int64 last = 0
@@ -221,10 +269,14 @@ CLASS Regex {
         RETURN (result)
     }
 
-    /// Group `groupIndex` of the first match in `input` (group 0 is the whole
-    /// match). FAILURE when the pattern does not match, the index is out of
-    /// range, or the group did not take part. A group that matched the empty
-    /// string is SUCCESS with "".
+    /// The text of group `groupIndex` of the first match in `input`.
+    ///
+    /// Group 0 is the whole match. A group that matched the empty string is
+    /// SUCCESS with "".
+    ///
+    /// Fails:   STATUS FAILURE when nothing matches, groupIndex is out of
+    ///          range, the group did not take part, the pattern did not
+    ///          compile, or the Regex is closed.
     METHOD captureGroup(REFERENCE String input, int32 groupIndex) RETURNS (String group | STATUS s) {
         IF find(input, 0) THEN {
             Match m := $=
@@ -238,12 +290,17 @@ CLASS Regex {
     }
 
     /// The number of capture groups, not counting group 0.
+    ///
+    /// Returns: 0 when the pattern did not compile.
+    /// Fails:   never.
     METHOD groupCount() RETURNS (int32 count) {
         count = .groups
         RETURN (count)
     }
 
     /// The pattern's named groups, in group-number order.
+    ///
+    /// Fails:   never.
     METHOD groupNames() RETURNS (String[] named) {
         FOR (int32 g = 1; g <= .groups; g++) {
             IF NOT .names[g]->isEmpty() THEN {
@@ -253,9 +310,12 @@ CLASS Regex {
         RETURN (named)
     }
 
-    /// Free the compiled pattern now rather than when the Regex is dropped.
+    /// Frees the compiled pattern now rather than when the Regex is dropped.
+    ///
     /// Safe to call twice. Sequences and iterators already made keep working:
     /// they hold their own copy.
+    ///
+    /// Fails:   never.
     MODIFY METHOD close() {
         IF usable() THEN {
             UNSAFE {
@@ -265,23 +325,34 @@ CLASS Regex {
         .released = TRUE
     }
 
+    /// The pattern text this Regex was created from.
+    ///
+    /// Fails:   never.
     METHOD getSource() RETURNS (String result) {
         result := .source->clone()
         RETURN (result)
     }
 
     /// Why the pattern failed to compile, or "" if it compiled.
+    ///
+    /// Fails:   never.
     METHOD getError() RETURNS (String result) {
         result := .error->clone()
         RETURN (result)
     }
 
+    /// Whether the pattern compiled and close() has not run.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD usable() RETURNS boolean {
         RETURN (.compiled AND (NOT .released))
     }
 
-    /// A walk over `input` from character `fromIndex`; empty when the pattern
-    /// is not usable.
+    /// A walk over `input` from character `fromIndex`.
+    ///
+    /// Empty when the pattern is not usable.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD walk(REFERENCE String input, int64 fromIndex) RETURNS (MatchIterator it) {
         IF usable() THEN {
             UNSAFE {
@@ -297,7 +368,13 @@ CLASS Regex {
         RETURN (it)
     }
 
-    /// Fill `.groups` and `.names` (slot g holds group g's name, "" if unnamed).
+    /// Fills `.groups` and `.names` from the compiled pattern.
+    ///
+    /// Slot g of `.names` holds group g's name, "" if unnamed.
+    ///
+    /// Expects: the pattern compiled.
+    /// Cost:    O(groups + names).
+    /// Fails:   never.
     PRIVATE MODIFY METHOD readGroups() {
         uint32 captureCount = 0
         uint32 nameCount = 0
@@ -330,7 +407,10 @@ CLASS Regex {
     }
 
 
-    /// Append `replacement` to `out`, expanding `$n`, `${n}`, `${name}`, `$$`.
+    /// Appends `replacement` to `out`, expanding `$n`, `${n}`, `${name}`, `$$`.
+    ///
+    /// Cost:    O(length of replacement + inserted text).
+    /// Fails:   never.
     PRIVATE METHOD expandInto(MUTABLE REFERENCE DynamicString out, REFERENCE String replacement, REFERENCE Match m) {
         int64 n = replacement->length()
         int64 i = 0
@@ -372,7 +452,12 @@ CLASS Regex {
         }
     }
 
-    /// Append group `ref` of `m`: a number if `ref` is all digits, else a name.
+    /// Appends group `ref` of `m` to `out`.
+    ///
+    /// `ref` is read as a number when it converts to int32, else as a name.
+    /// Appends nothing when the group does not exist or did not take part.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD appendGroup(MUTABLE REFERENCE DynamicString out, REFERENCE Match m, REFERENCE String ref) {
         IF ref INTO int32 THEN {
             int32 number = $=
@@ -389,6 +474,9 @@ CLASS Regex {
         }
     }
 
+    /// Frees the compiled pattern unless close() already did.
+    ///
+    /// Fails:   never.
     CLEANUP {
         IF .compiled AND (NOT .released) THEN {
             UNSAFE {

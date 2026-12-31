@@ -1,0 +1,14 @@
+// Crate.ev — a type the surf_I_I_v_refLifetimeSmoke case uses, ported from smokes/refLifetimeSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// Owns a holder.
+CLASS Crate {
+    Peek held
+    INIT(Peek p) { .held := p }
+    METHOD len() RETURNS int64 { RETURN (.held->len()) }
+}

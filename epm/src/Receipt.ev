@@ -1,41 +1,62 @@
-// Receipt.ev — the receipt beside every package artifact (design §4).
-//
-// `epm package` writes one per host target; `epm publish` (P4) reads them all and
-// refuses any disagreement, so the receipt is what lets machines that share no
-// filesystem cooperate on a release. Step 1b.8 adds three facts to §4's shape:
-// `emit` (§19: a release is built by one emitter), `dirty` (§17.1: the tree had
-// uncommitted changes) and the deployment target as `runtime.macosMin` (R3).
-// `repository` waits for WH1 (§24.1); adding it later changes nothing here.
-//
-// Written by hand in ONE fixed layout, key order as §4 lists it, so a receipt
-// reads well in a diff and a write of what was read is byte-for-byte the same.
-// Every string goes through JsonParser.emitString, as LockFile's do. On macOS a
-// library records its install name and Homebrew formula; P2 adds Linux's soname
-// and apt package.
+// Receipt.ev — the receipt beside every package artifact.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
+//
+// `epm package` writes one per host target; `epm publish` is to read them all
+// and refuse any disagreement, so the receipt is what lets machines that share
+// no filesystem cooperate on a release. Beside the identity, artifacts and
+// runtime needs it records `emit` (a release is built by one emitter), `dirty`
+// (the tree had uncommitted changes) and the deployment target as
+// `runtime.macosMin`. A `repository` field is not written yet; adding it later
+// changes nothing here.
+//
+// Written pretty through Json's writer, key order fixed, so a receipt reads
+// well in a diff and a write of what was read is byte-for-byte the same. On macOS a
+// library records its install name and Homebrew formula; Linux's soname and apt
+// package are not recorded yet.
 
 MODULE epm
 
+/// One package's receipt: what it is, where it came from, what it needs to
+/// run, and how it was built and signed. Packager fills it through the setters
+/// and writes toJson(); parse() reads one back.
 CLASS Receipt {
+    // The module's name.
     INTERNAL String name
+    // The module's version.
     INTERNAL String version
+    // The target the package was built for.
     INTERNAL String target
+    // The git revision built.
     INTERNAL String revision
+    // Whether the work tree had uncommitted changes.
     INTERNAL boolean dirty
+    // The archive's mtime.
     INTERNAL int64 sourceDateEpoch
+    // The emitter the build used.
     INTERNAL String emit
+    // The files the package produced.
     INTERNAL ReceiptArtifact[] artifacts
+    // The executables the package ships.
     INTERNAL String[] binaries
+    // The oldest macOS the package runs on.
     INTERNAL String macosMin             // "" = null: not a macOS package
+    // The libraries the user installs to run it.
     INTERNAL ReceiptLibrary[] libraries
+    // The clang version that built it.
     INTERNAL String clang
+    // The evc version that built it.
     INTERNAL String evc
+    // The epm version that built it.
     INTERNAL String epm
+    // Whether the signature is ad hoc.
     INTERNAL boolean adhoc
 
+    /// Creates an empty receipt: not dirty, epoch 0, signed ad hoc.
+    ///
+    /// Fails:   never.
     INIT() {
         .dirty = FALSE
         .sourceDateEpoch = 0
@@ -45,34 +66,54 @@ CLASS Receipt {
     // ── what Packager fills in ──────────────────────────────────────────
 
     /// The module's name and version, and the target the package was built for.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setIdentity(REFERENCE String n, REFERENCE String v, REFERENCE String t) {
         .name := n->clone()
         .version := v->clone()
         .target := t->clone()
     }
-    /// The git revision built (§17.1: `publish` tags it), whether the work tree had
-    /// uncommitted changes, and the archive's mtime (§6.5).
+    /// Records the source revision, dirty flag and archive mtime.
+    ///
+    /// The git revision built (`publish` tags it), whether the work tree had
+    /// uncommitted changes, and the archive's mtime.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setSource(REFERENCE String rev, boolean isDirty, int64 epoch) {
         .revision := rev->clone()
         .dirty = isDirty
         .sourceDateEpoch = epoch
     }
-    /// The emitter that built it, "cxx" or "llvm" (§19: a release uses one).
+    /// The emitter that built it, "cxx" or "llvm" (a release uses one).
+    ///
+    /// Fails:   never.
     MODIFY METHOD setEmit(REFERENCE String e) { .emit := e->clone() }
     /// One file the package produced, with the SHA-256 and size `publish` verifies.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addArtifact(REFERENCE String kind, REFERENCE String file, REFERENCE String sha256, int64 size) {
         .artifacts[.artifacts.length] := CREATE ReceiptArtifact(kind->clone(), file->clone(), sha256->clone(), size)
     }
     /// An executable in the tree, relative to its root ("bin/hello").
+    ///
+    /// Fails:   never.
     MODIFY METHOD addBinary(REFERENCE String path) { .binaries[.binaries.length] := path->clone() }
-    /// The oldest macOS every image runs on (R3); "" writes null, for Linux.
+    /// The oldest macOS every image runs on; "" writes null, for Linux.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setMacosMin(REFERENCE String m) { .macosMin := m->clone() }
+    /// Adds a runtime library the user must install.
+    ///
     /// A library the user installs to run it: its nativeDeps entry, the install
     /// name the image records, and the Homebrew formula that provides it.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addLibrary(REFERENCE String package, REFERENCE String installName, REFERENCE String brew) {
         .libraries[.libraries.length] := CREATE ReceiptLibrary(package->clone(), installName->clone(), brew->clone())
     }
     /// The clang, evc and epm versions that built it.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setToolchain(REFERENCE String clangVersion, REFERENCE String evcVersion, REFERENCE String epmVersion) {
         .clang := clangVersion->clone()
         .evc := evcVersion->clone()
@@ -81,147 +122,170 @@ CLASS Receipt {
 
     // ── writing ─────────────────────────────────────────────────────────
 
-    /// The receipt as JSON, in the one layout.
+    /// The receipt as JSON, pretty, ending in one newline.
+    ///
+    /// `runtime.glibc` and `signing.identity` are always null and
+    /// `signing.notarized` false.
+    ///
+    /// Cost:    O(n) in the size of the output.
+    /// Fails:   never; the writer refuses nothing a fixed shape writes.
     METHOD toJson() RETURNS String {
-        JsonParser j := CREATE()
-        DynamicString out := CREATE()
-        out->append("{\n  \"schema\": 1,\n")
-        out->append(("  \"name\"$: $1,\n")->format(j->emitString(.name)))
-        out->append(("  \"version\"$: $1,\n")->format(j->emitString(.version)))
-        out->append(("  \"target\"$: $1,\n")->format(j->emitString(.target)))
-        out->append(("  \"revision\"$: $1,\n")->format(j->emitString(.revision)))
-        out->append(("  \"dirty\"$: $1,\n")->format(boolText(.dirty)))
-        out->append(("  \"sourceDateEpoch\"$: $1,\n")->format(.sourceDateEpoch))
-        out->append(("  \"emit\"$: $1,\n")->format(j->emitString(.emit)))
-        out->append("  \"artifacts\": [\n")
+        Json::JsonWriter w := CREATE Json::JsonWriter(Json::JsonLayout.PRETTY)
+        $? = w->beginObject()
+        $? = w->putKey("schema")
+        $? = w->putInt64(1)
+        putText(w, "name", .name)
+        putText(w, "version", .version)
+        putText(w, "target", .target)
+        putText(w, "revision", .revision)
+        $? = w->putKey("dirty")
+        $? = w->putBool(.dirty)
+        $? = w->putKey("sourceDateEpoch")
+        $? = w->putInt64(.sourceDateEpoch)
+        putText(w, "emit", .emit)
+        $? = w->putKey("artifacts")
+        $? = w->beginArray()
         FOR i = 0 UNTIL .artifacts.length {
             REFERENCE ReceiptArtifact a =@ .artifacts[i]
-            out->append(("    { \"kind\"$: $1, \"file\"$: $2, \"sha256\"$: $3, \"size\"$: $4 }")->format(
-                j->emitString(a.kind), j->emitString(a.file), j->emitString(a.sha256), a.size))
-            out->append(separator(i, .artifacts.length))
+            $? = w->beginObject()
+            putText(w, "kind", a.kind)
+            putText(w, "file", a.file)
+            putText(w, "sha256", a.sha256)
+            $? = w->putKey("size")
+            $? = w->putInt64(a.size)
+            $? = w->endObject()
         }
-        out->append("  ],\n  \"binaries\": [\n")
-        FOR i = 0 UNTIL .binaries.length {
-            out->append(("    $1")->format(j->emitString(.binaries[i])))
-            out->append(separator(i, .binaries.length))
-        }
-        out->append("  ],\n  \"runtime\": {\n    \"glibc\": null,\n")
-        out->append(("    \"macosMin\"$: $1,\n    \"libraries\"$: [\n")->format(stringOrNull(.macosMin)))
-        FOR i = 0 UNTIL .libraries.length {
-            REFERENCE ReceiptLibrary l =@ .libraries[i]
-            out->append(("      { \"package\"$: $1, \"installName\"$: $2, \"brew\"$: $3 }")->format(
-                j->emitString(l.package), j->emitString(l.installName), j->emitString(l.brew)))
-            out->append(separator(i, .libraries.length))
-        }
-        out->append("    ]\n  },\n")
-        out->append(("  \"toolchain\"$: { \"clang\"$: $1, \"evc\"$: $2, \"epm\"$: $3 },\n")->format(
-            j->emitString(.clang), j->emitString(.evc), j->emitString(.epm)))
-        out->append(("  \"signing\"$: { \"adhoc\"$: $1, \"identity\"$: null, \"notarized\"$: false }\n}\n")->format(boolText(.adhoc)))
-        RETURN (out->toString())
+        $? = w->endArray()
+        $? = w->putKey("binaries")
+        $? = w->beginArray()
+        FOR i = 0 UNTIL .binaries.length { $? = w->putString(.binaries[i]) }
+        $? = w->endArray()
+        writeRuntime(w)
+        $? = w->putKey("toolchain")
+        $? = w->beginObject()
+        putText(w, "clang", .clang)
+        putText(w, "evc", .evc)
+        putText(w, "epm", .epm)
+        $? = w->endObject()
+        $? = w->putKey("signing")
+        $? = w->beginObject()
+        $? = w->putKey("adhoc")
+        $? = w->putBool(.adhoc)
+        $? = w->putKey("identity")
+        $? = w->putNull()
+        $? = w->putKey("notarized")
+        $? = w->putBool(FALSE)
+        $? = w->endObject()
+        $? = w->endObject()
+        RETURN (("$1\n")->format(w->result()))
     }
 
-    /// JSON's spelling of a boolean.
-    METHOD boolText(boolean b) RETURNS String {
-        IF b THEN { RETURN ("true") }
-        RETURN ("false")
+    /// `runtime`: glibc (null), macosMin (null for "", a Linux package) and the libraries.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD writeRuntime(MUTABLE REFERENCE Json::JsonWriter w) {
+        $? = w->putKey("runtime")
+        $? = w->beginObject()
+        $? = w->putKey("glibc")
+        $? = w->putNull()
+        $? = w->putKey("macosMin")
+        IF .macosMin->isEmpty() THEN { $? = w->putNull() } ELSE { $? = w->putString(.macosMin) }
+        $? = w->putKey("libraries")
+        $? = w->beginArray()
+        FOR i = 0 UNTIL .libraries.length {
+            REFERENCE ReceiptLibrary l =@ .libraries[i]
+            $? = w->beginObject()
+            putText(w, "package", l.package)
+            putText(w, "installName", l.installName)
+            putText(w, "brew", l.brew)
+            $? = w->endObject()
+        }
+        $? = w->endArray()
+        $? = w->endObject()
     }
-    /// A JSON string, or `null` for "" (an absent macosMin).
-    METHOD stringOrNull(REFERENCE String s) RETURNS String {
-        IF s->isEmpty() THEN { RETURN ("null") }
-        JsonParser j := CREATE()
-        RETURN (j->emitString(s))
-    }
-    /// ",\n" between the items of a list, "\n" after its last.
-    METHOD separator(int64 i, int64 count) RETURNS String {
-        IF i + 1 < count THEN { RETURN (",\n") }
-        RETURN ("\n")
+
+    /// One string member: the key, then the text.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD putText(MUTABLE REFERENCE Json::JsonWriter w, REFERENCE String key, REFERENCE String text) {
+        $? = w->putKey(key)
+        $? = w->putString(text)
     }
 
     // ── reading ─────────────────────────────────────────────────────────
 
-    /// Fill this receipt from JSON text. FAILURE when it is not a JSON object,
-    /// its schema is not 1, or it lacks a name, version or target — what
-    /// `epm publish` cannot do without.
-    MODIFY METHOD parse(REFERENCE String text) RETURNS STATUS {
-        JsonParser j := CREATE()
-        JsonValue root := j->parse(text)
-        IF NOT root->isObject() THEN { RETURN (FAILURE("Receipt: not a JSON object")) }
-        int64 schema = intField(root, "schema")
-        IF schema != 1 THEN { RETURN (FAILURE(("Receipt: schema $1 is not 1")->format(schema))) }
-        // Named one by one: a loop over an array literal mis-emits (gh #584).
-        IF stringField(root, "name")->isEmpty() THEN { RETURN (FAILURE("Receipt: no name")) }
-        IF stringField(root, "version")->isEmpty() THEN { RETURN (FAILURE("Receipt: no version")) }
-        IF stringField(root, "target")->isEmpty() THEN { RETURN (FAILURE("Receipt: no target")) }
-        setIdentity(stringField(root, "name"), stringField(root, "version"), stringField(root, "target"))
-        setSource(stringField(root, "revision"), boolField(root, "dirty"), intField(root, "sourceDateEpoch"))
-        setEmit(stringField(root, "emit"))
-        readArtifacts(root)
-        int64 b = indexOf(root, "binaries")
-        IF b >= 0 THEN {
-            REFERENCE JsonValue list =@ root.fieldValues[b]
-            FOR k = 0 UNTIL list.items->size() { addBinary(list.items[k].strVal) }
+    /// Fills this receipt from JSON text.
+    ///
+    /// Artifacts, binaries and libraries are appended to any already held.
+    ///
+    /// Cost:    O(n) in the length of text.
+    /// `shownFile` is the receipt's path as an error names it.
+    ///
+    /// Fails:   STATUS FAILURE, EPM0725 in `why`, when it is not well-formed JSON
+    ///          (located at the line and the column), not a JSON object, its
+    ///          schema is not 1, or it lacks a name, version or target — what
+    ///          `epm publish` cannot do without.
+    MODIFY METHOD parse(REFERENCE String text, REFERENCE String shownFile, MUTABLE REFERENCE EpmError why) RETURNS STATUS {
+        DataValue doc := CREATE DataValue()
+        Json::JsonError parts := CREATE Json::JsonError()
+        String at := ("in $1")->format(shownFile)
+        IF JsonRead.parseText(text, "Receipt", parts) THEN { doc := $RETURNED }
+        ELSE {
+            IF parts->line() > 0 THEN { at := ("in $1, line $2, column $3")->format(shownFile, parts->line(), parts->column()) }
+            why := ErrorReport.newError("EPM0725", at, parts->reason(), "")
+            RETURN (FAILURE($ERR_MESSAGE))
         }
-        readRuntime(root)
-        int64 t = indexOf(root, "toolchain")
-        IF t >= 0 THEN {
-            REFERENCE JsonValue tc =@ root.fieldValues[t]
-            setToolchain(stringField(tc, "clang"), stringField(tc, "evc"), stringField(tc, "epm"))
+        int64 root = doc->root()
+        IF NOT JsonRead.isObject(doc, root) THEN {
+            why := ErrorReport.newError("EPM0725", at, "not a JSON object", "")
+            RETURN (FAILURE("Receipt: not a JSON object"))
         }
-        int64 sg = indexOf(root, "signing")
-        IF sg >= 0 THEN { .adhoc = boolField(root.fieldValues[sg], "adhoc") }
+        int64 schema = JsonRead.intField(doc, root, "schema")
+        IF schema != 1 THEN {
+            why := ErrorReport.newError("EPM0725", ("$1, \"schema\"")->format(at), ("schema $1, not 1")->format(schema), "")
+            RETURN (FAILURE(("Receipt: schema $1 is not 1")->format(schema)))
+        }
+        // Named one by one: a loop over an array literal mis-emits.
+        String missing = ""
+        IF JsonRead.stringField(doc, root, "name")->isEmpty() THEN { missing = "name" }
+        ELSE IF JsonRead.stringField(doc, root, "version")->isEmpty() THEN { missing = "version" }
+        ELSE IF JsonRead.stringField(doc, root, "target")->isEmpty() THEN { missing = "target" }
+        IF NOT missing->isEmpty() THEN {
+            why := ErrorReport.newError("EPM0725", at, ("\"$1\" is missing")->format(missing), "")
+            RETURN (FAILURE(("Receipt: no $1")->format(missing)))
+        }
+        setIdentity(JsonRead.stringField(doc, root, "name"), JsonRead.stringField(doc, root, "version"), JsonRead.stringField(doc, root, "target"))
+        setSource(JsonRead.stringField(doc, root, "revision"), JsonRead.boolField(doc, root, "dirty"), JsonRead.intField(doc, root, "sourceDateEpoch"))
+        setEmit(JsonRead.stringField(doc, root, "emit"))
+        int64 artifactList = JsonRead.field(doc, root, "artifacts")
+        FOR k = 0 UNTIL JsonRead.arrayLength(doc, artifactList) {
+            int64 item = JsonRead.elementAt(doc, artifactList, k)
+            addArtifact(JsonRead.stringField(doc, item, "kind"), JsonRead.stringField(doc, item, "file"),
+                        JsonRead.stringField(doc, item, "sha256"), JsonRead.intField(doc, item, "size"))
+        }
+        String[] listed
+        JsonRead.appendStrings(doc, JsonRead.field(doc, root, "binaries"), listed)
+        FOR b IN listed { addBinary(b) }
+        readRuntime(doc, JsonRead.field(doc, root, "runtime"))
+        int64 tc = JsonRead.field(doc, root, "toolchain")
+        IF tc >= 0 THEN {
+            setToolchain(JsonRead.stringField(doc, tc, "clang"), JsonRead.stringField(doc, tc, "evc"), JsonRead.stringField(doc, tc, "epm"))
+        }
+        int64 sg = JsonRead.field(doc, root, "signing")
+        IF sg >= 0 THEN { .adhoc = JsonRead.boolField(doc, sg, "adhoc") }
         RETURN (SUCCESS)
     }
 
-    /// `artifacts`, each through addArtifact.
-    PRIVATE MODIFY METHOD readArtifacts(REFERENCE JsonValue root) {
-        int64 a = indexOf(root, "artifacts")
-        IF a < 0 THEN { RETURN }
-        REFERENCE JsonValue list =@ root.fieldValues[a]
-        FOR k = 0 UNTIL list.items->size() {
-            REFERENCE JsonValue item =@ list.items[k]
-            addArtifact(stringField(item, "kind"), stringField(item, "file"), stringField(item, "sha256"), intField(item, "size"))
-        }
-    }
-
     /// `runtime.macosMin` and `runtime.libraries`, through the setters.
-    PRIVATE MODIFY METHOD readRuntime(REFERENCE JsonValue root) {
-        int64 r = indexOf(root, "runtime")
-        IF r < 0 THEN { RETURN }
-        REFERENCE JsonValue runtime =@ root.fieldValues[r]
-        setMacosMin(stringField(runtime, "macosMin"))
-        int64 l = indexOf(runtime, "libraries")
-        IF l < 0 THEN { RETURN }
-        REFERENCE JsonValue list =@ runtime.fieldValues[l]
-        FOR k = 0 UNTIL list.items->size() {
-            REFERENCE JsonValue item =@ list.items[k]
-            addLibrary(stringField(item, "package"), stringField(item, "installName"), stringField(item, "brew"))
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD readRuntime(REFERENCE DataValue doc, int64 runtime) {
+        IF runtime < 0 THEN { RETURN }
+        setMacosMin(JsonRead.stringField(doc, runtime, "macosMin"))
+        int64 list = JsonRead.field(doc, runtime, "libraries")
+        FOR k = 0 UNTIL JsonRead.arrayLength(doc, list) {
+            int64 item = JsonRead.elementAt(doc, list, k)
+            addLibrary(JsonRead.stringField(doc, item, "package"), JsonRead.stringField(doc, item, "installName"), JsonRead.stringField(doc, item, "brew"))
         }
-    }
-
-    /// The position of `name` among obj's fields, or -1.
-    METHOD indexOf(REFERENCE JsonValue obj, REFERENCE String name) RETURNS int64 {
-        FOR i = 0 UNTIL obj.fieldNames.length {
-            IF obj.fieldNames[i]->equals(name) THEN { RETURN (i) }
-        }
-        RETURN (-1)
-    }
-    /// A field's text; "" when absent or not a string (null included).
-    METHOD stringField(REFERENCE JsonValue obj, REFERENCE String name) RETURNS String {
-        int64 i = indexOf(obj, name)
-        IF i < 0 THEN { RETURN ("") }
-        IF NOT obj.fieldValues[i]->isString() THEN { RETURN ("") }
-        RETURN (obj.fieldValues[i].strVal->clone())
-    }
-    /// A field's integer; 0 when absent.
-    METHOD intField(REFERENCE JsonValue obj, REFERENCE String name) RETURNS int64 {
-        int64 i = indexOf(obj, name)
-        IF i < 0 THEN { RETURN (0) }
-        RETURN (obj.fieldValues[i].intVal)
-    }
-    /// A field's boolean; FALSE when absent.
-    METHOD boolField(REFERENCE JsonValue obj, REFERENCE String name) RETURNS boolean {
-        int64 i = indexOf(obj, name)
-        IF i < 0 THEN { RETURN (FALSE) }
-        RETURN (obj.fieldValues[i].boolVal)
     }
 }

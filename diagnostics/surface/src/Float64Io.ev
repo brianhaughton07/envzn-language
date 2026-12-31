@@ -1,0 +1,56 @@
+// Float64Io.ev — a type the surf_I_D_x_foreignNativeArraySmoke case uses, ported from smokes/foreignNativeArraySmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// `float64[]` across a FOREIGN BIND (gh #412): read by C as `const double *` and, under LOAD,
+// written by C as `double *`. The C side is native/typed_arrays.c, whose prototypes the
+// C signature catalog checks exactly, so this binding is a positive case for the
+// pointer rule that compiler-battery/e2165_foreignNativeArraySmoke is the negative of.
+// `count` counts elements and is checked against the array before C runs.
+
+MODULE surface
+
+FOREIGN BIND ta_last_float64(float64[] a, C.size_t count) RETURNS float64
+FOREIGN BIND ta_fill_float64(LOAD float64[] a, C.size_t count, float64 value)
+
+CLASS Float64Io {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("float64[] as const double * and, under LOAD, double *")
+        float64[] data = [1.5, -2.25, 1.0e308, 0.5]
+        r->expectBool("C reads the fourth of 4 elements", FOREIGN::ta_last_float64(data, 4) == 0.5, TRUE)
+        r->expectBool("C reads the third of 3 elements", FOREIGN::ta_last_float64(data, 3) == 1.0e308, TRUE)
+
+        float64[] back = [0.0, 0.0, 0.0, 0.0]
+        FOREIGN::ta_fill_float64(back, 3, 1.0e308)
+        FOR i = 0 UNTIL 3 {
+            r->expectBool("C wrote the element", back[i] == 1.0e308, TRUE)
+        }
+        r->expectInt("an array longer than count keeps its length", back.length, 4)
+        r->expectBool("and C left the fourth element alone", back[3] == 0.0, TRUE)
+        float64[] fresh := CREATE(4)
+        FOREIGN::ta_fill_float64(fresh, 4, 1.0e308)
+        r->expectInt("an empty buffer's length becomes count", fresh.length, 4)
+        r->expectBool("holding C's value", fresh[3] == 1.0e308, TRUE)
+
+        boolean readRaised = FALSE
+        TRY {
+            float64 never = FOREIGN::ta_last_float64(data, 5)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            readRaised = TRUE
+        }
+        r->expectBool("reading past the array raises", readRaised, TRUE)
+        boolean writeRaised = FALSE
+        TRY {
+            FOREIGN::ta_fill_float64(back, 4096, 1.0e308)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            writeRaised = TRUE
+        }
+        r->expectBool("writing past the capacity raises", writeRaised, TRUE)
+    }
+}

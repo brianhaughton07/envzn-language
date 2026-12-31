@@ -135,6 +135,13 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         # OperatorPlan, `program.operator_plans`): which
         # method an operator calls, swapped, negated or widened — followed here.
         self.operator_plans: dict = operator_plans or {}
+        # The analyzer's signature for each lambda it typed (LambdaExpr nid →
+        # (param TypeRefs, return TypeRef), `program.symbols.lambda_signatures`),
+        # already in the receiver's terms. The driver fills it; IrLambda states it.
+        self._lambda_signatures: dict = {}
+        # The bindings an enclosing lambda adds to the frame a nested lambda reads:
+        # its parameters, name → REFERENCE type. Empty outside a lambda body.
+        self._lambda_outer: dict = {}
         # per-method state used only DURING construction (not stored on the IR):
         self._scope: dict[str, ResolvedType] = {}  # name → type (locals)
         self._scope_frames: list[
@@ -1037,11 +1044,14 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             extra_returns=tuple(self.lower_param(p) for p in (fb.extra_returns or [])),
             sets_errno_sentinel=sentinel,
             owned_return=getattr(fb, "owned_return", None),
-            marshal_impl=(
-                resolve_typeref(fb.marshal_impl, self.u)
-                if getattr(fb, "marshal_impl", None) is not None
-                else None
-            ),
+            # DEAD-CANDIDATE 2026-12-12 — a FOREIGN Dictionary return is expanded into ordinary
+            # statements by analyze/foreign_marshal.py (I.N(h.xi)), so `marshal_impl` is never
+            # stamped; remove after a clean full-suite run.
+            # marshal_impl=(
+            #     resolve_typeref(fb.marshal_impl, self.u)
+            #     if getattr(fb, "marshal_impl", None) is not None
+            #     else None
+            # ),
             # the C prototype `check_against_c_catalog` checked the binding against
             c_params=tuple(getattr(fb, "c_params", None) or ()),
             c_return=getattr(fb, "c_return", None),

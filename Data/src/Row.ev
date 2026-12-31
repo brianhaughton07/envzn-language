@@ -1,12 +1,11 @@
-// Row.ev
+// Row.ev — a lightweight, read-only VIEW of one row of a frame.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
-// Row.ev — a lightweight, read-only VIEW of one row of a frame (DESIGN §6). It
-// borrows the frame's column set and pins a row index; it owns nothing and is
-// valid only for the call it is handed to (a `withColumn` row lambda, or a
+//
+// It borrows the frame's column set and pins a row index; it owns nothing and
+// is valid only for the call it is handed to (a `withColumn` row lambda, or a
 // `FOR row IN frame` body). `text(name)` reads a cell as a String (any dtype),
 // `isBlank(name)` is the whitespace-aware null test, `emptyCount()` counts the
 // row's null-or-blank cells.
@@ -16,26 +15,39 @@
 // the live frame and lowers to a plain pointer at no cost.
 MODULE Data
 
+/// A read-only view of one row of a frame, reading cells by column name.
 CLASS Row {
+    // The frame's columns, borrowed.
     PRIVATE REFERENCE IColumn[] cols
+    // The row this view reads.
     PRIVATE int64 index
 
-    /// Pin row `i` of the column set `columns` (a frame's `.columns`). The
-    /// plain `IColumn[]` param lowers to a const reference (the `ArrayIterator`
+    /// Pins row `i` of the column set `columns` (a frame's `.columns`).
+    ///
+    /// The plain `IColumn[]` param lowers to a const reference (the `ArrayIterator`
     /// convention); `.cols` is a non-owning bind, never an owning copy.
+    ///
+    /// Fails:   never; i is not checked until a cell is read.
     INIT(REFERENCE IColumn[] columns, int64 i) {
         .cols =@ columns
         .index = i
     }
 
-    /// Reposition this view to row `i` — module-internal iterator plumbing so
-    /// `RowIterator` can reuse one Row across the walk (the view stays
-    /// read-only w.r.t. the frame's data). Not part of the public surface.
+    /// Repositions this view to row `i`.
+    ///
+    /// Module-internal iterator plumbing so `RowIterator` can reuse one Row across the
+    /// walk (the view stays read-only w.r.t. the frame's data). Not part of the public
+    /// surface.
+    ///
+    /// Fails:   never; i is not checked until a cell is read.
     INTERNAL MODIFY METHOD atRow(int64 i) {
         .index = i
     }
 
     /// The column index for `colName`, or -1.
+    ///
+    /// Cost:    O(columns).
+    /// Fails:   never.
     PRIVATE METHOD find(REFERENCE String colName) RETURNS int64 {
         int64 j = 0
         WHILE j < .cols.length DO {
@@ -49,9 +61,14 @@ CLASS Row {
         RETURN (-1)
     }
 
-    /// This row's cell in column `colName`, as a String (any dtype). A numeric
-    /// cell reads as its source text when present (byte-exact), else its
-    /// canonical form; a null cell reads as "". A missing column PANICs.
+    /// This row's cell in column `colName`, as a String (any dtype).
+    ///
+    /// A non-text cell reads as its source text when present (byte-exact), else its
+    /// canonical form; a null cell, or a cell of an unrecognised column kind, reads as "".
+    ///
+    /// Cost:    O(columns + cell length).
+    /// Fails:   PANIC DataError when there is no column named colName; ASSERT! aborts
+    ///          when the view's row is outside the column.
     METHOD text(REFERENCE String colName) RETURNS String {
         int64 idx = find(colName)
         IF idx < 0 THEN {
@@ -125,8 +142,13 @@ CLASS Row {
         }
     }
 
-    /// The cell of a `BoolColumn` — FALSE when null (check `isBlank` first when
-    /// the distinction matters). PANICs if the column is missing or not boolean.
+    /// The cell of a `BoolColumn`, FALSE when null.
+    ///
+    /// Check `isBlank` first when the null/FALSE distinction matters.
+    ///
+    /// Cost:    O(columns).
+    /// Fails:   PANIC DataError when the column is missing or not a BoolColumn; ASSERT!
+    ///          aborts when the view's row is outside the column.
     METHOD bool(REFERENCE String colName) RETURNS boolean {
         int64 idx = find(colName)
         IF idx < 0 THEN {
@@ -144,7 +166,11 @@ CLASS Row {
         }
     }
 
-    /// The cell of a `DecimalColumn` — 0 when null. PANICs if missing / not decimal.
+    /// The cell of a `DecimalColumn`, 0 when null.
+    ///
+    /// Cost:    O(columns).
+    /// Fails:   PANIC DataError when the column is missing or not a DecimalColumn;
+    ///          ASSERT! aborts when the view's row is outside the column.
     METHOD decimal(REFERENCE String colName) RETURNS decimal128 {
         int64 idx = find(colName)
         IF idx < 0 THEN {
@@ -163,8 +189,14 @@ CLASS Row {
         }
     }
 
-    /// The cell of a `TemporalColumn` as a UTC-instant `DateTime` (DATE → midnight
-    /// UTC; not for TIME) — the epoch when null. PANICs if missing / not temporal.
+    /// The cell of a `TemporalColumn` as a UTC-instant `DateTime`, the epoch when null.
+    ///
+    /// A DATE cell reads as midnight UTC; not for a TIME column.
+    ///
+    /// Cost:    O(columns).
+    /// Fails:   PANIC DataError when the column is missing or not a TemporalColumn;
+    ///          ASSERT! aborts when the column's kind is TIME or the view's row is
+    ///          outside the column.
     METHOD dateTime(REFERENCE String colName) RETURNS DateTime {
         int64 idx = find(colName)
         IF idx < 0 THEN {
@@ -183,8 +215,12 @@ CLASS Row {
         }
     }
 
-    /// The cell of a TIME `TemporalColumn` — zero when null. PANICs if missing /
-    /// not temporal (and, by the column's own contract, if the kind is not TIME).
+    /// The cell of a TIME `TemporalColumn`, zero when null.
+    ///
+    /// Cost:    O(columns).
+    /// Fails:   PANIC DataError when the column is missing or not a TemporalColumn;
+    ///          ASSERT! aborts when the column's kind is not TIME or the view's row is
+    ///          outside the column.
     METHOD timeOfDay(REFERENCE String colName) RETURNS TimeDuration {
         int64 idx = find(colName)
         IF idx < 0 THEN {
@@ -203,8 +239,11 @@ CLASS Row {
         }
     }
 
-    /// Whether this row's cell in `colName` is null or whitespace-only. A missing
-    /// column PANICs.
+    /// Whether this row's cell in `colName` is null or whitespace-only.
+    ///
+    /// Cost:    O(columns + cell length).
+    /// Fails:   PANIC DataError when there is no column named colName; ASSERT! aborts
+    ///          when the view's row is outside the column.
     METHOD isBlank(REFERENCE String colName) RETURNS boolean {
         int64 idx = find(colName)
         IF idx < 0 THEN {
@@ -215,6 +254,9 @@ CLASS Row {
     }
 
     /// The number of this row's cells that are null or blank across all columns.
+    ///
+    /// Cost:    O(columns × cell length).
+    /// Fails:   ASSERT! aborts when the view's row is outside a column.
     METHOD emptyCount() RETURNS int64 {
         int64 count = 0
         int64 j = 0

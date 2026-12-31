@@ -1,0 +1,10 @@
+exit: 1
+error [EPM0501] extern:not-found: external C/C++ library not found
+  in m0501/m0501.json, "external-dependencies"
+  'nosuchlib' >=1.0 — looked in EV_EXTERNAL_NOSUCHLIB_PREFIX in the environment, external.nosuchlib.prefix in .epmrc; epm knows no install command for this platform
+
+  Example:    "external-dependencies": [{ "package": "pcre2", "link": "library", "form": "shared", "libraries": ["pcre2-8"], "headers": ["pcre2.h"] }]  (pcre2 not installed)
+  Corrected:
+    1. install the library with the platform's package manager (the detail names the command)
+    2. export EV_EXTERNAL_<PACKAGE>_PREFIX=<folder holding include/ and lib/>
+  See: docs/specifications-implemented/external-dependencies-design.md §5.1 The ladder — `resolvePrefix`

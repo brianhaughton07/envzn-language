@@ -1,0 +1,26 @@
+// Greeter.ev — a type the surf_I_E_g_positionalParams case uses, ported from smokes/a1_I_E_g_positionalParams.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS Greeter {
+    INIT() { }
+
+    // Type before name, exactly as a local is declared — the rule's first clause.
+    METHOD greet(REFERENCE String name, int32 times) RETURNS int32 {
+        int32 i = 0
+        WHILE i < times DO {
+            i = i + 1
+        }
+        RETURN (i)
+    }
+
+    // "A method that would want an omitted argument is spelled as two overloads."
+    // This is the shape that REPLACED the default-parameter form.
+    METHOD greet(REFERENCE String name) RETURNS int32 {
+        RETURN (.greet(name, 1))
+    }
+}

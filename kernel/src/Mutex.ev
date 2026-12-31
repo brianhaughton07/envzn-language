@@ -23,7 +23,7 @@ FOREIGN BIND ev_mutex_trylock(UNSAFE.MUTEX h) RETURNS boolean
 /// `.data` outside SYNCHRONIZED is a compile error (E4110). A Mutex is shared across threads
 /// on purpose. It holds its own system mutex rather than a Lock, so SYNCHRONIZED reaches both
 /// the same way.
-TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
 CLASS Mutex[T] {
 
     // The system mutex, created in INIT and destroyed at CLEANUP.

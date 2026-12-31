@@ -1,6 +1,6 @@
 {
   "name": "Regex",
-  "version": "1.0.4+1f",
+  "version": "1.0.5+21",
   "target": "shared_library",
   "allows-foreign": true,
   "foreign": {

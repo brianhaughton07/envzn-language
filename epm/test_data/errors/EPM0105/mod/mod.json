@@ -1,0 +1,11 @@
+{
+  "name": "mod",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [
+    {
+      "name": "Networking",
+      "version": "1.0.0"
+    }
+  ]
+}

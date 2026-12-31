@@ -21,8 +21,8 @@ FINAL CLASS EntryOptions[T] {
     /// Lets options declare its arguments, parses argv, and loads the values into options.
     ///
     /// Returns: -1 when options is loaded and the program should start; 0 after `--help` or
-    ///          `-h` printed the usage; 2 when the command line was wrong and the problem and
-    ///          the usage went to standard error.
+    ///          `-h` printed the usage; 2 when the command line was wrong and the problem went
+    ///          to standard error.
     /// Fails:   never.
     METHOD fill(REFERENCE String[] argv, MUTABLE REFERENCE T options) RETURNS int32 {
         CommandLineArguments args := CREATE CommandLineArguments(argv)
@@ -34,7 +34,8 @@ FINAL CLASS EntryOptions[T] {
             }
         }
         ELSE {
-            usageError($ERR_MESSAGE, args)
+            String what, String detail, String fix, String suggestion := args->problem()
+            usageError(what, detail, fix, suggestion, args)
             RETURN (2)
         }
         STATUS loaded = options->load(args)
@@ -42,16 +43,34 @@ FINAL CLASS EntryOptions[T] {
             WHEN SUCCESS: { }
             WHEN PARTIAL_SUCCESS(msg): { }
             WHEN FAILURE(msg): {
-                usageError(msg, args)
+                String typed := args->commandLine()
+                String program := DUPLICATE typed
+                IF typed->find(" ") THEN {
+                    int64 space = $RETURNED
+                    program := typed->substring(0, space)
+                }
+                usageError(msg, "", ("$1 --help")->format(program), "", args)
                 RETURN (2)
             }
         }
         RETURN (-1)
     }
 
-    /// Writes the problem, then the usage, to standard error, so a script reading standard output sees nothing.
-    PRIVATE METHOD usageError(REFERENCE String message, REFERENCE CommandLineArguments args) {
-        $? := Stdio->printlineErr(("error: $1")->format(message))
-        $? := Stdio->printErr(args->usage())
+    /// Writes the problem to standard error in the compiler's diagnostic layout, so a script
+    /// reading standard output sees nothing: the headline, where, the detail, a close name,
+    /// and the command to type instead. The usage is not repeated; the fix points at --help.
+    /// The command line was wrong and the problem went to standard error, so fill returns 2.
+    PRIVATE METHOD usageError(REFERENCE String what, REFERENCE String detail, REFERENCE String fix,
+                              REFERENCE String suggestion, REFERENCE CommandLineArguments args) {
+        $? := Stdio->printlineErr(("error: $1")->format(what))
+        $? := Stdio->printlineErr(("  at the command line: $1")->format(args->commandLine()))
+        IF NOT detail->isEmpty() THEN {
+            $? := Stdio->printlineErr(("  $1")->format(detail))
+        }
+        IF NOT suggestion->isEmpty() THEN {
+            $? := Stdio->printlineErr(("  did you mean: $1?")->format(suggestion))
+        }
+        $? := Stdio->printlineErr("")
+        $? := Stdio->printlineErr(("  Corrected:  $1")->format(fix))
     }
 }

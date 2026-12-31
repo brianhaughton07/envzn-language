@@ -1,0 +1,22 @@
+// diagnostics / core / src/LnTA.ev — the root of the teardown chain (§14 L3): each
+// level notes its id in CLEANUP, so the log records which teardowns ran, in order.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS LnTA {
+    SHARED MUTABLE REFERENCE CoreLog sink
+
+    INIT(MUTABLE REFERENCE CoreLog log) {
+        .sink =@ log
+    }
+
+    METHOD level() RETURNS int32 { RETURN (1) }
+
+    CLEANUP {
+        .sink->note(1)
+    }
+}

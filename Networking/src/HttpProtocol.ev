@@ -1,38 +1,51 @@
-// HttpProtocol.ev
+// HttpProtocol.ev — HTTP/1.1 served over one connection: read, route, answer, keep alive.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// HTTP/1.1 over one connection (design §7.1). serve() is a plain METHOD and
-// every piece of per-connection state is a local (§2.1): the RequestReader,
-// the keep-alive decision. The loop: read a request under the limits →
-// `100 Continue` when the client asks → route (exact, then prefix; 404,
-// 405 + Allow) → the handler → write → keep the connection alive unless the
-// request said `Connection: close`, it was HTTP/1.0 without keep-alive, the
-// handler set `Connection: close`, the framing failed, or the server is
-// draining (control->isDraining(): the request in hand is finished and
-// answered with `Connection: close`). Malformed → 400, oversized → 413 /
-// 431, each followed by a close. Requests on one connection are answered in
-// order.
-//
-// The router is this connection's own clone (HttpServer.newProtocol), so a
-// handler may be called here without locking anything another connection
-// holds.
+/// HTTP/1.1 over one connection. serve() is a plain METHOD and every piece of
+/// per-connection state is a local: the RequestReader, the keep-alive
+/// decision. The loop: read a request under the limits →
+/// `100 Continue` when the client asks → route (exact, then prefix; 404,
+/// 405 + Allow) → the handler → write → keep the connection alive unless the
+/// request said `Connection: close`, it was HTTP/1.0 without keep-alive, the
+/// handler set `Connection: close`, the framing failed, or the server is
+/// draining (control->isDraining(): the request in hand is finished and
+/// answered with `Connection: close`). Malformed → 400, oversized → 413 /
+/// 431, a handler's response that cannot be written as given → 500, each
+/// followed by a close. Requests on one connection are answered in
+/// order.
+///
+/// The router is this connection's own clone (HttpServer.newProtocol), so a
+/// handler may be called here without locking anything another connection
+/// holds.
 CLASS HttpProtocol IMPLEMENTS Protocol {
+    // This connection's own clone of the route table.
     PRIVATE Router routes
+    // The largest request body read, in bytes; larger is answered 413.
     PRIVATE int64 maxBodyBytes
 
-    // routes is this connection's own Router; a body over maxBodyBytes is a 413.
+    /// Creates the protocol over routes, this connection's own Router.
+    ///
+    /// The Router is taken over; a request body over maxBodyBytes is
+    /// answered 413.
+    ///
+    /// Fails:   never.
     INIT(Router routes, int64 maxBodyBytes) {
         .routes := routes
         .maxBodyBytes = maxBodyBytes
     }
 
-    // One request after another until a close; every read is bounded by the
-    // connection's I/O timeout, which Server set on the descriptor.
+    /// Serves one request after another until a close.
+    ///
+    /// Every read is bounded by the connection's I/O timeout, which Server set on the descriptor.
+    /// A framing error is answered with its status, then the connection ends.
+    ///
+    /// Returns: SUCCESS on every path; a send or read failure ends the
+    ///          connection quietly.
+    /// Fails:   never.
     METHOD serve(REFERENCE Connection c, REFERENCE ServerControl control) RETURNS STATUS {
         RequestReader reader := CREATE RequestReader(.maxBodyBytes)
         boolean open = TRUE
@@ -51,10 +64,15 @@ CLASS HttpProtocol IMPLEMENTS Protocol {
         RETURN (SUCCESS)
     }
 
-    // Reads until the reader holds a whole request or has failed: TRUE then.
-    // FALSE when the connection ended quietly — EOF or a timeout between
-    // requests, or a drain with nothing in hand. A request cut off part-way
-    // leaves the reader failed (400), so TRUE.
+    /// Reads until the reader holds a whole request or has failed.
+    ///
+    /// Sends `100 Continue` when the request asks for it.
+    ///
+    /// Returns: TRUE when the reader holds a request or has failed (a request
+    ///          cut off part-way fails it with 400); FALSE when the connection
+    ///          ended quietly — EOF or a read failure between requests, a
+    ///          drain with nothing in hand, or a failed `100 Continue` send.
+    /// Fails:   never.
     PRIVATE METHOD awaitRequest(REFERENCE Connection c, MUTABLE REFERENCE RequestReader reader, REFERENCE ServerControl control) RETURNS boolean {
         WHILE (NOT reader->hasRequest()) AND (NOT reader->hasFailed()) DO {
             IF reader->needsContinue() THEN {
@@ -81,14 +99,28 @@ CLASS HttpProtocol IMPLEMENTS Protocol {
         RETURN (TRUE)
     }
 
-    // Routes and answers one request; TRUE when the connection stays open.
+    /// Routes and answers one request.
+    ///
+    /// A HEAD answer is sent without its body.
+    /// A response ResponseWriter refuses (a header or status text that would
+    /// end its line early) is the handler's fault, not the client's: it is
+    /// answered 500 with Connection: close instead, and nothing of it is sent.
+    ///
+    /// Returns: TRUE when the connection stays open; FALSE when it closes or
+    ///          the send failed.
+    /// Fails:   never.
     PRIVATE METHOD answer(REFERENCE Connection c, REFERENCE HttpRequest request, REFERENCE ServerControl control) RETURNS boolean {
         HttpResponse response := .routes->dispatch(request)
         String said := HttpBytes.asciiLower(response->getHeaderValue("Connection"))
         boolean handlerCloses = said->contains("close")
         boolean draining = control->isDraining() OR control->stopRequested()
         boolean closing = ((NOT request->wantsKeepAlive()) OR handlerCloses) OR draining
-        ByteBuffer encoded := ResponseWriter.encode(response, closing)
+        ByteBuffer encoded := CREATE()
+        IF ResponseWriter.encode(response, closing) THEN { encoded := $RETURNED }
+        ELSE {
+            refuse(c, 500)
+            RETURN (FALSE)
+        }
         // A HEAD answer is the head alone; its Content-Length still says what a GET would carry.
         IF request->getMethod() == HttpMethod.HEAD THEN {
             ByteBuffer body := response->getBody()
@@ -98,12 +130,21 @@ CLASS HttpProtocol IMPLEMENTS Protocol {
         RETURN (FALSE)
     }
 
-    // A framing error: its status with Connection: close, then whatever the
-    // peer is still sending is read and dropped for a moment, so the close
-    // does not reset the connection before the answer is read.
+    /// Answers a framing error (or a handler's unwritable response, 500) with
+    /// its status and Connection: close.
+    ///
+    /// It then reads and drops whatever the
+    /// peer is still sending for up to 20 polls of 50 ms, so the close does
+    /// not reset the connection before the answer is read.
+    ///
+    /// Fails:   never; a failed send or read ends it early.
     PRIVATE METHOD refuse(REFERENCE Connection c, int32 status) {
         HttpResponse response := ResponseWriter.statusResponse(status, reasonFor(status))
-        IF c->send(bytesOf(ResponseWriter.encode(response, TRUE))) THEN {
+        // The status text is one of reasonFor's own, so the writer never refuses it.
+        ByteBuffer wire := CREATE()
+        IF ResponseWriter.encode(response, TRUE) THEN { wire := $RETURNED }
+        ELSE { RETURN }
+        IF c->send(bytesOf(wire)) THEN {
             int32 rounds = 0
             WHILE (rounds < 20) AND c->waitReadable(50) DO {
                 rounds = rounds + 1
@@ -116,14 +157,21 @@ CLASS HttpProtocol IMPLEMENTS Protocol {
         }
     }
 
-    // The reason phrase for the statuses refuse() sends; 400 is the default.
+    /// The reason phrase for the statuses refuse() sends.
+    ///
+    /// Returns: "Bad Request" for any status but 413, 431 and 500.
+    /// Fails:   never.
     PRIVATE METHOD reasonFor(int32 status) RETURNS String {
         IF status == 413 THEN { RETURN ("Content Too Large") }
+        IF status == 500 THEN { RETURN ("Internal Server Error") }
         IF status == 431 THEN { RETURN ("Request Header Fields Too Large") }
         RETURN ("Bad Request")
     }
 
-    // The buffer's bytes as the array Connection.send takes.
+    /// The buffer's bytes as the array Connection.send takes.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     PRIVATE METHOD bytesOf(REFERENCE ByteBuffer b) RETURNS binary[] {
         binary[] bytes := CREATE(b->size())
         FOR i = 0 UNTIL b->size() { bytes[bytes.length] = b[i] }

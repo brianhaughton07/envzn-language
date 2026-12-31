@@ -1,4 +1,4 @@
-// Logger.ev
+// Logger.ev — the front end an application calls to log.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,23 +6,36 @@
 
 MODULE Logger
 
-// Frontend the application calls. Owns its sink (moved in). The level methods
-// and log() are MODIFY because they drive a MODIFY emit through the sink field.
-// (Child loggers / bound contextual fields — `with()` — are deferred to a later
-// step; for now each call supplies its own Array[Field].)
+/// Frontend the application calls. Owns its sink (moved in). The level methods
+/// and log() are MODIFY because they drive a MODIFY emit through the sink field.
+/// (There are no child loggers or bound contextual fields — no `with()`; each
+/// call supplies its own Array[Field].)
 FINAL CLASS Logger {
+    // The name every record carries.
     String   label
+    // The lowest level that is passed to the sink.
     LogLevel threshold
+    // Where records go.
     LogSink  sink
 
+    /// Creates a logger that takes ownership of backend.
+    ///
+    /// Every record it makes carries loggerLabel; records at minLevel and above
+    /// pass to backend.
+    ///
+    /// Fails:   never.
     INIT(String loggerLabel, LogLevel minLevel, LogSink backend) {
         .label := loggerLabel
         .threshold = minLevel
         .sink := backend
     }
 
-    // Rank ladder for threshold comparison — lives here, the one place that
-    // gates (raw-value enum `.value` is unimplemented; enums aren't Comparable).
+    /// The level's rank for threshold comparison: TRACE 0 up to OFF 6.
+    ///
+    /// Lives here, the one place that gates (raw-value enum `.value` is
+    /// unimplemented; enums aren't Comparable).
+    ///
+    /// Fails:   never.
     PRIVATE METHOD levelRank(LogLevel l) RETURNS int32 {
         IF l == LogLevel.TRACE THEN { RETURN (0) }
         IF l == LogLevel.DEBUG THEN { RETURN (1) }
@@ -33,10 +46,26 @@ FINAL CLASS Logger {
         RETURN (6)
     }
 
+    /// Whether a record at level reaches the sink.
+    ///
+    /// It does when level ranks at or above the threshold. OFF is a threshold,
+    /// never a level to log at, so a record at OFF never reaches the sink, and a
+    /// threshold of OFF silences everything. The sink's own isEnabled is not
+    /// consulted.
+    ///
+    /// Fails:   never.
     METHOD isEnabled(LogLevel level) RETURNS boolean {
+        IF (level == LogLevel.OFF) OR (.threshold == LogLevel.OFF) THEN { RETURN (FALSE) }
         RETURN (levelRank(level) >= levelRank(.threshold))
     }
 
+    /// Builds a record and hands it to the sink.
+    ///
+    /// The record carries level, msg, fields and the current time. When
+    /// isEnabled(level) is FALSE nothing is built and the result is SUCCESS.
+    ///
+    /// Returns: the sink's emit status, or SUCCESS when level is not enabled.
+    /// Fails:   whatever the sink's emit returns.
     MODIFY METHOD log(LogLevel level, String msg, Array[Field] fields) RETURNS STATUS {
         IF NOT (isEnabled(level)) THEN {
             RETURN (SUCCESS)
@@ -48,26 +77,44 @@ FINAL CLASS Logger {
         RETURN (.sink->emit(rec))
     }
 
+    /// log() at TRACE.
+    ///
+    /// Fails:   whatever the sink's emit returns.
     MODIFY METHOD trace(String msg, Array[Field] fields) RETURNS STATUS {
         RETURN (log(LogLevel.TRACE, msg, fields))
     }
 
+    /// log() at DEBUG.
+    ///
+    /// Fails:   whatever the sink's emit returns.
     MODIFY METHOD debug(String msg, Array[Field] fields) RETURNS STATUS {
         RETURN (log(LogLevel.DEBUG, msg, fields))
     }
 
+    /// log() at INFO.
+    ///
+    /// Fails:   whatever the sink's emit returns.
     MODIFY METHOD info(String msg, Array[Field] fields) RETURNS STATUS {
         RETURN (log(LogLevel.INFO, msg, fields))
     }
 
+    /// log() at WARN.
+    ///
+    /// Fails:   whatever the sink's emit returns.
     MODIFY METHOD warn(String msg, Array[Field] fields) RETURNS STATUS {
         RETURN (log(LogLevel.WARN, msg, fields))
     }
 
+    /// log() at ERROR.
+    ///
+    /// Fails:   whatever the sink's emit returns.
     MODIFY METHOD error(String msg, Array[Field] fields) RETURNS STATUS {
         RETURN (log(LogLevel.ERROR, msg, fields))
     }
 
+    /// log() at FATAL.
+    ///
+    /// Fails:   whatever the sink's emit returns.
     MODIFY METHOD fatal(String msg, Array[Field] fields) RETURNS STATUS {
         RETURN (log(LogLevel.FATAL, msg, fields))
     }

@@ -1,0 +1,23 @@
+// diagnostics / core / src/NestedBaseArgBase.ev — ported from smokes_archived/nestedBaseArgSmoke/Base.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+// A parent that takes a class argument and requires SUPER(...), so the
+// ctor-initializer names the parent with its nested arguments as well as the
+// base list does (`NestedBaseArgBase<Tag<int32_t>>(...)`).
+TEMPLATE: GIVEN TYPE T IS CLASS:
+CLASS NestedBaseArgBase[T] {
+    PRIVATE int32 seed
+
+    INIT(int32 s) {
+        .seed = s
+    }
+
+    METHOD seedValue() RETURNS int32 {
+        RETURN (.seed)
+    }
+}

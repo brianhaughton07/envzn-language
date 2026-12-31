@@ -1,6 +1,10 @@
 {
   "name": "Json",
-  "version": "3.0.3+2e",
+  "version": "6.0.0+32",
   "target": "shared_library",
+  "allows-foreign": true,
+  "foreign": {
+    "headers": ["EV_bytescan.h"]
+  },
   "dependencies": []
 }

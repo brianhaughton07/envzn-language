@@ -1,0 +1,18 @@
+// Named — a NON-blittable value class: it owns a String.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+VALUE CLASS Named IMPLEMENTS Cloneable {
+    String label
+    ValueClassReturnWidget w
+    INIT(REFERENCE String s, int32 n) {
+        .label := DUPLICATE s
+        .w := CREATE ValueClassReturnWidget(n)
+    }
+    METHOD tag() RETURNS String { RETURN (DUPLICATE .label) }
+    METHOD widget() RETURNS ValueClassReturnWidget { RETURN (.w) }
+    METHOD clone() RETURNS Named { RETURN (CREATE Named(.label, .w->identifier())) }
+}

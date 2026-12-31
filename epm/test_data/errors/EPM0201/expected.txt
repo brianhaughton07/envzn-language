@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0201] manifest:bad-json: the file is not valid JSON
+  in badjson/badjson.json, line 4, column 1
+  unterminated object
+
+  Example:    { "name": "hello",  in hello.json
+  Corrected:  { "name": "hello", "version": "0.0.0", "target": "executable" }
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)

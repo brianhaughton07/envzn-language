@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0509] extern:system-no-libraries: a system link names no libraries
+  in m0509/m0509.json, "external-dependencies"[0], "libraries"
+  'zlib'
+
+  Example:    { "package": "zlib", "link": "system", "headers": ["zlib.h"] }
+  Corrected:  add "libraries": ["z"]
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

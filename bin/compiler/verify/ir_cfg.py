@@ -249,13 +249,32 @@ def _binary_may_raise(e: "ir.IrBinary") -> bool:
     return False
 
 
+def _incdec_may_raise(e: "ir.IrUnary") -> bool:
+    """Does:    tells whether a `++` / `--` is checked and can throw MathError (#705).
+    When:    _val_has_call, on every IrUnary it meets.
+    Expects: e: an IrUnary.
+    Returns: True for `++` / `--` (prefix or postfix) on a signed or unsigned integer the
+             analyzer did not prove in range; False otherwise, a float, an octet and a code
+             point included, whose step the backends leave unchecked.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if e.op not in ("++pre", "--pre", "++post", "--post") or e.overflow_proven:
+        return False
+    decl = getattr(getattr(e.operand, "type", None), "decl", None)
+    p = primitives.get(primitives.canonical(decl.name) or "") if decl is not None else None
+    return p is not None and p.kind in ("signed_int", "unsigned_int")
+
+
 def _val_has_call(v, top: bool = False) -> bool:
     """Does:    tells whether a node's expression subtree holds a call, a CREATE, or checked
              arithmetic that can raise.
     When:    _stmt_may_throw, and itself, recursively over fields, lists and tuples.
     Expects: v: an Ir* node, a list or tuple of them, or any field value. top: True for the
              statement being asked about, so its own fields are searched.
-    Returns: True when such a node is found; False otherwise. It stops at a nested statement
+    Returns: True when such a node is found (an unproven integer `++` / `--` counts as
+             checked arithmetic); False otherwise. It stops at a nested statement
              (those are walked by the CFG builder itself, not folded into their parent's
              throw set).
     Mutates: nothing.
@@ -265,6 +284,8 @@ def _val_has_call(v, top: bool = False) -> bool:
     if isinstance(v, (ir.IrCall, ir.IrCreate)):
         return True
     if isinstance(v, ir.IrBinary) and _binary_may_raise(v):
+        return True
+    if isinstance(v, ir.IrUnary) and _incdec_may_raise(v):
         return True
     if isinstance(v, ir.IrStmt) and not top:
         return False
@@ -306,7 +327,7 @@ class _IrCfgBuilder:
         When:    build_ir_cfg.
         Expects: method_name: the label the finished IrCfg carries.
         Returns: nothing.
-        Mutates: self: empty blocks and edges, empty loop/handler/CONCURRENT stacks, and block 0
+        Mutates: self: empty blocks and edges, empty loop/handler/CONCURRENT/task stacks, and block 0
                  (entry) and block 1 (exit).
         Fails:   never.
         Errors:  never.
@@ -319,6 +340,7 @@ class _IrCfgBuilder:
         self._loop_stack: list = []  # (continue_bid, break_bid, label) — see _jump_target
         self._handler_stack: list = []  # bid to unwind PANICs into
         self._concurrent_stack: list = []  # join_bid of the enclosing CONCURRENT
+        self._task_stack: list = []  # where the innermost PARALLEL body ends (its join)
         self.entry = self._new_block(BLK_ENTRY, "entry")
         self.exit = self._new_block(BLK_EXIT, "exit")
 
@@ -426,7 +448,13 @@ class _IrCfgBuilder:
         # ── terminators ──────────────────────────────────────────────────────
         if isinstance(stmt, (ir.IrReturn, ir.IrMultiReturn)):
             self._emit(stmt, cur)
-            self._edge(cur, self.exit, EDGE_NORMAL)
+            if self._task_stack:
+                # A RETURN in a PARALLEL body ends the task, not the method
+                # (I.L.ii(d)); drop_insertion stops its RETURN at the same barrier. The
+                # task's end is its join, exactly as when it falls off its body.
+                self._edge(cur, self._task_stack[-1], EDGE_JOIN)
+            else:
+                self._edge(cur, self.exit, EDGE_NORMAL)
             return None
 
         if isinstance(stmt, ir.IrPanic):
@@ -569,10 +597,19 @@ class _IrCfgBuilder:
         if isinstance(stmt, ir.IrParallel):
             task = self._new_block(BLK_SPAWN, "parallel_task")
             self._edge(cur, task, EDGE_SPAWN)
-            out = self._walk_block(stmt.body, task)
             # The task joins at the innermost enclosing CONCURRENT's join node
             # (flat join model); if none, it unwinds to the method exit.
             join_target = self._concurrent_stack[-1] if self._concurrent_stack else self.exit
+            # The body is a task's own: a RETURN in it ends there (above), and no loop
+            # outside it encloses it (the parser refuses a BREAK / CONTINUE that would
+            # leave it, E4004 / E4005 / E4036).
+            self._task_stack.append(join_target)
+            enclosing_loops, self._loop_stack = self._loop_stack, []
+            try:
+                out = self._walk_block(stmt.body, task)
+            finally:
+                self._loop_stack = enclosing_loops
+                self._task_stack.pop()
             self._edge(out, join_target, EDGE_JOIN)
             # The calling thread continues past PARALLEL immediately.
             return cur

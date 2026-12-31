@@ -67,5 +67,54 @@ CLASS JsonEncoderTest {
         r->beginSection("escaping + single line")
         r->expectBool("quote in msg escaped to \\\"", json->contains("\\\"hi\\\""), TRUE)
         r->expectBool("no embedded newline", json->contains("\n"), FALSE)
+
+        // #652: every control character U+0000-U+001F is escaped (RFC 8259 §7)
+        char32[] ctl
+        ctl[0] = 'a'
+        ctl[1] = 0x01
+        ctl[2] = 0x1B
+        ctl[3] = 0x08
+        ctl[4] = 0x0C
+        ctl[5] = 'b'
+        String ctlText := CREATE String(ctl)
+        Logger::LogValue cv := CREATE Logger::LogValue(ctlText)
+        Logger::Field    cf := CREATE Logger::Field("raw", cv)
+        Array[Logger::Field] ctlFields := CREATE Array[Logger::Field]()
+        $? := ctlFields->append(cf)
+        Logger::LogRecord ctlRec := CREATE Logger::LogRecord(
+            Logger::LogLevel.INFO, "ctl", "api", 1, ctlFields)
+        String ctlJson := je->encode(ctlRec)
+        r->beginSection("control characters escaped (#652)")
+        r->expectBool("U+0001, U+001B, BS and FF are escaped",
+            ctlJson->contains("\"raw\":\"a\\u0001\\u001b\\b\\fb\""), TRUE)
+        boolean rawCtl = FALSE
+        FOR i = 0 UNTIL ctlJson->length() {
+            IF ctlJson[i] < 32 THEN { rawCtl = TRUE }
+        }
+        r->expectBool("no raw control character in the line", rawCtl, FALSE)
+
+        // #657: a non-finite float is a quoted name, never a bare NaN/infinity
+        float64 zero = 0.0
+        Logger::LogValue nanV := CREATE Logger::LogValue(zero / zero)
+        Logger::LogValue posV := CREATE Logger::LogValue(1.0 / zero)
+        Logger::LogValue negV := CREATE Logger::LogValue(-1.0 / zero)
+        Logger::LogValue finV := CREATE Logger::LogValue(2.5)
+        Logger::Field nanF := CREATE Logger::Field("n", nanV)
+        Logger::Field posF := CREATE Logger::Field("p", posV)
+        Logger::Field negF := CREATE Logger::Field("m", negV)
+        Logger::Field finF := CREATE Logger::Field("f", finV)
+        Array[Logger::Field] fl := CREATE Array[Logger::Field]()
+        $? := fl->append(nanF)
+        $? := fl->append(posF)
+        $? := fl->append(negF)
+        $? := fl->append(finF)
+        Logger::LogRecord fRec := CREATE Logger::LogRecord(
+            Logger::LogLevel.INFO, "floats", "api", 1, fl)
+        String fJson := je->encode(fRec)
+        r->beginSection("non-finite floats (#657)")
+        r->expectBool("NaN is the string \"NaN\"", fJson->contains("\"n\":\"NaN\""), TRUE)
+        r->expectBool("+inf is \"Infinity\"", fJson->contains("\"p\":\"Infinity\""), TRUE)
+        r->expectBool("-inf is \"-Infinity\"", fJson->contains("\"m\":\"-Infinity\""), TRUE)
+        r->expectBool("a finite float stays bare", fJson->contains("\"f\":2.5"), TRUE)
     }
 }

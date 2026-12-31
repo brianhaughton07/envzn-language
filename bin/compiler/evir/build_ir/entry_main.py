@@ -30,7 +30,9 @@ from ..facts import MethodId, method_id_of
 from compiler.common.method_symbol import method_symbol
 from compiler.common.resolved_type import (
     BOOLEAN,
+    CHAR32,
     INT32,
+    array_of,
     LANGUAGE_MODULE,
     ResolvedType,
     TypeKind,
@@ -44,6 +46,26 @@ ENTRY_RUNNER = "entryRun"  # analyze/entry_options.py writes it on an options en
 OTHER_REPORT = "uncaught non-Envzn exception\n"
 _KERNEL = "ENVZN"
 _STATUS = ResolvedType(TypeKind.STATUS, TypeId("STATUS", None, LANGUAGE_MODULE))
+_ERROR = ResolvedType(TypeKind.CLASS, TypeId("Error", None, _KERNEL))
+_MESSAGE_FIELD = "msg"  # kernel/src/Error.ev: `INTERNAL char[] msg`
+
+
+def error_report(sp) -> ir.IrReportUncaught:
+    """Does:    builds the report of an Error nothing caught: ERROR_REPORT, then the message of
+             the caught `e`.
+    When:    build_entry_main and build_thread_entry, in their `RECOVER (Error e)` handler.
+    Expects: sp: the Span the report carries.
+    Returns: an IrReportUncaught whose `error` reads `e` and whose `message` reads `e.msg`, the
+             Error's message field, so no backend names the field.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    e = ir.IrVarRef(
+        name="e", binding=ir.Binding.LOCAL, type=_ERROR, span=sp, value_shape=ValueShape.VALUE
+    )
+    msg = ir.IrFieldRead(obj=e, field=_MESSAGE_FIELD, type=array_of(CHAR32), span=sp)
+    return ir.IrReportUncaught(text=ERROR_REPORT, error=e, message=msg, span=sp)
 
 
 def entry_class(root, entry_name: str | None):
@@ -205,16 +227,12 @@ def build_entry_main(root, target):
         )
         code = ir.IrLet(name="code", type=INT32, init=run, span=sp)
         body = (argv, entry, code, ir.IrReturn(value=ref("code", INT32), span=sp))
-    error_t = ResolvedType(TypeKind.CLASS, TypeId("Error", None, _KERNEL))
     on_error = ir.IrRecover(
-        error_type=error_t.decl,
+        error_type=_ERROR.decl,
         bind_name="e",
         bind_read=True,
         span=sp,
-        body=(
-            ir.IrReportUncaught(text=ERROR_REPORT, error=ref("e", error_t), span=sp),
-            exit_with(1),
-        ),
+        body=(error_report(sp), exit_with(1)),
     )
     guarded = ir.IrTry(
         body=body,
@@ -301,25 +319,12 @@ def build_thread_entry(root):
         type=None,
         span=sp,
     )
-    error_t = ResolvedType(TypeKind.CLASS, TypeId("Error", None, _KERNEL))
     on_error = ir.IrRecover(
-        error_type=error_t.decl,
+        error_type=_ERROR.decl,
         bind_name="e",
         bind_read=True,
         span=sp,
-        body=(
-            ir.IrReportUncaught(
-                text=ERROR_REPORT,
-                span=sp,
-                error=ir.IrVarRef(
-                    name="e",
-                    binding=ir.Binding.LOCAL,
-                    type=error_t,
-                    span=sp,
-                    value_shape=ValueShape.VALUE,
-                ),
-            ),
-        ),
+        body=(error_report(sp),),
     )
     guarded = ir.IrTry(
         body=(ir.IrExprStmt(expr=call, span=sp),),

@@ -1,0 +1,65 @@
+// Int32Io.ev — a type the surf_I_D_x_foreignNativeArraySmoke case uses, ported from smokes/foreignNativeArraySmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// `int32[]` across a FOREIGN BIND (gh #412): read by C as `const int32_t *` and, under LOAD,
+// written by C as `int32_t *`. The C side is native/typed_arrays.c, whose prototypes the
+// C signature catalog checks exactly, so this binding is a positive case for the
+// pointer rule that compiler-battery/e2165_foreignNativeArraySmoke is the negative of.
+// `count` counts elements and is checked against the array before C runs.
+
+MODULE surface
+
+FOREIGN BIND ta_last_int32(int32[] a, C.size_t count) RETURNS int32
+FOREIGN BIND ta_fill_int32(LOAD int32[] a, C.size_t count, int32 value)
+FOREIGN BIND ta_count_positive_int32(int32[] a, C.size_t count) RETURNS (int32 n | STATUS status) SETS_ERRNO(-1)
+
+CLASS Int32Io {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("int32[] as const int32_t * and, under LOAD, int32_t *")
+        int32[] data = [-2147483648, 7, 2147483647, -5]
+        r->expectBool("C reads the fourth of 4 elements", FOREIGN::ta_last_int32(data, 4) == -5, TRUE)
+        r->expectBool("C reads the third of 3 elements", FOREIGN::ta_last_int32(data, 3) == 2147483647, TRUE)
+
+        int32[] back = [0, 0, 0, 0]
+        FOREIGN::ta_fill_int32(back, 3, 2147483647)
+        FOR i = 0 UNTIL 3 {
+            r->expectBool("C wrote the element", back[i] == 2147483647, TRUE)
+        }
+        r->expectInt("an array longer than count keeps its length", back.length, 4)
+        r->expectBool("and C left the fourth element alone", back[3] == 0, TRUE)
+        int32[] fresh := CREATE(4)
+        FOREIGN::ta_fill_int32(fresh, 4, 2147483647)
+        r->expectInt("an empty buffer's length becomes count", fresh.length, 4)
+        r->expectBool("holding C's value", fresh[3] == 2147483647, TRUE)
+
+        boolean readRaised = FALSE
+        TRY {
+            int32 never = FOREIGN::ta_last_int32(data, 5)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            readRaised = TRUE
+        }
+        r->expectBool("reading past the array raises", readRaised, TRUE)
+        boolean writeRaised = FALSE
+        TRY {
+            FOREIGN::ta_fill_int32(back, 4096, 2147483647)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            writeRaised = TRUE
+        }
+        r->expectBool("writing past the capacity raises", writeRaised, TRUE)
+
+        r->beginSection("int32[] through a SETS_ERRNO binding")
+        int32 positives = -1
+        IF FOREIGN::ta_count_positive_int32(data, 4) THEN { positives = $= }
+        r->expectInt("C counts the positive elements", positives, 2)
+        boolean failed = TRUE
+        IF FOREIGN::ta_count_positive_int32(data, 0) THEN { failed = FALSE }
+        r->expectBool("an empty count is C's error, delivered as STATUS", failed, TRUE)
+    }
+}

@@ -16,29 +16,118 @@ CLASS HttpClientTest {
         testHeadWithBody(r)
         testHeadWithoutBody(r)
         testEveryMethodSpells(r)
+        testAnEmptyBodyThatMeansSomethingSaysContentLengthZero(r)
+        r->beginSection("RequestWriter: refusals")
+        testACrLfInAValueIsRefused(r)
+        testALoneLfOrNulInAValueIsRefused(r)
+        testANameThatIsNotATokenIsRefused(r)
+        testAManagedHeaderIsRefused(r)
+        testTransferEncodingIsRefused(r)
+        testTheDefaultUserAgentIsWrittenWhenNoneIsSupplied(r)
+        testACallersUserAgentReplacesTheDefault(r)
+        testAnOrdinaryHeaderIsWritten(r)
+        testACrLfInThePathIsRefused(r)
+        testHttpClientRefusesBeforeConnecting(r)
         r->beginSection("HttpClient: URL parsing")
         testUrlParsing(r)
+        testUrlRefusals(r)
+        testRedirectResolution(r)
+        testHttpClientRefusesAPlainUrl(r)
+        r->beginSection("HttpClient: what the retry rule is told")
+        testOnlyAFailedConnectProvesNothingWasSent(r)
+    }
+
+    // What a URL requests, as "host port target", or "refused: <why>".
+    METHOD parsed(REFERENCE String url) RETURNS String {
+        Networking::HttpClient client := CREATE()
+        IF client->parseUrl(url) THEN {
+            Networking::HttpsUrl u := $RETURNED
+            RETURN (("$1 $2 $3")->format(u.host, u.port, client->requestTarget(u)))
+        }
+        ELSE { RETURN (("refused: $1")->format($ERR_MESSAGE)) }
+    }
+
+    // Location loc resolved against base, as URL text, or "refused: <why>".
+    METHOD resolved(REFERENCE String base, REFERENCE String loc) RETURNS String {
+        Networking::HttpClient client := CREATE()
+        IF client->parseUrl(base) THEN {
+            Networking::HttpsUrl from := $RETURNED
+            IF client->resolveRedirect(from, loc) THEN {
+                Networking::HttpsUrl next := $RETURNED
+                RETURN (client->urlText(next))
+            }
+            ELSE { RETURN (("refused: $1")->format($ERR_MESSAGE)) }
+        }
+        ELSE { RETURN (("bad base: $1")->format($ERR_MESSAGE)) }
     }
 
     METHOD testUrlParsing(MUTABLE REFERENCE evTest::TestRunner r) {
-        Networking::HttpClient client := CREATE()
-        r->expectString("host", client->parseHost("https://example.com/a/b"), "example.com")
-        r->expectInt("default port", client->parsePort("https://example.com/a/b") INTO int64, 443)
-        r->expectInt("explicit port", client->parsePort("https://example.com:8443/a") INTO int64, 8443)
-        r->expectString("path with query", client->parsePath("https://example.com/a?b=c:d"), "/a?b=c:d")
-        r->expectInt("a colon in the path is not a port", client->parsePort("https://example.com/a:b") INTO int64, 443)
-        r->expectString("bracketed IPv6 host loses its brackets", client->parseHost("https://[2606:4700:4700::1111]/x"), "2606:4700:4700::1111")
-        r->expectInt("bracketed IPv6 default port", client->parsePort("https://[2606:4700:4700::1111]/x") INTO int64, 443)
-        r->expectInt("bracketed IPv6 explicit port", client->parsePort("https://[::1]:8443/x") INTO int64, 8443)
-        r->expectString("bracketed IPv6 path", client->parsePath("https://[::1]:8443/x/y"), "/x/y")
-        r->expectString("no path is the root", client->parsePath("https://[::1]"), "/")
+        r->expectString("host, default port and path", parsed("https://example.com/a/b"), "example.com 443 /a/b")
+        r->expectString("explicit port", parsed("https://example.com:8443/a"), "example.com 8443 /a")
+        r->expectString("path with query", parsed("https://example.com/a?b=c:d"), "example.com 443 /a?b=c:d")
+        r->expectString("a colon in the path is not a port", parsed("https://example.com/a:b"), "example.com 443 /a:b")
+        r->expectString("bracketed IPv6 host loses its brackets", parsed("https://[2606:4700:4700::1111]/x"), "2606:4700:4700::1111 443 /x")
+        r->expectString("bracketed IPv6 explicit port", parsed("https://[::1]:8443/p"), "::1 8443 /p")
+        r->expectString("bracketed IPv6 path", parsed("https://[::1]:8443/x/y"), "::1 8443 /x/y")
+        r->expectString("no path is the root", parsed("https://[::1]"), "::1 443 /")
+        r->expectString("the scheme is read in any case", parsed("HTTPS://example.com/"), "example.com 443 /")
+        r->expectString("a query straight after the host ends the host", parsed("https://host?x=1"), "host 443 /?x=1")
+        r->expectString("the fragment is never sent", parsed("https://h/p#frag"), "h 443 /p")
+        r->expectString("a fragment after a query is dropped", parsed("https://h/p?q=1#frag"), "h 443 /p?q=1")
+        r->expectString("epm's tarball URL", parsed("https://github.com/u/r/archive/refs/tags/v1.0.0.tar.gz"), "github.com 443 /u/r/archive/refs/tags/v1.0.0.tar.gz")
+        r->expectString("epm's tags URL", parsed("https://api.github.com/repos/u/r/tags"), "api.github.com 443 /repos/u/r/tags")
     }
 
-    // The head now comes from RequestWriter, which every client shares.
+    METHOD testUrlRefusals(MUTABLE REFERENCE evTest::TestRunner r) {
+        String plain := parsed("http://x/")
+        r->expectString("http:// is refused, naming PlainHttpClient", plain, "refused: HttpClient speaks HTTPS only; use PlainHttpClient for http://")
+        r->expectString("another scheme is refused", parsed("ftp://x"), "refused: unsupported URL scheme 'ftp'")
+        r->expectString("a missing scheme is refused", parsed("example.com/a"), "refused: unsupported URL scheme ''")
+        String creds := parsed("https://user@host/")
+        r->expectBool(("credentials in the URL are refused ($1)")->format(creds), creds->startsWith("refused: ") AND creds->contains("credentials"), TRUE)
+        r->expectBool("port 0 is refused", parsed("https://h:0/")->startsWith("refused: "), TRUE)
+        r->expectBool("port 99999 is refused", parsed("https://h:99999/")->startsWith("refused: "), TRUE)
+        String letters := parsed("https://h:8a/")
+        r->expectBool(("a port with a letter is refused ($1)")->format(letters), letters->startsWith("refused: ") AND letters->contains("8a"), TRUE)
+        String unclosed := parsed("https://[::1/")
+        r->expectBool(("an unclosed '[' is refused ($1)")->format(unclosed), unclosed->startsWith("refused: "), TRUE)
+        r->expectBool("no host is refused", parsed("https:///p")->startsWith("refused: "), TRUE)
+    }
+
+    METHOD testRedirectResolution(MUTABLE REFERENCE evTest::TestRunner r) {
+        String base = "https://a.com/x/y/z"
+        r->expectString("'://' inside a query is still an absolute path", resolved(base, "/next?u=https://x"), "https://a.com/next?u=https://x")
+        r->expectString("a network-path reference keeps https", resolved(base, "//b.com/p"), "https://b.com/p")
+        r->expectString("a relative path joins the base's directory", resolved(base, "foo"), "https://a.com/x/y/foo")
+        r->expectString("'..' climbs one directory", resolved(base, "../foo"), "https://a.com/x/foo")
+        r->expectString("a query alone replaces only the query", resolved(base, "?q=1"), "https://a.com/x/y/z?q=1")
+        r->expectString("an absolute https URL stands alone", resolved(base, "https://c.com:8443/d"), "https://c.com:8443/d")
+        r->expectString("the base's port is kept", resolved("https://a.com:8443/x", "/y"), "https://a.com:8443/y")
+        r->expectString("dot segments are removed", resolved(base, "/a/./b/../c"), "https://a.com/a/c")
+        String down := resolved(base, "http://b.com/")
+        r->expectBool(("a redirect to http:// is refused as a downgrade ($1)")->format(down), down->startsWith("refused: ") AND down->contains("downgrade"), TRUE)
+        String other := resolved(base, "ftp://b.com/")
+        r->expectBool(("a redirect to another scheme is refused ($1)")->format(other), other->startsWith("refused: "), TRUE)
+    }
+
+    // A refused URL is answered before any connection, as status 0.
+    METHOD testHttpClientRefusesAPlainUrl(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse resp := client->get("http://127.0.0.1:1/")
+        r->expectInt("an http:// URL is status 0", resp->getStatusCode() INTO int64, 0)
+        r->expectString("and says why", resp->getStatusText(), "Request Refused: HttpClient speaks HTTPS only; use PlainHttpClient for http://")
+        r->expectInt("no connection was opened", client->getConnectionsOpened(), 0)
+    }
+
+    // The head now comes from RequestWriter, which every client shares; a
+    // refusal reads "refused: <why>".
     METHOD headOf(Networking::HttpMethod m, REFERENCE String path, REFERENCE Array[Networking::HttpHeader] headers, REFERENCE String body) RETURNS String {
         ByteBuffer bytes := body INTO ByteBuffer
-        ByteBuffer wire := Networking::RequestWriter.encode(m, path, "example.com", headers, bytes)
-        RETURN (TestBytes.textOf(wire))
+        IF Networking::RequestWriter.encode(m, path, "example.com", headers, bytes) THEN {
+            ByteBuffer wire := $RETURNED
+            RETURN (TestBytes.textOf(wire))
+        }
+        ELSE { RETURN (("refused: $1")->format($ERR_MESSAGE)) }
     }
 
     METHOD testHeadWithBody(MUTABLE REFERENCE evTest::TestRunner r) {
@@ -71,5 +160,125 @@ CLASS HttpClientTest {
         r->expectBool("PATCH", headOf(Networking::HttpMethod.PATCH, "/", headers, "")->startsWith("PATCH / "), TRUE)
         r->expectBool("DELETE", headOf(Networking::HttpMethod.DELETE, "/", headers, "")->startsWith("DELETE / "), TRUE)
         r->expectBool("OPTIONS", headOf(Networking::HttpMethod.OPTIONS, "/", headers, "")->startsWith("OPTIONS / "), TRUE)
+    }
+
+    // A one-header list.
+    METHOD oneHeader(REFERENCE String name, REFERENCE String value) RETURNS Array[Networking::HttpHeader] {
+        Array[Networking::HttpHeader] headers := CREATE Array[Networking::HttpHeader]()
+        Networking::HttpHeader h := CREATE(name, value)
+        headers->appendCopy(h)
+        RETURN (headers)
+    }
+
+    // The writer's refusal of a GET of path with headers, or "" when it
+    // writes the request.
+    METHOD refusalOf(REFERENCE String path, REFERENCE Array[Networking::HttpHeader] headers) RETURNS String {
+        ByteBuffer none := CREATE()
+        IF Networking::RequestWriter.encode(Networking::HttpMethod.GET, path, "example.com", headers, none) THEN { RETURN ("") }
+        ELSE { RETURN ($ERR_MESSAGE) }
+    }
+
+    METHOD testAnEmptyBodyThatMeansSomethingSaysContentLengthZero(MUTABLE REFERENCE evTest::TestRunner r) {
+        Array[Networking::HttpHeader] headers := CREATE Array[Networking::HttpHeader]()
+        r->expectBool("an empty POST says Content-Length: 0", headOf(Networking::HttpMethod.POST, "/", headers, "")->contains("\r\nContent-Length: 0\r\n"), TRUE)
+        r->expectBool("an empty PUT says Content-Length: 0", headOf(Networking::HttpMethod.PUT, "/", headers, "")->contains("\r\nContent-Length: 0\r\n"), TRUE)
+        r->expectBool("an empty PATCH says Content-Length: 0", headOf(Networking::HttpMethod.PATCH, "/", headers, "")->contains("\r\nContent-Length: 0\r\n"), TRUE)
+        r->expectBool("an empty DELETE says none", headOf(Networking::HttpMethod.DELETE, "/", headers, "")->contains("Content-Length"), FALSE)
+        r->expectBool("an empty HEAD says none", headOf(Networking::HttpMethod.HEAD, "/", headers, "")->contains("Content-Length"), FALSE)
+    }
+
+    METHOD testACrLfInAValueIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String why := refusalOf("/", oneHeader("X-Note", "a\r\nSet-Cookie: evil=1"))
+        r->expectBool(("a CR LF in a value is refused, naming the header ($1)")->format(why), why->contains("X-Note"), TRUE)
+    }
+
+    METHOD testALoneLfOrNulInAValueIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String lf := refusalOf("/", oneHeader("X-Note", "a\nb"))
+        r->expectBool(("a lone LF in a value is refused ($1)")->format(lf), lf->contains("X-Note"), TRUE)
+        String cr := refusalOf("/", oneHeader("X-Note", "a\rb"))
+        r->expectBool(("a lone CR in a value is refused ($1)")->format(cr), cr->contains("X-Note"), TRUE)
+        String withNul = "a\0b"
+        String nul := refusalOf("/", oneHeader("X-Note", withNul))
+        r->expectBool(("a NUL in a value is refused ($1)")->format(nul), nul->contains("X-Note"), TRUE)
+    }
+
+    METHOD testANameThatIsNotATokenIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String space := refusalOf("/", oneHeader("Bad Name", "v"))
+        r->expectBool(("a name with a space is refused, naming it ($1)")->format(space), space->contains("Bad Name"), TRUE)
+        String colon := refusalOf("/", oneHeader("X-A:B", "v"))
+        r->expectBool(("a name with a colon is refused ($1)")->format(colon), colon->contains("X-A"), TRUE)
+        String crlf := refusalOf("/", oneHeader("X-A\r\nX-B", "v"))
+        r->expectBool(("a name with a CR LF is refused ($1)")->format(crlf), crlf->isEmpty(), FALSE)
+        String empty := refusalOf("/", oneHeader("", "v"))
+        r->expectBool(("an empty name is refused ($1)")->format(empty), empty->isEmpty(), FALSE)
+    }
+
+    METHOD testAManagedHeaderIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String host := refusalOf("/", oneHeader("host", "evil.example"))
+        r->expectBool(("a caller's Host is refused, naming it ($1)")->format(host), host->contains("host"), TRUE)
+        String length := refusalOf("/", oneHeader("Content-Length", "99"))
+        r->expectBool(("a caller's Content-Length is refused ($1)")->format(length), length->contains("Content-Length"), TRUE)
+        String connection := refusalOf("/", oneHeader("CONNECTION", "close"))
+        r->expectBool(("a caller's Connection is refused ($1)")->format(connection), connection->contains("CONNECTION"), TRUE)
+    }
+
+    METHOD testTransferEncodingIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String why := refusalOf("/", oneHeader("Transfer-Encoding", "chunked"))
+        r->expectBool(("a caller's Transfer-Encoding is refused, naming it ($1)")->format(why), why->contains("Transfer-Encoding"), TRUE)
+    }
+
+    METHOD testTheDefaultUserAgentIsWrittenWhenNoneIsSupplied(MUTABLE REFERENCE evTest::TestRunner r) {
+        String head := headOf(Networking::HttpMethod.GET, "/", oneHeader("Accept", "*/*"), "")
+        r->expectBool("with no User-Agent supplied the default is written", head->contains("\r\nUser-Agent: Envzn-Networking/1.0\r\n"), TRUE)
+    }
+
+    METHOD testACallersUserAgentReplacesTheDefault(MUTABLE REFERENCE evTest::TestRunner r) {
+        String head := headOf(Networking::HttpMethod.GET, "/", oneHeader("user-agent", "probe/1"), "")
+        r->expectBool(("a caller's User-Agent is written ($1)")->format(head), head->contains("\r\nuser-agent: probe/1\r\n"), TRUE)
+        r->expectBool("and the default is not", head->contains("Envzn-Networking"), FALSE)
+    }
+
+    METHOD testAnOrdinaryHeaderIsWritten(MUTABLE REFERENCE evTest::TestRunner r) {
+        String why := refusalOf("/", oneHeader("X-Token_1.a~!#$%&'*+^`|", "v; q=1, \t tabbed"))
+        r->expectString("every tchar and a tab in the value are accepted", why, "")
+        String head := headOf(Networking::HttpMethod.GET, "/", oneHeader("Accept", "text/plain"), "")
+        r->expectBool("and written", head->contains("\r\nAccept: text/plain\r\n"), TRUE)
+    }
+
+    METHOD testACrLfInThePathIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        Array[Networking::HttpHeader] none := CREATE Array[Networking::HttpHeader]()
+        String why := refusalOf("/a HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET /b", none)
+        r->expectBool(("a CR LF in the path is refused ($1)")->format(why), why->contains("path"), TRUE)
+    }
+
+    // HttpClient refuses the request before it opens anything, and does not
+    // retry it: the refusal would be the same every time.
+    METHOD testHttpClientRefusesBeforeConnecting(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        Networking::HttpResponse resp := client->request(Networking::HttpMethod.GET, "https://127.0.0.1:1/", "", oneHeader("X-Note", "a\r\nX-Injected: 1"))
+        int64 tookMillis = clock->elapsedNanos() / 1000000
+        r->expectInt("a refused request is status 0", resp->getStatusCode() INTO int64, 0)
+        r->expectBool(("named Request Refused ($1)")->format(resp->getStatusText()), resp->getStatusText()->startsWith("Request Refused: "), TRUE)
+        r->expectInt("no connection was opened", client->getConnectionsOpened(), 0)
+        r->expectBool(("and it was not retried ($1 ms)")->format(tookMillis), tookMillis < 150, TRUE)
+    }
+
+    // A POST is retried only when the request never left: a failed connect
+    // or handshake ("Connection Failed: …"). A send or receive failure, and
+    // every real status, may follow a request the server received.
+    METHOD testOnlyAFailedConnectProvesNothingWasSent(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse refused := CREATE Networking::HttpResponse(0, "Connection Failed: connect: Connection refused")
+        Networking::HttpResponse handshake := CREATE Networking::HttpResponse(0, "Connection Failed: TLS handshake failed (x)")
+        Networking::HttpResponse sendFailed := CREATE Networking::HttpResponse(0, "Send Failed")
+        Networking::HttpResponse receiveFailed := CREATE Networking::HttpResponse(0, "Receive Failed: receive timed out")
+        Networking::HttpResponse unavailable := CREATE Networking::HttpResponse(503, "Service Unavailable")
+        r->expectBool("a refused connect sent nothing", client->requestWasSent(refused), FALSE)
+        r->expectBool("a failed handshake sent nothing", client->requestWasSent(handshake), FALSE)
+        r->expectBool("a send failure may have sent some", client->requestWasSent(sendFailed), TRUE)
+        r->expectBool("a receive failure followed a send", client->requestWasSent(receiveFailed), TRUE)
+        r->expectBool("a 503 followed a send", client->requestWasSent(unavailable), TRUE)
     }
 }

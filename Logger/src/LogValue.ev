@@ -1,4 +1,4 @@
-// LogValue.ev
+// LogValue.ev — the tagged value a structured field carries.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,47 +6,74 @@
 
 MODULE Logger
 
-// Tagged value union for a structured field's value. Constructed by INIT
-// overload (no STATIC METHOD in Envzn). Payload is primitives + String only
-// (a non-String class field would have to be set on every INIT path). Cloneable
-// so Field/LogRecord that contain it can be cloned and cross a Channel.
+/// Tagged value union for a structured field's value. Constructed by INIT
+/// overload (no STATIC METHOD in Envzn). Payload is primitives + String only
+/// (a non-String class field would have to be set on every INIT path). Cloneable
+/// so Field/LogRecord that contain it can be cloned and cross a Channel.
 FINAL CLASS LogValue IMPLEMENTS Cloneable {
+    // Which payload field holds the value.
     INTERNAL LogValueKind kind
+    // Payload for K_INT.
     INTERNAL int64   i
+    // Payload for K_UINT.
     INTERNAL uint64  u
+    // Payload for K_FLOAT.
     INTERNAL float64 f
+    // Payload for K_BOOL.
     INTERNAL boolean b
+    // Payload for K_STR.
     INTERNAL String  s
 
+    /// Creates the empty value, which renders as "" in text and null in JSON.
+    ///
+    /// Fails:   never.
     INIT() {
         .kind = LogValueKind.K_EMPTY
     }
 
+    /// Creates a string value, taking ownership of value.
+    ///
+    /// Fails:   never.
     INIT(String value) {
         .kind = LogValueKind.K_STR
         .s := value
     }
 
+    /// Creates a signed integer value.
+    ///
+    /// Fails:   never.
     INIT(int64 value) {
         .kind = LogValueKind.K_INT
         .i = value
     }
 
+    /// Creates an unsigned integer value.
+    ///
+    /// Fails:   never.
     INIT(uint64 value) {
         .kind = LogValueKind.K_UINT
         .u = value
     }
 
+    /// Creates a floating-point value.
+    ///
+    /// Fails:   never.
     INIT(float64 value) {
         .kind = LogValueKind.K_FLOAT
         .f = value
     }
 
+    /// Creates a boolean value.
+    ///
+    /// Fails:   never.
     INIT(boolean value) {
         .kind = LogValueKind.K_BOOL
         .b = value
     }
 
+    /// The value as plain text, with no quoting; "" for the empty value.
+    ///
+    /// Fails:   never.
     METHOD renderText() RETURNS String {
         IF .kind == LogValueKind.K_STR   THEN { RETURN (.s->clone()) }
         IF .kind == LogValueKind.K_INT   THEN { RETURN (.i INTO String) }
@@ -56,21 +83,48 @@ FINAL CLASS LogValue IMPLEMENTS Cloneable {
         RETURN ("")
     }
 
-    // Render as a JSON value (RFC 8259): a string is quoted + escaped, numbers
-    // are bare, boolean is true/false (`boolean INTO String` is already
-    // lowercase), an empty value is null. Used by JsonEncoder.
+    /// The value as a JSON value token (RFC 8259).
+    ///
+    /// A string is quoted and escaped, numbers are bare, a boolean is true or
+    /// false (`boolean INTO String` is already lowercase), and the empty value
+    /// is null. Used by JsonEncoder. JSON has no token for a non-finite number,
+    /// so NaN and the infinities are written as the strings "NaN", "Infinity"
+    /// and "-Infinity": the line stays parseable and keeps which value it was
+    /// (null would lose that).
+    ///
+    /// Cost:    O(length) for a string.
+    /// Fails:   never.
     METHOD renderJson() RETURNS String {
         IF .kind == LogValueKind.K_STR   THEN { RETURN (jsonString(.s)) }
         IF .kind == LogValueKind.K_INT   THEN { RETURN (.i INTO String) }
         IF .kind == LogValueKind.K_UINT  THEN { RETURN (.u INTO String) }
-        IF .kind == LogValueKind.K_FLOAT THEN { RETURN (.f INTO String) }
+        IF .kind == LogValueKind.K_FLOAT THEN { RETURN (jsonFloat(.f)) }
         IF .kind == LogValueKind.K_BOOL  THEN { RETURN (.b INTO String) }
         RETURN ("null")
     }
 
-    // Quote + escape a String as a JSON string token: wrap in double-quotes and
-    // escape " \ and the C0 controls \n \r \t (the set RFC 8259 requires). Other
-    // code points pass through — UTF-8 is valid inside a JSON string.
+    /// A float as a JSON token.
+    ///
+    /// The number when finite, else the quoted name of the special value
+    /// ("NaN", "Infinity", "-Infinity").
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD jsonFloat(float64 x) RETURNS String {
+        IF Math.isFinite(x) THEN { RETURN (x INTO String) }
+        IF Math.isNaN(x) THEN { RETURN ("\"NaN\"") }
+        IF x > 0.0 THEN { RETURN ("\"Infinity\"") }
+        RETURN ("\"-Infinity\"")
+    }
+
+    /// Quotes and escapes raw as a JSON string token.
+    ///
+    /// Wraps it in double quotes and escapes what RFC 8259 §7 requires — `"`,
+    /// `\` and every control character U+0000–U+001F (`\b \f \n \r \t` by name,
+    /// the rest as `\u00XX`). Other code points pass through — UTF-8 is valid
+    /// inside a JSON string.
+    ///
+    /// Cost:    O(n), n the length of raw.
+    /// Fails:   never.
     PRIVATE METHOD jsonString(REFERENCE String raw) RETURNS String {
         DynamicString out := CREATE DynamicString()
         out->append("\"")
@@ -82,14 +136,26 @@ FINAL CLASS LogValue IMPLEMENTS Cloneable {
             ELSE IF c == 10 THEN { out->append("\\n") }
             ELSE IF c == 13 THEN { out->append("\\r") }
             ELSE IF c == 9  THEN { out->append("\\t") }
+            ELSE IF c == 8  THEN { out->append("\\b") }
+            ELSE IF c == 12 THEN { out->append("\\f") }
+            ELSE IF c < 32  THEN {
+                String hex = "0123456789abcdef"
+                out->append("\\u00")
+                out->append(hex[(c INTO int64) / 16])
+                out->append(hex[(c INTO int64) % 16])
+            }
             ELSE { out->append(c) }
         }
         out->append("\"")
         RETURN (out->toString())
     }
 
-    // Hand-written (AUTO clone synthesis is rejected here — E6054). Reconstruct
-    // through the typed INITs; value-kind payloads copy by value, String clones.
+    /// Returns a deep copy of the same kind and value.
+    ///
+    /// Hand-written (AUTO clone synthesis is rejected here — E6054). It rebuilds
+    /// through the typed INITs; value-kind payloads copy by value, a String clones.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS LogValue {
         IF .kind == LogValueKind.K_STR THEN {
             String sc := .s->clone()

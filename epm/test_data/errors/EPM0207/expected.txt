@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0207] manifest:cannot-write: epm can't write a file or folder
+  in ro/ro.json
+  File.write: cannot open 'ro/ro.json': Permission denied
+
+  Example:    chmod a-w hello.json && epm remove Json
+  Corrected:  chmod u+w <the file or folder named above>
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)

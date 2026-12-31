@@ -46,12 +46,15 @@ from compiler.analyze.expr_diagnostics import diagnose_expr_types
 from compiler.analyze.expr_diagnostics import diagnose_literal_fit
 from compiler.analyze.array_allocation import diagnose_array_allocations
 from compiler.analyze.expr_typing import reclassify_fixed_array_dims
-from compiler.analyze.foreign_marshal import stamp_foreign_marshals
+
+# DEAD-CANDIDATE 2026-12-12 — see the commented-out `foreign_marshal` Pass below.
+# from compiler.analyze.foreign_marshal import stamp_foreign_marshals
 from compiler.analyze.expr_typing import type_program
 from compiler.analyze.field_validity_diagnostics import diagnose_field_validity
 from compiler.analyze.path_validity_proofs import prove_path_validity
 from compiler.analyze.immutable_class_diagnostics import diagnose_immutable_classes
 from compiler.analyze.element_receiver_diagnostics import diagnose_element_receivers
+from compiler.analyze.entry_options_diagnostics import diagnose_given_calls
 from compiler.analyze.field_validity_diagnostics import diagnose_return_slot_validity
 from compiler.analyze.foreign_block_diagnostics import diagnose_foreign_blocks
 from compiler.analyze.foreign_return_diagnostics import diagnose_foreign_results_returned
@@ -120,6 +123,7 @@ from compiler.analyze.reference_field_diagnostics import _validate_reference_fie
 from compiler.analyze.reference_field_diagnostics import _validate_reference_returns
 from compiler.analyze.reference_init_diagnostics import diagnose_reference_init
 from compiler.analyze.reference_op_diagnostics import _reject_rebind_on_non_reference
+from compiler.analyze.reference_op_diagnostics import _reject_shared_bind_outside_init
 from compiler.analyze.reference_op_diagnostics import diagnose_reference_op
 from compiler.analyze.return_slot_diagnostics import diagnose_return_slots
 
@@ -438,13 +442,16 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: reclassify_fixed_array_dims(p, p.symbols),
             produces=frozenset({"fixed_array_dims"}),
         ),  # typing reads the rewritten dims
-        # The class a FOREIGN Dictionary return is marshalled into, as a
-        # TypeRef on the declaration — a template use COLLECT must see (run 1).
-        Pass(
-            "foreign_marshal",
-            lambda p, ctx: stamp_foreign_marshals(p),
-            produces=frozenset({"foreign_marshal"}),
-        ),
+        # DEAD-CANDIDATE 2026-12-12 — the FOREIGN Dictionary expansion runs once, before
+        # run 1, beside the other source synthesis (analyze/driver.py), so it is reported
+        # once and COLLECT sees its CREATE; remove after a clean full-suite run.
+        # # The class a FOREIGN Dictionary return is marshalled into, as a
+        # # TypeRef on the declaration — a template use COLLECT must see (run 1).
+        # Pass(
+        #     "foreign_marshal",
+        #     lambda p, ctx: stamp_foreign_marshals(p),
+        #     produces=frozenset({"foreign_marshal"}),
+        # ),
         # The GROUP membership closure (I.K.ii(a)). MUST precede BOTH
         # qualifier checks: the definition-site EXCEPT check (E2113, next pass)
         # and the use-site satisfaction check (E2114,
@@ -742,6 +749,12 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         Pass(
             "element_receivers",
             diagnose_element_receivers,
+            requires=T_INDEX | frozenset({"expr_resolved_types"}),
+        ),
+        # E9075 — `given(name)` on an options class names a declared option (I.N(c.v)).
+        Pass(
+            "entry_options_given",
+            diagnose_given_calls,
             requires=T_INDEX | frozenset({"expr_resolved_types"}),
         ),
         Pass(
@@ -1232,6 +1245,13 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_reference_op(p, str(ctx.folder), index=ctx.node_index),
             requires=T_EXPR | T_INDEX,
         ),
+        # E1125 (gh #733): a SHARED MUTABLE REFERENCE field is bound only by its own
+        # class's INIT (I.I.vi(c)); any other `=@` into one is refused before emit.
+        Pass(
+            "shared_bind_outside_init",
+            lambda p, ctx: _reject_shared_bind_outside_init(p, index=ctx.node_index),
+            requires=T_EXPR | T_INDEX,
+        ),
         # ARC no-leak theorem (E3033): reject strong-reference cycles over the
         # combined owning ∪ strong edge graph. Owning recursion is exempt.
         # Requires the shared-eligibility side-table (which fields are strong).
@@ -1629,7 +1649,8 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
 # fmt: off
 _PASS_STAGE_AND_FAMILY: dict[str, tuple[str, str]] = {
     "reclassify_fixed_array":            ("prepare",    "arrays-collections"),
-    "foreign_marshal":                   ("prepare",    "foreign"),
+    # DEAD-CANDIDATE 2026-12-12 — the pass left the pipeline (analyze/driver.py runs it once).
+    # "foreign_marshal":                   ("prepare",    "foreign"),
     "group_closure":                     ("prepare",    "generics-groups"),
     "blittability":                      ("prepare",    "arrays-collections"),
     "param_ownership":                   ("prepare",    "references-ownership"),
@@ -1733,6 +1754,7 @@ _PASS_STAGE_AND_FAMILY: dict[str, tuple[str, str]] = {
     "template_body_licence":             ("check",      "generics-groups"),
     "immutable_classes":                 ("check",      "object-oriented"),
     "element_receivers":                 ("check",      "object-oriented"),
+    "entry_options_given":               ("check",      "object-oriented"),
     "template_forwarded_constraints":    ("check",      "generics-groups"),
     "template_qualifier_instantiations": ("check",      "generics-groups"),
     "template_expansion":                ("check",      "generics-groups"),
@@ -1761,6 +1783,7 @@ _PASS_STAGE_AND_FAMILY: dict[str, tuple[str, str]] = {
     "reference_init":                    ("check",      "references-ownership"),
     "rebind_sources":                    ("check",      "references-ownership"),
     "reference_op":                      ("check",      "references-ownership"),
+    "shared_bind_outside_init":          ("check",      "references-ownership"),
     "acyclicity":                        ("check",      "references-ownership"),
     "shared_layout":                     ("check",      "references-ownership"),
     "over_retention":                    ("check",      "references-ownership"),

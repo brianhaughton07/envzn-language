@@ -59,14 +59,16 @@
 from __future__ import annotations
 
 import dataclasses as dc
+import hashlib
 from typing import TYPE_CHECKING
 
 from compiler.evir import nodes as ir
 from compiler.evir import shape_queries as sq
 from compiler.evir.ir_walker import map_exprs
 from compiler.evir.value_shape import classify_value_shape
-from compiler.common.resolved_type import TypeKind
+from compiler.common.resolved_type import RefShape, TypeKind
 from .drop_insertion import _rebuild_nested
+from .stamp_symbols import _is_string
 
 if TYPE_CHECKING:
     from ..module import IrModule
@@ -171,6 +173,42 @@ def constant_borrow_bridge(e):
     return e
 
 
+def literal_borrow_static(e, p):
+    """Does:    lends a String literal at a borrowing parameter as one shared static: the
+             literal becomes an IrStaticValue keyed by its text, bridged to the borrow by
+             IrGetPointee.
+    When:    _dup_args, for each argument at a parameter that does not own.
+    Expects: e: the argument expression. p: the IrParam it binds to.
+    Returns: IrGetPointee(IrStaticValue(...)) when e is a kernel-String IrStringLit and p is
+             a non-MUTABLE parameter whose referent is String or a type parameter; otherwise
+             e unchanged.
+    Mutates: nothing.
+    Fails:   returns e unchanged for any other argument or parameter.
+    Errors:  never.
+
+    A String is immutable, so every borrow of the same text can share one instance, built
+    once and never rebuilt (#706). The key is a hash of the text alone, as an IDENTITY
+    static's is a hash of its facts (identity_facts.static_key), so equal literals anywhere
+    in an image name one instance. The bridge is `.get()`, not `&`: an IrStaticValue of a
+    class is stored as its owning handle, and the parameter takes the `const String*` the
+    handle holds. How long the language lets a reference into the literal live is the
+    reference checker's question, not this one's: verify still judges the literal as the
+    temporary it was (Option A, literal-string-borrow-static-design.md §5).
+    """
+    if not isinstance(e, ir.IrStringLit) or not _is_string(getattr(e, "type", None)):
+        return e
+    if getattr(p, "ref_shape", None) is RefShape.MUTABLE:
+        return e
+    pt = getattr(p, "type", None)
+    if pt is not None and pt.kind is TypeKind.REFERENCE and pt.args:
+        pt = pt.args[0]
+    if pt is None or not (_is_string(pt) or pt.kind is TypeKind.TYPE_PARAM):
+        return e
+    key = "str_" + hashlib.sha1(e.value.encode("utf-8")).hexdigest()[:16]
+    static = ir.IrStaticValue(key=key, value=e, type=e.type, span=e.span)
+    return ir.IrGetPointee(inner=static, type=e.type, span=e.span)
+
+
 def _dup(e):
     """Does:    wraps a shared read in the IrDuplicate the explicit `DUPLICATE` operator
              builds, plus the VALUE_REF->BORROW bridge a value-stored CLASS constant needs.
@@ -244,7 +282,7 @@ def _walk_body(body):
 
 def _map_method(m):
     """Does:    runs _walk_body over one method's body.
-    When:    normalize_constant_reads, for each class and namespace method.
+    When:    normalize_constant_reads, for each class, namespace and CONVERSIONS helper method.
     Expects: m: an IrMethod.
     Returns: `m` unchanged when it has no body; otherwise a copy carrying the rewritten body.
     Mutates: nothing.
@@ -257,14 +295,14 @@ def _map_method(m):
 
 def normalize_constant_reads(root: "IrModule") -> "IrModule":
     """Does:    wraps every CONSTANT or IDENTITY-static read on an owning statement edge in
-             an IrDuplicate, across every class and namespace method, INIT, extra INIT and
-             cleanup body.
+             an IrDuplicate, across every class and namespace method, INIT, extra INIT,
+             cleanup body and CONVERSIONS operator and helper.
     When:    build_ir (evir/build_ir/driver.py), immediately after the root module is
              lowered and before every stamping and normalization pass, so the IrDuplicate
              it inserts is treated exactly like one an explicit `DUPLICATE` produced.
     Expects: root: the lowered root IrModule.
-    Returns: a new IrModule with the rewritten classes, and the rewritten namespaces when
-             the module has any.
+    Returns: a new IrModule with the rewritten classes, and the rewritten namespaces and
+             CONVERSIONS blocks when the module has any.
     Mutates: nothing; the module is rebuilt with dataclasses.replace.
     Fails:   never.
     Errors:  never.
@@ -279,16 +317,32 @@ def normalize_constant_reads(root: "IrModule") -> "IrModule":
         )
         for c in root.classes
     )
+    root = dc.replace(root, classes=new_classes)
     if getattr(root, "namespaces", None):
-        return dc.replace(
+        root = dc.replace(
             root,
-            classes=new_classes,
             namespaces=tuple(
                 dc.replace(ns, methods=tuple(_map_method(m) for m in ns.methods))
                 for ns in root.namespaces
             ),
         )
-    return dc.replace(root, classes=new_classes)
+    # CONVERSIONS bodies too. Left out, `String s := Fields.K` in an OPERATOR INTO
+    # emitted `_ev_unique<String> s = Fields::K();`, which clang rejects (#707).
+    if getattr(root, "conversions", None):
+        root = dc.replace(
+            root,
+            conversions=tuple(
+                dc.replace(
+                    cv,
+                    operators=tuple(
+                        dc.replace(op, body=_walk_body(op.body)) for op in cv.operators
+                    ),
+                    helpers=tuple(_map_method(m) for m in cv.helpers),
+                )
+                for cv in root.conversions
+            ),
+        )
+    return root
 
 
 # ── the owning-ARGUMENT edge ─────────────────────────────────────────────────
@@ -312,8 +366,9 @@ def _param_at(params, i: int):
 
 
 def _dup_args(node, params, u):
-    """Does:    duplicates each shared read passed at an OWNING parameter, and passes each
-             CLASS constant at a borrowing parameter by address.
+    """Does:    duplicates each shared read passed at an OWNING parameter, passes each
+             CLASS constant at a borrowing parameter by address, and lends each String
+             literal at a borrowing parameter as a shared static (literal_borrow_static).
     When:    normalize_constant_args, for each IrCall and IrCreate.
     Expects: node: an IrCall or IrCreate. params: its callee's declared IrParams, or None
              when unresolved. u: the TypeUniverse, for stamping the new IrDuplicate's
@@ -339,6 +394,9 @@ def _dup_args(node, params, u):
             # is its address: the same bridge an explicit DUPLICATE uses. Without it
             # the emitter's handle fallthrough wrote `Names::K.get()`.
             a = constant_borrow_bridge(a)
+            # A String literal there is the same kind of value: lend one shared static
+            # rather than build and free a new String on every call (#706).
+            a = literal_borrow_static(a, p)
         new.append(a)
     new_t = tuple(new)
     return node if all(x is y for x, y in zip(new_t, node.args)) else dc.replace(node, args=new_t)
@@ -346,8 +404,9 @@ def _dup_args(node, params, u):
 
 def normalize_constant_args(root: "IrModule", deps, u: "TypeUniverse") -> "IrModule":
     """Does:    duplicates every CONSTANT / IDENTITY-static read passed to an OWNING
-             parameter of a method call or a CREATE, and passes a CLASS constant at a
-             borrowing parameter by address, across every class and namespace body.
+             parameter of a method call or a CREATE, passes a CLASS constant at a
+             borrowing parameter by address, and lends a String literal at a borrowing
+             parameter as a shared static, across every class, namespace and CONVERSIONS body.
     When:    build_ir (evir/build_ir/driver.py), after the deps are lowered and
              stamp_pipe_subscripts has run, before normalize_borrow_transitions and the
              other shape passes.
@@ -381,7 +440,8 @@ def normalize_constant_args(root: "IrModule", deps, u: "TypeUniverse") -> "IrMod
 
     def walk(body):
         """Does:    applies fn to every expression of every statement in a body.
-        When:    method, for each body, and normalize_constant_args for each cleanup body.
+        When:    method, for each body, and normalize_constant_args for each cleanup body
+                 and each CONVERSIONS operator body.
         Expects: body: a tuple of IR statements, or None / empty.
         Returns: `body` itself when it is None, empty, or no statement changed; otherwise
                  the new tuple.
@@ -396,8 +456,8 @@ def normalize_constant_args(root: "IrModule", deps, u: "TypeUniverse") -> "IrMod
 
     def method(m):
         """Does:    runs walk over one method's (or INIT's) body.
-        When:    normalize_constant_args, for each INIT, extra INIT, class method and
-                 namespace method.
+        When:    normalize_constant_args, for each INIT, extra INIT, class method,
+                 namespace method and CONVERSIONS helper.
         Expects: m: an IrMethod.
         Returns: `m` itself when it has no body or its body is unchanged; otherwise a copy
                  carrying the new body.
@@ -428,6 +488,24 @@ def normalize_constant_args(root: "IrModule", deps, u: "TypeUniverse") -> "IrMod
             namespaces=tuple(
                 dc.replace(ns, methods=tuple(method(m) for m in ns.methods))
                 for ns in root.namespaces
+            ),
+        )
+    # CONVERSIONS bodies too: an operator's body and a helper are method bodies, and
+    # left out, a literal lent there was still built on every call and a CONSTANT
+    # passed to an owning parameter there got no IrDuplicate (#707).
+    if getattr(root, "conversions", None):
+        root = dc.replace(
+            root,
+            conversions=tuple(
+                dc.replace(
+                    cv,
+                    operators=tuple(
+                        op if (nb := walk(op.body)) is op.body else dc.replace(op, body=nb)
+                        for op in cv.operators
+                    ),
+                    helpers=tuple(method(m) for m in cv.helpers),
+                )
+                for cv in root.conversions
             ),
         )
     return root

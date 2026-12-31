@@ -1,0 +1,30 @@
+import json, os, sys
+# Stand-in evc: <module>/stub.json says what to print, what to exit with, and
+# "plan": "ok" | "none" | "broken". Stage targets are relative to the stand-in root.
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+folder = os.path.abspath(sys.argv[1])
+stub = json.load(open(os.path.join(folder, "stub.json")))
+name = stub["name"]
+out = os.path.join(folder, "build")
+os.makedirs(out, exist_ok=True)
+src = os.path.join(out, name + ".cpp")
+open(src, "w").close()
+target = stub.get("target", "executable")
+output = os.path.join(out, ("lib" + name + ".dylib") if target == "shared_library" else name)
+plan = {
+    "schema": 1, "module": name, "target": target, "output": output,
+    "units": [{"src": src, "lang": "cxx", "obj": os.path.join(out, name + ".o")}],
+    "stage": [[os.path.join(folder, p[0]), os.path.join(here, p[1])] for p in stub.get("stage", [])],
+    "diagnostics": {"9028": {"code": 9028, "category": "module:clang-compile-error",
+                             "message": "clang++ rejected the generated C++", "see": "ENVZN_CONSTITUTION.md"}},
+}
+kind = stub.get("plan", "ok")
+pp = os.path.join(out, "module_plan.json")
+if kind == "ok":
+    json.dump(plan, open(pp, "w"))
+elif kind == "broken":
+    open(pp, "w").write('{ "module": "' + name + '",\n  "units": [ { "src": ')
+elif kind == "none" and os.path.exists(pp):
+    os.remove(pp)
+sys.stderr.write(stub.get("stderr", ""))
+sys.exit(stub.get("exit", 0))

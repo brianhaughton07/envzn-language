@@ -1,0 +1,53 @@
+// PackageCache.ev — how a fetched dependency's folder in the package cache is named.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+/// The one naming rule for the package cache: a remote dependency fetched at a
+/// tag lives in `<cacheDir>/<name>@<tag>`, the tag being the concrete one its
+/// range resolved to (`foo@v1.2.0`), never the range (`foo@^1.0.0`). `install`
+/// writes through `folderFor` and the resolver reads through it, so the two
+/// cannot name the same package differently.
+NAMESPACE PackageCache {
+
+    /// `<cacheDir>/<name>@<tag>`, with no doubled `/` when cacheDir ends in one.
+    ///
+    /// Fails:   never.
+    METHOD folderFor(REFERENCE String cacheDir, REFERENCE String name, REFERENCE String tag) RETURNS (String folder) {
+        IF cacheDir->endsWith("/") THEN {
+            folder := ("$1$2@$3")->format(cacheDir, name, tag)
+        }
+        ELSE {
+            folder := ("$1/$2@$3")->format(cacheDir, name, tag)
+        }
+        RETURN (folder)
+    }
+
+    /// The tag of every `<name>@<tag>` folder directly under cacheDir, in
+    /// listing order.
+    ///
+    /// Files (a downloaded `.tar.gz`) and other packages' folders are skipped;
+    /// the tags are not parsed or checked here.
+    ///
+    /// Returns: the tags; none when cacheDir is missing or cannot be listed.
+    /// Cost:    one directory listing.
+    /// Fails:   never.
+    METHOD cachedTags(REFERENCE String cacheDir, REFERENCE String name) RETURNS (String[] tags) {
+        Path dir := CREATE(cacheDir)
+        IF NOT dir->isDirectory() THEN { RETURN (tags) }
+        String prefix := ("$1@")->format(name)
+        IF dir->listFiles() THEN {
+            Array[Path] entries := $RETURNED
+            FOR entry IN entries {
+                String base := entry->basename()
+                IF (base->length() > prefix->length()) AND (base->startsWith(prefix)) AND (entry->isDirectory()) THEN {
+                    tags[tags.length] := base->substring(prefix->length(), base->length() - prefix->length())
+                }
+            }
+        }
+        RETURN (tags)
+    }
+}

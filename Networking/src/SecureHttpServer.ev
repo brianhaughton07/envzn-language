@@ -1,37 +1,48 @@
-// SecureHttpServer.ev
+// SecureHttpServer.ev — the TLS HTTP/1.1 server over a Router.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// HttpServer over TLS (design §5.1): the same protocol, a server-role
-// TlsContext's transport underneath.
-//
-// DEVIATION (gh #519): the design has SecureHttpServer EXTENDS SecureServer,
-// whose INIT(TlsContext) would be reached by SUPER(CREATE TlsTransport(tls)) — passing the owning
-// parameter on, which emits a copy of the handle (clang: call to deleted
-// constructor of '_ev_unique<TlsContext>'). So, as ProtocolServer does, it
-// extends Server and builds the transport inside SUPER(CREATE …). Back onto
-// SecureServer when #519 is fixed.
+/// HttpServer over TLS: the same protocol, a server-role TlsContext's
+/// transport underneath.
+///
+/// It extends Server, not SecureServer: reaching SecureServer's
+/// INIT(TlsContext) through SUPER(CREATE TlsTransport(tls)) means passing the
+/// owning parameter on, which copies the handle and does not compile. So, as
+/// ProtocolServer does, it builds the transport inside SUPER(CREATE …).
 CLASS SecureHttpServer EXTENDS Server {
+    // The route table each connection's protocol gets a clone of.
     PRIVATE Router routes
+    // The largest request body read, in bytes; larger is answered 413.
     PRIVATE int64 maxBodyBytes
 
+    /// Creates a TLS server over the server-role context tls that dispatches
+    /// through routes; the body limit starts at 1 MiB (1048576 bytes).
+    ///
+    /// Fails:   never; nothing listens until run.
     INIT(TlsContext tls, Router routes) {
         SUPER(CREATE TlsTransport(tls))
         .routes := routes
         .maxBodyBytes = 1048576
     }
 
-    // Before run: the largest request body this server reads.
+    /// Sets the largest request body this server reads, in bytes.
+    ///
+    /// Expects: called before run.
+    /// Fails:   never.
     MODIFY METHOD setMaxBodyBytes(int64 n) {
         .maxBodyBytes = n
     }
 
-    // Accept thread: an HttpProtocol over this connection's own clone of the
-    // routes, so handlers on different connections share nothing by accident.
+    /// An HttpProtocol over this connection's own clone of the routes.
+    ///
+    /// Runs on the accept thread; the clone means handlers on different
+    /// connections share nothing by accident.
+    ///
+    /// Cost:    O(routes) for the clone.
+    /// Fails:   whatever Router.clone raises.
     PROTECTED METHOD newProtocol() RETURNS Protocol {
         Protocol p := CREATE HttpProtocol(.routes->clone(), .maxBodyBytes)
         RETURN (p)

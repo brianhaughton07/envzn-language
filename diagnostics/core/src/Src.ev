@@ -1,0 +1,13 @@
+// diagnostics / core / src/Src.ev — ported from smokes_archived/referenceHolderShapesSmoke/Src.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Src {
+    int32 id
+
+    INIT(int32 n) { .id = n }
+}

@@ -1,0 +1,12 @@
+// diagnostics / core / src/CoreOtherError.ev — a second error type, so a
+// RECOVER can be shown to match on type.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreOtherError EXTENDS Error {
+    INIT(REFERENCE String msg) { SUPER(msg) }
+}

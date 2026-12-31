@@ -1,0 +1,200 @@
+// diagnostics / surface / src/I_J_arrays.ev — Section I.J, arrays and value arrays.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIJ {
+    INIT() { }
+
+    // a1_I_J_i_b_valueArrays — the two value-array forms (I.J.i(b)).
+    //
+    // COVERS: I.J.i.b
+    //
+    // Verbatim from Constitution Article I, line 2681. Two spellings with different
+    // meanings: `int32[]` is a growable value array initialised from a literal, and
+    // `uint64[8]` is FIXED-capacity — the size is part of the type.
+    //
+    // The rule also states that a value array is "deep-value-copied on assignment",
+    // which is asserted below: mutating the copy must leave the original alone. That
+    // is the claim that would break silently if the array ever became a handle.
+    //
+    // Ported from smokes/a1_I_J_i_b_valueArrays.
+    METHOD surf_I_J_i_b_valueArrays(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_J_i_b_valueArrays")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        int32[]   primes = [2, 3, 5, 7, 11]  // contiguous, deep-value-copied on assignment
+        uint64[8] hash_state                 // fixed-capacity value-array
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        r->expectBool("primes.length != 5", primes.length != 5, FALSE)
+        r->expectBool("primes[0] != 2", primes[0] != 2, FALSE)
+        r->expectBool("primes[4] != 11", primes[4] != 11, FALSE)
+
+        // The fixed-capacity form carries its size in the type and zero-initialises.
+        r->expectBool("hash_state.length != 8", hash_state.length != 8, FALSE)
+        r->expectBool("hash_state[0] != 0", hash_state[0] != 0, FALSE)
+
+        // "deep-value-copied on assignment" — the copy is independent.
+        int32[] copy = primes
+        copy[0] = 99
+        r->expectBool("primes[0] != 2", primes[0] != 2, FALSE)
+        r->expectBool("copy[0] != 99", copy[0] != 99, FALSE)
+    }
+
+    // a1_I_J_i_e_valueArrayEquals — how value arrays compare (I.J.i(e.i)).
+    //
+    // COVERS: I.J.i.e.i
+    //
+    // Verbatim from Constitution Article I, line 2740. Two comparison strategies
+    // behind one `->equals()`: a blittable element type (int32) compares as ONE
+    // memcmp because its representation is unique, while a class element compares
+    // ELEMENT-WISE through the element's own `equals`. The commented tail records the
+    // third case — an element type that implements neither — which is a rejection
+    // (E5026) and so belongs to the battery, not here.
+    //
+    // Context added: `csv`, which the block does not declare.
+    //
+    // Ported from smokes/a1_I_J_i_e_valueArrayEquals.
+    METHOD surf_I_J_i_e_valueArrayEquals(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_J_i_e_valueArrayEquals")
+        String csv = "a,b,c"
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        int32[] a = [1, 2, 3]
+        int32[] b = [1, 2, 3]
+        boolean same = a->equals(b)          // TRUE — one memcmp (int32 is uniquely represented)
+        String[] xs := csv->split(",")
+        String[] ys := csv->split(",")
+        boolean eqs = xs->equals(ys)         // element-wise String->equals(); String IS Equatable
+        // Widget[] w                          // Widget lacks IMPLEMENTS Equatable →
+        // w->equals(other)                     //   ERROR E5026
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The constitution states this one outright: TRUE.
+        r->expectBool("same", same, TRUE)
+        // Element-wise equality holds for two independently-produced String arrays,
+        // which is the point — they are equal by VALUE, not by identity.
+        r->expectBool("eqs", eqs, TRUE)
+        r->expectBool("xs.length != 3", xs.length != 3, FALSE)
+        // ...and differing content compares unequal, so `equals` is not a constant TRUE.
+        int32[] c = [1, 2, 4]
+        r->expectBool("a->equals(c)", a->equals(c), FALSE)
+    }
+
+    // a1_I_J_i_g_growthSchedule — lazy allocation vs a stated size (I.J.i(g)).
+    //
+    // COVERS: I.J.i.g
+    //
+    // Verbatim from Constitution Article I, line 2773. The rule contrasts two ways an
+    // Array gets its storage: `CREATE()` is LAZY (capacity 0, the first write
+    // allocates 4, and growth follows the schedule), while `CREATE(100)` is a STATED
+    // SIZE that is honoured exactly — "a stated size, not a guess" — with one spare
+    // slot of append headroom, and the schedule not consulted until that is passed.
+    //
+    // Every length claim in the example is asserted below. This is the block that
+    // most needed pinning: it makes numeric promises (capacity 101, index 100 still
+    // fits, index 101 resumes the schedule) that nothing else in the repo checks.
+    //
+    // Related: gh #169 — a neighbouring rule, I.J.i(f), claims an IndexOutOfBoundsError
+    // past capacity that does not happen; the array grows instead. The growth asserted
+    // HERE is the documented, intended kind.
+    //
+    // Ported from smokes/a1_I_J_i_g_growthSchedule.
+    METHOD surf_I_J_i_g_growthSchedule(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_J_i_g_growthSchedule")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        int32[] xs := CREATE()               // capacity 0 — lazy; the first write allocates 4
+        FOR int32 i = 0; i < 5; i = i + 1 {
+            xs[xs.length] = i                // the append at index 3 crosses 0.79 × 4 and grows 4 → 12
+        }
+
+        int32[] ys := CREATE(100)            // capacity 101, threshold 101 — a stated size, not a guess
+        FOR int32 i = 0; i < 100; i = i + 1 {
+            ys[i] = i                        // no reallocation; the schedule is not consulted
+        }
+        ys[100] = 7                          // still fits — the spare slot is append headroom
+        ys[101] = 8                          // past the reservation: the ordinary schedule resumes
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The lazy array appended five times, so it holds exactly five.
+        r->expectBool("xs.length != 5", xs.length != 5, FALSE)
+        r->expectBool("xs[0] != 0", xs[0] != 0, FALSE)
+        r->expectBool("xs[4] != 4", xs[4] != 4, FALSE)
+
+        // The stated-size array: 100 writes, then the headroom slot, then one past it.
+        r->expectBool("ys.length != 102", ys.length != 102, FALSE)
+        r->expectBool("ys[99] != 99", ys[99] != 99, FALSE)
+        r->expectBool("ys[100] != 7", ys[100] != 7, FALSE)
+        r->expectBool("ys[101] != 8", ys[101] != 8, FALSE)
+    }
+
+    // a1_I_J_iii_c_mapFilterReduce — the functional trio (I.J.iii(c)).
+    //
+    // COVERS: I.J.iii.c
+    //
+    // This paragraph carried `// FIXME: verify` on all three of its lines, and it was
+    // the first FIXME in Article I to be checked (gh #185). The verdict splits:
+    //
+    //   map / filter / reduce   WORK, exactly as documented — asserted below.
+    //   `Array[int32] nums`     the example's FIRST line is a bare declaration, and
+    //                           calling a method on that empty handle SEGFAULTS
+    //                           (gh #174, still open at the time of writing).
+    //
+    // So the API was never the problem. The single word missing from the article is
+    // the construction: `:= CREATE Array[int32]()`. That one change is the difference
+    // between this paragraph segfaulting and this paragraph passing, and it is why
+    // the FIXME on the trio can come off while #174 stays open on its own merits.
+    //
+    // Everything below the construction line is the example verbatim.
+    //
+    // Ported from smokes/a1_I_J_iii_c_mapFilterReduce.
+    METHOD surf_I_J_iii_c_mapFilterReduce(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_J_iii_c_mapFilterReduce")
+
+        // The article writes a bare `Array[int32] nums` here. That compiles and
+        // then segfaults on the first method call (gh #174), so the handle is
+        // constructed — the ONE thing the example omits.
+        Array[int32] nums := CREATE Array[int32]()
+        $? := nums->append(1)
+        $? := nums->append(2)
+        $? := nums->append(3)
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        Array[int32] doubled := nums->map(LAMBDA x: x * 2)
+        Array[int32] evens   := nums->filter(LAMBDA x: x % 2 == 0)
+        int32 total          := nums->reduce(0, LAMBDA (acc, x): acc + x)
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // map: every element transformed, order and length preserved.
+        r->expectBool("doubled->size() != 3", doubled->size() != 3, FALSE)
+        IF doubled[0] THEN {
+            REFERENCE int32 got =@ $=
+            r->expectInt("doubled[0]", got, 2)
+        }
+        ELSE { r->fail("doubled[0]", "the index failed") }
+        IF doubled[2] THEN {
+            REFERENCE int32 got2 =@ $=
+            r->expectInt("doubled[2]", got2, 6)
+        }
+        ELSE { r->fail("doubled[2]", "the index failed") }
+
+        // filter: only the matching elements survive — 2 of 1,2,3.
+        r->expectBool("evens->size() != 1", evens->size() != 1, FALSE)
+        IF evens[0] THEN {
+            REFERENCE int32 got3 =@ $=
+            r->expectInt("evens[0]", got3, 2)
+        }
+        ELSE { r->fail("evens[0]", "the index failed") }
+
+        // reduce: folded from the given seed, so 0 + 1 + 2 + 3.
+        r->expectBool("total != 6", total != 6, FALSE)
+
+        // The source is untouched — these produce fresh arrays, not in-place edits.
+        r->expectBool("nums->size() != 3", nums->size() != 3, FALSE)
+    }
+}

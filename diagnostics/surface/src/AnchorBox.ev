@@ -1,0 +1,25 @@
+// AnchorBox.ev — a type the surf_I_I_ii_handleSelfAnchoredSmoke case uses, ported from smokes/handleSelfAnchoredSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// handleSelfAnchoredSmoke / AnchorBox.ev — minimal AnchorBox-like wrapper that
+// exposes a REFERENCE-returning method whose source is SELF-rooted.
+// Phase 5 should accept this — the caller's receiver outlives the
+// call, so the handle is safe.
+
+MODULE surface
+
+CLASS AnchorBox {
+    INTERNAL int32 inner
+
+    INIT() { .inner = 0 }
+    MODIFY METHOD setInner(int32 v) { .inner = v }
+
+    // The bread-and-butter REFERENCE return: SELF-rooted via .field.
+    // Per E1110, REFERENCE returns must be optional (`REFERENCE T?`).
+    METHOD value() RETURNS REFERENCE int32 {
+        RETURN (.inner)
+    }
+}

@@ -1,24 +1,30 @@
-// WebSocketEvent.ev
+// WebSocketEvent.ev — one event a WebSocket frame reader yields: a message or a control frame.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// What a WebSocketFrameReader yields (design §7.2): a whole data message, or
-// a control frame — a ping or pong with its payload, or a close with its
-// status code and reason. A close frame with no body reads as code 1005
-// (RFC 6455 §7.1.5: no status received). Cloneable, so a reader can queue
-// the events it has decoded until they are taken.
+/// What a WebSocketFrameReader yields: a whole data message, or a control
+/// frame — a ping or pong with its payload, or a close with its status code
+/// and reason. A close frame with no body reads as code 1005 (RFC 6455
+/// §7.1.5: no status received). Cloneable, so a reader can queue the events
+/// it has decoded until they are taken.
 CLASS WebSocketEvent IMPLEMENTS Cloneable {
+    // Which of the four events this is.
     PRIVATE WebSocketEventKind kind
+    // The data message of a MESSAGE event.
     PRIVATE WebSocketMessage message      // MESSAGE only; EMPTY otherwise
+    // The payload of a PING or PONG event.
     PRIVATE ByteBuffer payload            // PING / PONG
+    // The status code of a CLOSE event.
     PRIVATE int32 code                    // CLOSE
+    // The reason text of a CLOSE event.
     PRIVATE String reason                 // CLOSE
 
-    // A data message.
+    /// Creates a MESSAGE event that owns m.
+    ///
+    /// Fails:   never.
     INIT(WebSocketMessage m) {
         .kind = WebSocketEventKind.MESSAGE
         .message := m
@@ -27,7 +33,10 @@ CLASS WebSocketEvent IMPLEMENTS Cloneable {
         .reason = ""
     }
 
-    // A ping or a pong (k is PING or PONG) and its payload.
+    /// Creates a ping or a pong event and its payload.
+    ///
+    /// Expects: k is PING or PONG; nothing checks it.
+    /// Fails:   never.
     INIT(WebSocketEventKind k, ByteBuffer data) {
         .kind = k
         .message := EMPTY
@@ -36,7 +45,9 @@ CLASS WebSocketEvent IMPLEMENTS Cloneable {
         .reason = ""
     }
 
-    // A close frame's status code and reason.
+    /// Creates a CLOSE event with a close frame's status code and reason.
+    ///
+    /// Fails:   never.
     INIT(int32 closeCode, REFERENCE String closeReason) {
         .kind = WebSocketEventKind.CLOSE
         .message := EMPTY
@@ -45,34 +56,53 @@ CLASS WebSocketEvent IMPLEMENTS Cloneable {
         .reason := DUPLICATE closeReason
     }
 
-    // Which of the four this is: MESSAGE, PING, PONG or CLOSE.
+    /// Which of the four this is: MESSAGE, PING, PONG or CLOSE.
+    ///
+    /// Fails:   never.
     METHOD kind() RETURNS WebSocketEventKind {
         RETURN (.kind)
     }
 
-    // The data message; an empty binary message for a control frame.
+    /// A copy of the data message.
+    ///
+    /// Returns: an empty binary message for a control frame.
+    /// Cost:    O(n) for the copy.
+    /// Fails:   never.
     METHOD message() RETURNS WebSocketMessage {
         IF .message IS VALID THEN { RETURN (.message->clone()) }
         WebSocketMessage none := CREATE WebSocketMessage(CREATE ByteBuffer())
         RETURN (none)
     }
 
-    // A ping's or pong's payload.
+    /// A copy of a ping's or pong's payload.
+    ///
+    /// Returns: an empty buffer for any other kind.
+    /// Cost:    O(n) for the copy.
+    /// Fails:   never.
     METHOD payload() RETURNS ByteBuffer {
         RETURN (.payload->clone())
     }
 
-    // A close's status code (1005 when its body was empty); 0 otherwise.
+    /// A close's status code.
+    ///
+    /// Returns: 1005 when the close body was empty; 0 for any other kind.
+    /// Fails:   never.
     METHOD closeCode() RETURNS int32 {
         RETURN (.code)
     }
 
-    // A close's reason text; "" otherwise.
+    /// A close's reason text.
+    ///
+    /// Returns: "" for any other kind.
+    /// Fails:   never.
     METHOD closeReason() RETURNS String {
         RETURN (.reason->clone())
     }
 
-    // A deep copy, kind for kind.
+    /// A deep copy, kind for kind.
+    ///
+    /// Cost:    O(n) in the payload or message size.
+    /// Fails:   never.
     METHOD clone() RETURNS WebSocketEvent {
         IF .kind == WebSocketEventKind.MESSAGE THEN {
             WebSocketEvent m := CREATE WebSocketEvent(message())

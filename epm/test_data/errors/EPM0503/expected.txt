@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0503] extern:absorbed-twice: two modules each build in a copy
+  in m0503/m0503.json and m0503/d0503/d0503.json, "external-dependencies"
+  'pcre2' as static in both
+
+  Example:    app.json and Data.json both declare pcre2 with "form": "static"
+  Corrected:  "form": "shared" in one of them
+  See: docs/specifications-implemented/external-dependencies-design.md §5.4 Several modules, one package — `agree`

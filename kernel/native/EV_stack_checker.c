@@ -24,6 +24,7 @@
 #endif
 
 #include "EV_stack_checker.h"
+#include "EV_stop.h"
 
 #include "EV_memory.h"
 
@@ -247,6 +248,8 @@ static void *ev_stack__trampoline(void *p)
     ev_stack__thread_enter("worker");
     s.entry(s.arg);
     ev_stack__thread_exit();
+    /* Counted out of the live kernel threads main waits on while stopping (EV_stop.h). */
+    ev_stop_thread_ended();
     return NULL;
 }
 
@@ -266,8 +269,12 @@ int ev_thread_start(pthread_t *h, void (*entry)(void *), void *arg)
             ev_stack__start *s = (ev_stack__start *)ev_malloc(sizeof *s, 0);
             s->entry = entry;
             s->arg = arg;
+            /* Counted in before the thread exists, so main never sees it live-but-uncounted;
+               counted out again if it never starts. */
+            ev_stop_thread_started();
             rc = pthread_create(h, &at, ev_stack__trampoline, s);
             if (rc != 0) {
+                ev_stop_thread_ended();
                 ev_free(s);
             }
         }

@@ -1,10 +1,14 @@
 // Packager.ev — a built executable module, packaged for the host target.
 //
-// Design §6.2–§6.4, step 1b.11. Main has already run the prod build
-// (dependencies first); this takes it from there, in the order §6.4 fixes:
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Main has already run the prod build (dependencies first); this takes it
+// from there, in this order:
 //
 //   1. stage   dist/<name>-<version>-<target>/: bin/<exe> RELINKED with only the
-//              relative rpath and the deployment target (§6.3, ruling L1), the
+//              relative rpath and the deployment target, the
 //              Envzn libraries it links in lib/ with their absolute rpaths
 //              deleted, the manifest in share/<name>/, `package.include` and the
 //              SBOM in share/doc/<name>/
@@ -17,51 +21,91 @@
 // Every tool is the one Toolchain resolved (`xcrun -f`, never PATH), and every
 // argument comes from build-config.json through it; this file decides only the
 // order. Progress lines are collected for Main to print, as Builder's are.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
 
 MODULE epm
 
+/// `epm package`'s work after Main's prod build: stages, strips, checks,
+/// signs, archives and describes one executable module as
+/// `dist/<name>-<version>-<target>.tar.gz` and its receipt. Progress lines
+/// and warnings are collected for Main to print.
 CLASS Packager {
+    // The progress lines.
     INTERNAL String[] steps          // progress lines, for Main to print
+    // The warnings to print after the progress lines.
     INTERNAL String[] warnings
+    // The path of the running epm.
     INTERNAL String selfPath         // epm's own path: how the toolchain is found
 
     // What the six steps share, set by `prepare` and filled in step by step.
+    // The prod toolchain.
     INTERNAL Toolchain tc            // prod profile, with the package facts loaded
+    // The module's build plan.
     INTERNAL BuildPlan plan          // the module's module_plan.json
+    // The dependency graph that was built.
     INTERNAL ResolvedDep[] graph     // the dependency graph that was built
+    // The module's name.
     INTERNAL String name
+    // The module's version.
     INTERNAL String version
+    // The staging folder's name.
     INTERNAL String stageName        // <name>-<version>-<target>
+    // The module's dist folder.
     INTERNAL String distDir          // <module>/dist
+    // The staging folder.
     INTERNAL String stageDir         // <module>/dist/<stageName>
+    // The file names of the shipped libraries.
     INTERNAL String[] shipped        // file names of the libraries in lib/
+    // The images to check, executable first.
     INTERNAL String[] images         // bin/<exe> first, then each library, as paths
+    // The Homebrew libraries the images link.
     INTERNAL ReceiptLibrary[] declared   // the Homebrew libraries the images link
+    // The macOS version the package needs.
     INTERNAL String needs            // the macOS the package needs (receipt's macosMin)
+    // The archive's one timestamp.
     INTERNAL int64 mtime             // the archive's one timestamp
+    // The tarball's path.
     INTERNAL String tarballPath
+    // The tarball's SHA-256.
     INTERNAL String sha              // the tarball's SHA-256
+    // Whether the failure packageModule returned is a catalogued error, in `failure`.
+    INTERNAL boolean hasError
+    // That error, for Main to report: every step's failure is one (EPM04xx, EPM06xx, EPM07xx, EPM0206/0207).
+    INTERNAL EpmError failure
 
+    /// Creates a Packager that finds the toolchain from self, epm's own path.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String self) {
         .selfPath := self->clone()
         .tc := CREATE Toolchain()
         .plan := CREATE BuildPlan()
         .mtime = 0
+        .hasError = FALSE
+        .failure := CREATE EpmError("", "", "", "")
     }
 
     /// The progress lines the steps produced, in order.
+    ///
+    /// Cost:    O(n) in the number of lines.
+    /// Fails:   never.
     METHOD stepLines() RETURNS String[] { RETURN (copyOf(.steps)) }
     /// Warnings to print after them (today: a library needs a later macOS).
+    ///
+    /// Cost:    O(n) in the number of lines.
+    /// Fails:   never.
     METHOD warningLines() RETURNS String[] { RETURN (copyOf(.warnings)) }
 
+    /// Packages the built module in `folder`, in six steps.
+    ///
     /// Package the built module in `folder` (an absolute path) whose manifest is
-    /// `m`, in design §6.4's six steps. `externalLinker` is what `epm build`
-    /// linked it with; `emit`, `epmVersion` and `evcVersion` go into the receipt.
-    /// Returns the tarball's path, or the first step's failure.
+    /// `m`, in six steps: stage, strip, check, sign, archive, receipt.
+    ///
+    /// `externalLinker` is what `epm build` linked it with; `emit`, `epmVersion`
+    /// and `evcVersion` go into the receipt.
+    ///
+    /// Expects: the module is built with the prod profile, its dependencies too.
+    /// Returns: the tarball's path.
+    /// Fails:   STATUS FAILURE from the first step that fails, `prepare` first.
     MODIFY METHOD packageModule(REFERENCE String folder, REFERENCE Manifest m, REFERENCE String[] externalLinker,
                                 REFERENCE String emit, REFERENCE String epmVersion, REFERENCE String evcVersion) RETURNS (String tarball | STATUS s) {
         STATUS done = prepare(folder, m)
@@ -117,18 +161,37 @@ CLASS Packager {
 
     // ── before the steps ─────────────────────────────────────────────────
 
+    /// Gathers what every packaging step needs.
+    ///
     /// What every step needs: the plan, the prod toolchain with its package
     /// facts, the names and paths, and the dependency graph that was built.
+    ///
+    /// Cost:    evbuild subprocesses, a plan read and a graph resolution.
+    /// Fails:   STATUS FAILURE when there is no usable `build/module_plan.json`
+    ///          (then `.hasError`: EPM0411, or EPM0410/EPM0206 for a damaged one),
+    ///          the toolchain or its package facts do not load (then `.hasError`,
+    ///          EPM0601–EPM0603), or the graph does not resolve (then `.hasError`,
+    ///          with the error in `.failure`).
     MODIFY METHOD prepare(REFERENCE String folder, REFERENCE Manifest m) RETURNS STATUS {
         .name := m->topLevelString("name")
         .version := m->topLevelString("version")
         IF NOT .plan->load(("$1/build")->format(folder)) THEN {
-            RETURN (FAILURE(("epm package: no module_plan.json under $1/build")->format(folder)))
+            // The build just ran, so a plan that is not there is one evc did not write.
+            .hasError = TRUE
+            IF .plan->malformed() THEN { .failure := .plan->damagedError() }
+            ELSE {
+                String where := ("in $1")->format(ErrorReport.shownPath(folder))
+                String expected := ("expected $1")->format(ErrorReport.shownPath(("$1/build/module_plan.json")->format(folder)))
+                .failure := ErrorReport.newError("EPM0411", where, expected, "")
+            }
+            RETURN (FAILURE("epm package: no usable build plan"))
         }
         .tc->wantMainStack(.plan->threadStackBytes())
         String prodProfile = "prod"
         IF NOT (.tc->load(.selfPath, prodProfile, .name) AND .tc->loadPackage(.selfPath)) THEN {
-            RETURN (FAILURE(.tc->error()))
+            .hasError = TRUE
+            .failure := .tc->failed()
+            RETURN (FAILURE("epm package: the toolchain did not load"))
         }
         .stageName := ("$1-$2-$3")->format(.name, .version, .tc->hostTarget())
         .distDir := ("$1/dist")->format(folder)
@@ -136,20 +199,33 @@ CLASS Packager {
         Config cfg := CREATE()
         cfg->read(("$1/.epmrc")->format(folder))
         Resolver rs := CREATE(folder, cfg.cacheDir)
-        IF rs->resolveGraph(m) IS FAILURE THEN { RETURN (FAILURE(("epm package: $1")->format(rs.lastError))) }
+        boolean resolved, EpmError unresolved := rs->resolveGraph(m, m->findManifestPath(folder))
+        IF NOT resolved THEN {
+            .hasError = TRUE
+            .failure := unresolved
+            RETURN (FAILURE("epm package: the dependency graph does not resolve"))
+        }
         .graph := DUPLICATE rs.graphNodes
         RETURN (SUCCESS)
     }
 
     // ── the six steps ────────────────────────────────────────────────────
 
+    /// Step 1: stages the executable, libraries and documents.
+    ///
     /// Step 1: a fresh dist/<stage>/, the executable relinked into bin/, the
     /// libraries into lib/, the manifest and documents into share/.
+    ///
+    /// Fails:   STATUS FAILURE when an earlier staging folder cannot be removed,
+    ///          the staging folders cannot be made, the relink fails, or a
+    ///          library or document cannot be shipped.
     MODIFY METHOD stage(REFERENCE String folder, REFERENCE Manifest m, REFERENCE String[] externalLinker) RETURNS STATUS {
-        IF NOT freshStage(.stageDir, .name) THEN { RETURN (FAILURE(("epm package: cannot make $1")->format(.stageDir))) }
+        STATUS fresh = freshStage(.stageDir, .name)
+        IF fresh IS FAILURE THEN { RETURN (fresh) }
         String exe := ("$1/bin/$2")->format(.stageDir, .name)
-        IF relink(.tc, .plan, externalLinker, exe) IS FAILURE THEN {
-            RETURN (FAILURE(("epm package: the relink of bin/$1 failed")->format(.name)))
+        STATUS relinked = relink(.tc, .plan, externalLinker, exe)
+        IF relinked IS FAILURE THEN {
+            RETURN (fail(ErrorReport.newError("EPM0715", inPath(exe), reasonOf(relinked), "")))
         }
         .steps[.steps.length] := StepLine.line("link", ("bin/$1")->format(.name))
         STATUS libs = shipLibraries(.graph, .tc, .stageDir, .shipped)
@@ -164,53 +240,80 @@ CLASS Packager {
     }
 
     /// Step 2: `strip` the executable, `strip -x` each library.
+    ///
+    /// Fails:   STATUS FAILURE when a strip fails.
     MODIFY METHOD strip() RETURNS STATUS {
         RETURN (stripImages(.tc, .images))
     }
 
+    /// Step 3: checks every image's link table and writes the SBOM.
+    ///
     /// Step 3: every image's link table through RuntimeCheck, collecting the
     /// declared libraries; the highest `minos` any image records, warned about
     /// when it beats the deployment target; then the SBOM.
+    ///
+    /// Fails:   STATUS FAILURE, the error in `.failure`, when an image's link
+    ///          table or load commands cannot be read (EPM0717) or RuntimeCheck
+    ///          refuses it (EPM0703–EPM0708), or the SBOM cannot be written.
     MODIFY METHOD check(REFERENCE String folder, REFERENCE Manifest m, REFERENCE String epmVersion) RETURNS STATUS {
         .needs := .tc->deploymentTarget()
         FOR image IN .images {
             STATUS checked = checkImage(.tc, image, .shipped, .declared)
             IF checked IS FAILURE THEN { RETURN (checked) }
-            String minos := minimumMacos(.tc, image)
-            IF macosIsLater(minos, .needs) THEN { .needs := minos }
+            EpmError unread := CREATE EpmError("", "", "", "")
+            IF minimumMacos(.tc, image, unread) THEN {
+                String minos := $RETURNED
+                IF macosIsLater(minos, .needs) THEN { .needs := minos }
+            }
+            ELSE { RETURN (fail(unread)) }
         }
         IF macosIsLater(.needs, .tc->deploymentTarget()) THEN {
             .warnings[.warnings.length] := ("epm package: warning: the package needs macOS $1, not the deployment target $2 — a library it ships was built for $1")->format(.needs, .tc->deploymentTarget())
         }
         String sbom := ("$1/share/doc/$2/sbom.cdx.json")->format(.stageDir, .name)
-        RETURN (writeSbom(folder, m, .graph, epmVersion, .declared, sbom))
+        EpmError unwritten := CREATE EpmError("", "", "", "")
+        IF writeSbom(folder, m, .graph, epmVersion, .declared, sbom, unwritten) IS FAILURE THEN { RETURN (fail(unwritten)) }
+        RETURN (SUCCESS)
     }
 
-    /// Step 4: ad-hoc signatures on every Mach-O in bin/ and lib/. Last, because
-    /// a relink, a strip or an rpath change voids a signature.
+    /// Step 4: ad-hoc signatures on every Mach-O in bin/ and lib/.
+    ///
+    /// Last, because a relink, a strip or an rpath change voids a signature.
+    ///
+    /// Fails:   STATUS FAILURE, Signer's error in `.failure`, when signing fails.
     MODIFY METHOD sign() RETURNS STATUS {
-        IF Signer.signTree(.stageDir, .tc->codesignPath()) THEN {
+        EpmError unsigned := CREATE EpmError("", "", "", "")
+        IF Signer.signTree(.stageDir, .tc->codesignPath(), unsigned) THEN {
             String[] signed := $RETURNED
             .steps[.steps.length] := StepLine.line("package", ("signed $1 images, ad hoc")->format(signed.length))
             RETURN (SUCCESS)
         }
-        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        ELSE { RETURN (fail(unsigned)) }
     }
 
     /// Step 5: the staged tree as a deterministic `.tar.gz` (TarWriter), and its SHA-256.
+    ///
+    /// Fails:   STATUS FAILURE, the error in `.failure`, when TarWriter refuses
+    ///          or fails, or the SHA-256 cannot be read (EPM0717).
     MODIFY METHOD archive(REFERENCE String folder) RETURNS STATUS {
         .mtime = sourceDateEpoch(folder)
         .tarballPath := ("$1/$2.tar.gz")->format(.distDir, .stageName)
-        STATUS archived = TarWriter.write(.stageDir, .tarballPath, .mtime)
-        IF archived IS FAILURE THEN { RETURN (archived) }
-        .sha := sha256Of(.tc, .tarballPath)
-        IF .sha->isEmpty() THEN { RETURN (FAILURE(("epm package: cannot read the SHA-256 of $1")->format(.tarballPath))) }
+        EpmError unarchived := CREATE EpmError("", "", "", "")
+        IF TarWriter.write(.stageDir, .tarballPath, .mtime, unarchived) IS FAILURE THEN { RETURN (fail(unarchived)) }
+        EpmError unsummed := CREATE EpmError("", "", "", "")
+        .sha := sha256Of(.tc, .tarballPath, unsummed)
+        IF .sha->isEmpty() THEN { RETURN (fail(unsummed)) }
         .steps[.steps.length] := StepLine.line("package", ("$1.tar.gz  sha256 $2")->format(.stageName, .sha))
         RETURN (SUCCESS)
     }
 
+    /// Step 6: writes `<stage>.receipt.json` beside the tarball.
+    ///
     /// Step 6: `<stage>.receipt.json` beside the tarball — what it is, where it
     /// came from, what it needs to run, and how it was built and signed.
+    ///
+    /// Fails:   STATUS FAILURE, EPM0207 in `.failure`, when the receipt cannot be
+    ///          written.
     MODIFY METHOD receipt(REFERENCE String folder, REFERENCE String emit, REFERENCE String epmVersion,
                           REFERENCE String evcVersion) RETURNS STATUS {
         Receipt r := CREATE Receipt()
@@ -223,18 +326,31 @@ CLASS Packager {
         FOR lib IN .declared { r->addLibrary(lib.package, lib.installName, lib.brew) }
         r->setToolchain(.tc->cxxVersion(), evcVersion, epmVersion)
         Path receiptPath := CREATE Path(("$1/$2.receipt.json")->format(.distDir, .stageName))
-        IF receiptPath->writeText(r->toJson()) IS FAILURE THEN {
-            RETURN (FAILURE(("epm package: cannot write $1")->format(receiptPath->toString())))
+        STATUS written = receiptPath->writeText(r->toJson())
+        IF written IS FAILURE THEN {
+            RETURN (fail(ErrorReport.newError("EPM0207", inPath(receiptPath->toString()), reasonOf(written), "")))
         }
         RETURN (SUCCESS)
     }
 
     // ── used by step 1, stage ────────────────────────────────────────────
 
-    /// An empty staging tree, its four folders made; an earlier one is removed.
-    MODIFY METHOD freshStage(REFERENCE String stage, REFERENCE String name) RETURNS boolean {
+    /// Makes an empty staging tree, removing any earlier one.
+    ///
+    /// An empty staging tree, its four folders made; an earlier one is removed
+    /// first, and must be: a stage that still holds an earlier package's files
+    /// would archive them into this one.
+    ///
+    /// Fails:   STATUS FAILURE, EPM0207 in `.failure` naming the path, when the
+    ///          earlier stage cannot be removed or a folder cannot be made.
+    MODIFY METHOD freshStage(REFERENCE String stage, REFERENCE String name) RETURNS STATUS {
         Path old := CREATE Path(stage)
-        IF old->exists() THEN { $? := old->remove() }
+        IF old->exists() THEN {
+            STATUS removed = old->remove()
+            IF removed IS FAILURE THEN {
+                RETURN (fail(ErrorReport.newError("EPM0207", inPath(stage), reasonOf(removed), "")))
+            }
+        }
         String[] dirs
         dirs[dirs.length] := ("$1/bin")->format(stage)
         dirs[dirs.length] := ("$1/lib")->format(stage)
@@ -242,14 +358,21 @@ CLASS Packager {
         dirs[dirs.length] := ("$1/share/doc/$2")->format(stage, name)
         FOR d IN dirs {
             Path p := CREATE Path(d)
-            IF p->makeDir() IS FAILURE THEN { RETURN (FALSE) }
+            STATUS made = p->makeDir()
+            IF made IS FAILURE THEN { RETURN (fail(ErrorReport.newError("EPM0207", inPath(d), reasonOf(made), ""))) }
         }
-        RETURN (TRUE)
+        RETURN (SUCCESS)
     }
 
+    /// Relinks bin/<exe> relocatably through the one link command.
+    ///
     /// bin/<exe>, linked again through the one link command (Builder.linkCommand),
     /// relocatable: no rpath from the plan, then the package rpath and the
-    /// deployment target. Only the output path differs from `epm build`'s link.
+    /// deployment target.
+    ///
+    /// Only the output path differs from `epm build`'s link.
+    ///
+    /// Fails:   STATUS FAILURE carrying the linker's stderr when the link fails.
     MODIFY METHOD relink(REFERENCE Toolchain tc, REFERENCE BuildPlan plan, REFERENCE String[] externalLinker,
                          REFERENCE String output) RETURNS STATUS {
         String[] extra := tc->packageRpathArgs()
@@ -263,15 +386,29 @@ CLASS Packager {
         RETURN (run(link))
     }
 
+    /// Copies the kernel and every Envzn library of the graph into lib/.
+    ///
     /// The kernel and every Envzn library in the built graph, copied into lib/
     /// with its absolute rpaths deleted; `shipped` gets their file names.
+    ///
+    /// A dependency's library is taken from its `build/` folder, else from the
+    /// module folder itself.
+    ///
+    /// Cost:    a copy and an rpath rewrite per library.
+    /// Fails:   STATUS FAILURE, the error in `.failure`, when the kernel library
+    ///          is not staged (EPM0402), a found dependency has no built library
+    ///          (EPM0702), or a copy (EPM0716) or rpath deletion (EPM0717) fails.
     MODIFY METHOD shipLibraries(REFERENCE ResolvedDep[] graph, REFERENCE Toolchain tc,
                                 REFERENCE String stage, MUTABLE REFERENCE String[] shipped) RETURNS STATUS {
         String[] sources
         Builder finder := CREATE("", .selfPath)
         String kernelName = "ENVZN"
         String kernelLib := finder->kernelStagedPath(tc->libraryFile(kernelName))
-        IF kernelLib->isEmpty() THEN { RETURN (FAILURE("epm package: no staged libENVZN in lib/")) }
+        IF kernelLib->isEmpty() THEN {
+            .hasError = TRUE
+            .failure := ErrorReport.newError("EPM0402", "in lib/", ("missing: lib/$1")->format(tc->libraryFile(kernelName)), "")
+            RETURN (FAILURE("epm package: the toolchain is not built"))
+        }
         sources[sources.length] := kernelLib
         FOR d IN graph {
             IF d.found THEN {
@@ -282,13 +419,17 @@ CLASS Packager {
                 Path fp := CREATE Path(flat)
                 IF bp->exists() THEN { sources[sources.length] := built }
                 ELSE IF fp->exists() THEN { sources[sources.length] := flat }
-                ELSE { RETURN (FAILURE(("epm package: dependency $1 has no built $2")->format(d.name, libFile))) }
+                ELSE {
+                    String where := ("in $1/build")->format(ErrorReport.shownPath(d.path))
+                    RETURN (fail(ErrorReport.newError("EPM0702", where, ("'$1' has no $2")->format(d.name, libFile), "")))
+                }
             }
         }
         FOR src IN sources {
             Path sp := CREATE Path(src)
             String dest := ("$1/lib/$2")->format(stage, sp->basename())
-            IF copyFile(src, dest) IS FAILURE THEN { RETURN (FAILURE(("epm package: cannot copy $1")->format(src))) }
+            STATUS copied = copyFile(src, dest)
+            IF copied IS FAILURE THEN { RETURN (fail(ErrorReport.newError("EPM0716", inPath(src), reasonOf(copied), ""))) }
             STATUS cleaned = deleteAbsoluteRpaths(tc, dest)
             IF cleaned IS FAILURE THEN { RETURN (cleaned) }
             shipped[shipped.length] := sp->basename()
@@ -296,15 +437,25 @@ CLASS Packager {
         RETURN (SUCCESS)
     }
 
+    /// Deletes a library's absolute LC_RPATH entries.
+    ///
     /// A library's LC_RPATH entries that are absolute paths into the build
-    /// machine, deleted (`install_name_tool -delete_rpath`). Its install name is
-    /// already `@rpath/<lib>` (platform.sonameArgs), so the executable's rpath
-    /// finds it and the libraries it links.
+    /// machine, deleted (`install_name_tool -delete_rpath`).
+    ///
+    /// Its install name is already `@rpath/<lib>` (platform.sonameArgs), so the
+    /// executable's rpath finds it and the libraries it links.
+    ///
+    /// Cost:    one otool subprocess, plus one per absolute rpath.
+    /// Fails:   STATUS FAILURE, EPM0717 in `.failure` naming the library and the
+    ///          tool, when otool cannot read its load commands or a deletion fails.
     MODIFY METHOD deleteAbsoluteRpaths(REFERENCE Toolchain tc, REFERENCE String lib) RETURNS STATUS {
         String[] show
         show[show.length] := "-l"
         show[show.length] := lib->clone()
         ProcessResult r = Process->run(tc->otoolPath(), show)
+        // A failed otool prints nothing to read, which would look exactly like
+        // a library with no absolute rpath to delete.
+        IF r.exitCode != 0 THEN { RETURN (fail(toolError(tc->otoolPath(), lib, r))) }
         String[] lines := r.out->split("\n")
         boolean inRpath = FALSE
         FOR line IN lines {
@@ -322,28 +473,37 @@ CLASS Packager {
                 del[del.length] := "-delete_rpath"
                 del[del.length] := p->clone()
                 del[del.length] := lib->clone()
-                IF run(del) IS FAILURE THEN { RETURN (FAILURE(("epm package: cannot delete the rpath $1 from $2")->format(p, lib))) }
+                ProcessResult deleted = runResult(del)
+                IF deleted.exitCode != 0 THEN { RETURN (fail(toolError(tc->installNameToolPath(), lib, deleted))) }
             }
             ELSE IF t->startsWith("cmd ") THEN { inRpath = FALSE }
         }
         RETURN (SUCCESS)
     }
 
+    /// Copies the manifest and the `package.include` files into share/.
+    ///
     /// The manifest into share/<name>/, and each `package.include` file into
     /// share/doc/<name>/ (Main has already checked them).
+    ///
+    /// Fails:   STATUS FAILURE, EPM0716 in `.failure`, when the manifest or an
+    ///          included file cannot be copied.
     MODIFY METHOD shipDocuments(REFERENCE String folder, REFERENCE Manifest m, REFERENCE String name,
                                 REFERENCE String stage) RETURNS STATUS {
         String manifest := m->findManifestPath(folder)
         Path mp := CREATE Path(manifest)
-        IF copyFile(manifest, ("$1/share/$2/$3")->format(stage, name, mp->basename())) IS FAILURE THEN {
-            RETURN (FAILURE("epm package: cannot copy the manifest"))
+        STATUS copied = copyFile(manifest, ("$1/share/$2/$3")->format(stage, name, mp->basename()))
+        IF copied IS FAILURE THEN {
+            RETURN (fail(ErrorReport.newError("EPM0716", inPath(manifest), reasonOf(copied), "")))
         }
         String[] include := m->include()
         FOR entry IN include {
             Path ep := CREATE Path(entry)
             String dest := ("$1/share/doc/$2/$3")->format(stage, name, ep->basename())
-            IF copyFile(("$1/$2")->format(folder, entry), dest) IS FAILURE THEN {
-                RETURN (FAILURE(("epm package: cannot copy $1")->format(entry)))
+            String src := ("$1/$2")->format(folder, entry)
+            STATUS included = copyFile(src, dest)
+            IF included IS FAILURE THEN {
+                RETURN (fail(ErrorReport.newError("EPM0716", inPath(src), reasonOf(included), "")))
             }
         }
         RETURN (SUCCESS)
@@ -351,15 +511,22 @@ CLASS Packager {
 
     // ── used by step 2, strip ────────────────────────────────────────────
 
+    /// Strips the executable and each library.
+    ///
     /// `strip` the executable (images[0]), `strip -x` each library: a library
     /// keeps the global symbols its users link against.
+    ///
+    /// Expects: images[0] is the executable and the rest are libraries.
+    /// Cost:    one subprocess per image.
+    /// Fails:   STATUS FAILURE, EPM0717 in `.failure`, when a strip fails.
     MODIFY METHOD stripImages(REFERENCE Toolchain tc, REFERENCE String[] images) RETURNS STATUS {
         FOR i = 0 UNTIL images.length {
             String[] cmd
             cmd[cmd.length] := tc->stripPath()
             IF i > 0 THEN { cmd[cmd.length] := "-x" }
             cmd[cmd.length] := images[i]->clone()
-            IF run(cmd) IS FAILURE THEN { RETURN (FAILURE(("epm package: strip failed on $1")->format(images[i]))) }
+            ProcessResult stripped = runResult(cmd)
+            IF stripped.exitCode != 0 THEN { RETURN (fail(toolError(tc->stripPath(), images[i], stripped))) }
         }
         .steps[.steps.length] := StepLine.line("package", ("stripped $1 images")->format(images.length))
         RETURN (SUCCESS)
@@ -367,8 +534,17 @@ CLASS Packager {
 
     // ── used by step 3, check ────────────────────────────────────────────
 
+    /// Runs RuntimeCheck over one image and records its declared libraries.
+    ///
     /// RuntimeCheck over one image; each declared library it links is added to
     /// `declared` once, by install name.
+    ///
+    /// Expects: the toolchain's link-table command is not empty.
+    /// Cost:    one subprocess, plus O(l · d) for l libraries and d declared.
+    /// Fails:   STATUS FAILURE, the error in `.failure`, when the link table
+    ///          cannot be read (EPM0717) or RuntimeCheck refuses a library
+    ///          (EPM0703–EPM0708); PANIC IndexOutOfBoundsError when the
+    ///          link-table command is empty.
     MODIFY METHOD checkImage(REFERENCE Toolchain tc, REFERENCE String image, REFERENCE String[] shipped,
                              MUTABLE REFERENCE ReceiptLibrary[] declared) RETURNS STATUS {
         String[] cmd := tc->linkTableCommand()
@@ -376,11 +552,12 @@ CLASS Packager {
         String[] args
         FOR i = 1 UNTIL cmd.length { args[args.length] := cmd[i]->clone() }
         ProcessResult r = Process->run(cmd[0], args)
-        IF r.exitCode != 0 THEN { RETURN (FAILURE(("epm package: cannot read the link table of $1")->format(image))) }
+        IF r.exitCode != 0 THEN { RETURN (fail(toolError(cmd[0], image, r))) }
         String prefix := tc->brewPrefix()
         String[] formulas := tc->runtimeFormulaNames()
         String[] packages := tc->runtimeFormulaPackages()
-        IF RuntimeCheck.check(r.out, shipped, prefix, formulas, packages) THEN {
+        EpmError refused := CREATE EpmError("", "", "", "")
+        IF RuntimeCheck.check(r.out, shipped, prefix, formulas, packages, tc->configFile(.selfPath), refused) THEN {
             RuntimeLibrary[] libs := $RETURNED
             FOR lib IN libs {
                 IF lib.kind == RuntimeKind.runtimeDECLARED THEN {
@@ -395,10 +572,14 @@ CLASS Packager {
             }
             RETURN (SUCCESS)
         }
-        ELSE { RETURN (FAILURE(("epm package: $1")->format($ERR_MESSAGE))) }
+        ELSE { RETURN (fail(refused)) }
     }
 
-    /// The Homebrew formula of a nativeDeps entry.
+    /// The Homebrew formula of a nativeDeps entry, or "" when package is not one.
+    ///
+    /// Expects: formulas and packages are parallel lists.
+    /// Cost:    O(n).
+    /// Fails:   PANIC IndexOutOfBoundsError when formulas is shorter than packages.
     METHOD formulaOf(REFERENCE String package, REFERENCE String[] formulas, REFERENCE String[] packages) RETURNS String {
         FOR i = 0 UNTIL packages.length {
             IF packages[i]->equals(package) THEN { RETURN (formulas[i]->clone()) }
@@ -407,20 +588,38 @@ CLASS Packager {
     }
 
     /// The `minos` an image's LC_BUILD_VERSION records ("" when none does).
-    METHOD minimumMacos(REFERENCE Toolchain tc, REFERENCE String image) RETURNS String {
+    ///
+    /// Cost:    one otool subprocess.
+    /// Fails:   STATUS FAILURE, EPM0717 in `why` naming the image, when otool
+    ///          cannot read its load commands — read as "", that would let the
+    ///          receipt claim a lower macOS than the image needs.
+    METHOD minimumMacos(REFERENCE Toolchain tc, REFERENCE String image, MUTABLE REFERENCE EpmError why) RETURNS (String minos | STATUS s) {
+        minos = ""
         String[] show
         show[show.length] := "-l"
         show[show.length] := image->clone()
         ProcessResult r = Process->run(tc->otoolPath(), show)
+        IF r.exitCode != 0 THEN {
+            why := toolError(tc->otoolPath(), image, r)
+            s = FAILURE(("epm package: cannot read the load commands of $1 (otool exited $2)")->format(image, r.exitCode))
+            RETURN (s)
+        }
         String[] lines := r.out->split("\n")
         FOR line IN lines {
             String t := line->trim()
-            IF t->startsWith("minos ") THEN { RETURN (t->substring(6, t->length() - 6)) }
+            IF t->startsWith("minos ") THEN {
+                minos := t->substring(6, t->length() - 6)
+                RETURN (minos)
+            }
         }
-        RETURN ("")
+        RETURN (minos)
     }
 
     /// TRUE when macOS version `a` ("27.2") is later than `b` ("14.0"); "" is never later.
+    ///
+    /// Up to three components are compared; a missing or non-numeric one reads as 0.
+    ///
+    /// Fails:   never.
     METHOD macosIsLater(REFERENCE String a, REFERENCE String b) RETURNS boolean {
         IF a->isEmpty() THEN { RETURN (FALSE) }
         IF b->isEmpty() THEN { RETURN (TRUE) }
@@ -436,17 +635,30 @@ CLASS Packager {
         RETURN (FALSE)
     }
 
+    /// Writes the package's SBOM.
+    ///
     /// The SBOM: every dependency in the graph that was built — its epm.lock
     /// entry when there is one (which carries a git SHA), else what the manifest
     /// declared — the kernel's version, and each declared library with the
-    /// version its Homebrew `opt/` link points at. The graph, not the lock alone:
-    /// a module packaged without a lock still names what it ships.
+    /// version its Homebrew `opt/` link points at.
+    ///
+    /// The graph, not the lock alone: a module packaged without a lock still
+    /// names what it ships.
+    ///
+    /// Fails:   STATUS FAILURE, the error in `why`, when the SBOM cannot be
+    ///          written to out (EPM0207), or when epm.lock cannot be read
+    ///          (EPM0206) or is not well-formed JSON (EPM0205).
     METHOD writeSbom(REFERENCE String folder, REFERENCE Manifest m, REFERENCE ResolvedDep[] graph, REFERENCE String epmVersion,
-                     REFERENCE ReceiptLibrary[] declared, REFERENCE String out) RETURNS STATUS {
+                     REFERENCE ReceiptLibrary[] declared, REFERENCE String out, MUTABLE REFERENCE EpmError why) RETURNS STATUS {
         String moduleName := m->topLevelString("name")
         String moduleVersion := m->topLevelString("version")
         LockFile lock := CREATE()
-        lock->read(("$1/epm.lock")->format(folder))
+        JsonFileError unread := CREATE()
+        STATUS lockRead = lock->read(("$1/epm.lock")->format(folder), unread)
+        IF lockRead IS FAILURE THEN {
+            why := unread->toError()
+            RETURN (lockRead)
+        }
         LockEntry[] deps
         FOR d IN graph {
             IF d.found THEN {
@@ -469,12 +681,21 @@ CLASS Packager {
         }
         String text := Sbom.write(moduleName, moduleVersion, epmVersion, kernelVersion(), deps, libs)
         Path p := CREATE Path(out)
-        IF p->writeText(text) IS FAILURE THEN { RETURN (FAILURE(("epm package: cannot write $1")->format(out))) }
+        STATUS written = p->writeText(text)
+        IF written IS FAILURE THEN {
+            why := ErrorReport.newError("EPM0207", inPath(out), reasonOf(written), "")
+            RETURN (written)
+        }
         RETURN (SUCCESS)
     }
 
-    /// The version a Homebrew `opt/<formula>` link points at: it resolves to
-    /// `…/Cellar/<formula>/<version>/…`. "" when it does not.
+    /// The version a Homebrew `opt/<formula>` link points at.
+    ///
+    /// The link resolves to `…/Cellar/<formula>/<version>/…`.
+    ///
+    /// "" when it does not.
+    ///
+    /// Fails:   never.
     METHOD brewVersion(REFERENCE String installName, REFERENCE String formula) RETURNS String {
         Path link := CREATE Path(installName)
         IF link->resolve() THEN {
@@ -493,7 +714,11 @@ CLASS Packager {
         RETURN ("")
     }
 
-    /// The staged kernel's version: line 2 of lib/ENVZN.headers, "VERSION 8.1.4+264".
+    /// The staged kernel's version, or "" when there is none.
+    ///
+    /// It is read from the `VERSION 8.1.4+264` line of lib/ENVZN.headers.
+    ///
+    /// Fails:   never.
     METHOD kernelVersion() RETURNS String {
         Builder finder := CREATE("", .selfPath)
         String headers := finder->kernelStagedPath("ENVZN.headers")
@@ -508,8 +733,14 @@ CLASS Packager {
 
     // ── used by steps 5 and 6, archive and receipt ───────────────────────
 
+    /// The archive's one mtime.
+    ///
     /// The archive's one mtime: SOURCE_DATE_EPOCH, else the commit time of the
-    /// module's revision, else 0 — never the clock (§6.5).
+    /// module's revision, else 0 — never the clock.
+    ///
+    /// A SOURCE_DATE_EPOCH that is set but not a number gives 0.
+    ///
+    /// Fails:   never.
     METHOD sourceDateEpoch(REFERENCE String folder) RETURNS int64 {
         int64 epoch = 0
         IF (System->getenv("SOURCE_DATE_EPOCH")) THEN {
@@ -523,17 +754,23 @@ CLASS Packager {
     }
 
     /// `git -C <folder> <a1> <a2>`'s trimmed stdout, or "" outside a work tree.
+    ///
+    /// Fails:   never.
     METHOD gitAnswer(REFERENCE String folder, REFERENCE String a1, REFERENCE String a2) RETURNS String {
         String[] none
         RETURN (git(folder, a1, a2, none))
     }
     /// The same with a third argument (`log -1 --format=%ct`).
+    ///
+    /// Fails:   never.
     METHOD gitAnswer(REFERENCE String folder, REFERENCE String a1, REFERENCE String a2, REFERENCE String a3) RETURNS String {
         String[] more
         more[more.length] := a3->clone()
         RETURN (git(folder, a1, a2, more))
     }
     /// Runs git by argv, no shell; "" when it fails (not a work tree, no git).
+    ///
+    /// Fails:   never.
     METHOD git(REFERENCE String folder, REFERENCE String a1, REFERENCE String a2, REFERENCE String[] more) RETURNS String {
         String[] args
         args[args.length] := "-C"
@@ -547,21 +784,33 @@ CLASS Packager {
     }
 
     /// TRUE when the work tree holding `folder` has uncommitted changes to
-    /// tracked files (§17.1).
+    /// tracked files.
+    ///
+    /// Fails:   never.
     METHOD isDirty(REFERENCE String folder) RETURNS boolean {
         String changes := gitAnswer(folder, "status", "--porcelain", "--untracked-files=no")
         RETURN (NOT changes->isEmpty())
     }
 
-    /// The first word of the SHA command's answer (`shasum -a 256 <file>`).
-    METHOD sha256Of(REFERENCE Toolchain tc, REFERENCE String file) RETURNS String {
+    /// The first word of the SHA command's answer (`shasum -a 256 <file>`), or ""
+    /// when the command fails, with EPM0717 in `why`.
+    ///
+    /// Expects: the toolchain's SHA command is not empty.
+    /// Fails:   PANIC IndexOutOfBoundsError when the SHA command is empty.
+    METHOD sha256Of(REFERENCE Toolchain tc, REFERENCE String file, MUTABLE REFERENCE EpmError why) RETURNS String {
         String[] cmd := tc->shaCommand()
         String[] args
         FOR i = 1 UNTIL cmd.length { args[args.length] := cmd[i]->clone() }
         args[args.length] := file->clone()
         ProcessResult r = Process->run(cmd[0], args)
-        IF r.exitCode != 0 THEN { RETURN ("") }
+        IF r.exitCode != 0 THEN {
+            why := toolError(cmd[0], file, r)
+            RETURN ("")
+        }
         String answer := r.out->trim()
+        IF answer->isEmpty() THEN {
+            why := ErrorReport.newError("EPM0717", inPath(file), ("$1 printed no checksum")->format(toolName(cmd[0])), "")
+        }
         IF answer->find(" ") THEN {
             int64 cut = $RETURNED
             RETURN (answer->substring(0, cut))
@@ -570,6 +819,8 @@ CLASS Packager {
     }
 
     /// A file's size in bytes, for the receipt; 0 when it cannot be read.
+    ///
+    /// Fails:   never.
     METHOD fileSize(REFERENCE String path) RETURNS int64 {
         File f := CREATE(path)
         int64 size = 0
@@ -583,6 +834,8 @@ CLASS Packager {
     // ── small tools ──────────────────────────────────────────────────────
 
     /// `cp src dest`; FAILURE carries cp's message.
+    ///
+    /// Fails:   STATUS FAILURE when cp exits non-zero.
     METHOD copyFile(REFERENCE String src, REFERENCE String dest) RETURNS STATUS {
         String[] args
         args[args.length] := src->clone()
@@ -593,15 +846,78 @@ CLASS Packager {
     }
 
     /// One argv, run with no shell; FAILURE carries its stderr.
+    ///
+    /// Expects: cmd is not empty.
+    /// Fails:   STATUS FAILURE when the command exits non-zero; PANIC
+    ///          IndexOutOfBoundsError when cmd is empty.
     METHOD run(REFERENCE String[] cmd) RETURNS STATUS {
-        String[] args
-        FOR i = 1 UNTIL cmd.length { args[args.length] := cmd[i]->clone() }
-        ProcessResult r = Process->run(cmd[0], args)
+        ProcessResult r = runResult(cmd)
         IF r.exitCode != 0 THEN { RETURN (FAILURE(r.err->trim())) }
         RETURN (SUCCESS)
     }
 
+    /// One argv, run with no shell; what it exited with and printed.
+    ///
+    /// Expects: cmd is not empty.
+    /// Fails:   PANIC IndexOutOfBoundsError when cmd is empty.
+    METHOD runResult(REFERENCE String[] cmd) RETURNS ProcessResult {
+        String[] args
+        FOR i = 1 UNTIL cmd.length { args[args.length] := cmd[i]->clone() }
+        ProcessResult r = Process->run(cmd[0], args)
+        RETURN (r)
+    }
+
+    /// EPM0717: a macOS developer tool failed on `file` — the tool, its exit code
+    /// and its stderr in the detail (ruling P3).
+    ///
+    /// Fails:   never.
+    METHOD toolError(REFERENCE String tool, REFERENCE String file, REFERENCE ProcessResult r) RETURNS EpmError {
+        String said := r.err->trim()
+        String detail := ("$1 exited $2")->format(toolName(tool), r.exitCode)
+        IF NOT said->isEmpty() THEN { detail := ("$1 exited $2$: $3")->format(toolName(tool), r.exitCode, said) }
+        RETURN (ErrorReport.newError("EPM0717", inPath(file), detail, ""))
+    }
+
+    /// A tool's name as the detail gives it: the last part of its path.
+    ///
+    /// Fails:   never.
+    METHOD toolName(REFERENCE String tool) RETURNS String {
+        Path p := CREATE Path(tool)
+        RETURN (p->basename())
+    }
+
+    /// `in <path>`, the path as an error names it (ErrorReport.shownPath).
+    ///
+    /// Fails:   never.
+    METHOD inPath(REFERENCE String path) RETURNS String {
+        RETURN (("in $1")->format(ErrorReport.shownPath(path)))
+    }
+
+    /// A STATUS's message: the FAILURE's text, "" for a success.
+    ///
+    /// Fails:   never.
+    METHOD reasonOf(STATUS s) RETURNS String {
+        MATCH s {
+            WHEN SUCCESS: { RETURN ("") }
+            WHEN PARTIAL_SUCCESS(msg): { RETURN (DUPLICATE msg) }
+            WHEN FAILURE(msg): { RETURN (DUPLICATE msg) }
+        }
+        RETURN ("")
+    }
+
+    /// Records `e` as the failure Main reports, and fails with its code.
+    ///
+    /// Fails:   never; returns STATUS FAILURE.
+    MODIFY METHOD fail(REFERENCE EpmError e) RETURNS STATUS {
+        .hasError = TRUE
+        .failure := DUPLICATE e
+        RETURN (FAILURE(("epm package: $1")->format(e.code)))
+    }
+
     /// A deep copy, so a caller never holds Packager's own list.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD copyOf(REFERENCE String[] items) RETURNS String[] {
         String[] out
         FOR i = 0 UNTIL items.length { out[out.length] := items[i]->clone() }

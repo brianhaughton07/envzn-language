@@ -60,42 +60,48 @@ CLASS WorkerPool {
 
 
     CLEANUP {
-        // Stop the workers before .core drops, so nothing touches it afterward.
+        // Stop the workers before .core drops, so nothing touches it afterward. The pool is
+        // marked stopped only once every worker has left.
         IF NOT .stopped THEN {
-            .stopped = TRUE
             .core->beginShutdown()
             .core->awaitWorkersExit()
+            .stopped = TRUE
         }
     }
 
 
     /// Queues job for a worker to run, taking ownership of it; at capacity the policy decides.
-    /// The job's STATUS is discarded. A PANIC the job does not recover ends the program, with
-    /// the error reported on standard error.
+    /// The job's STATUS is discarded. A PANIC the job does not recover stops the program: every
+    /// thread unwinds and runs its CLEANUPs, then main reports the error once on standard error
+    /// and the program exits 1. Recover inside the job to keep the program running.
     ///
     /// Fails:   STATUS FAILURE when the pool is shut down, or shuts down while a BLOCK submit waits.
+    /// Panics:  ProgramStop when the program is stopping and the submit is a BLOCK one.
     MODIFY METHOD submit(TaskStarter job) RETURNS STATUS {
         RETURN (.core->submit(job))
     }
 
 
-    /// Waits until the queue is empty and no job is running; the pool keeps running.
+    /// Waits until the queue is empty and no job is running; the pool keeps running. A job
+    /// that PANICs counts as finished.
     ///
     /// Fails:   never.
+    /// Panics:  ProgramStop when the program is stopping.
     MODIFY METHOD awaitIdle() {
         .core->awaitIdle()
     }
 
 
     /// Stops the pool: queued jobs still run, then every worker leaves and this returns.
+    /// While the program is stopping, the workers leave without running the jobs still queued.
     /// Calling it again does nothing; CLEANUP does the same when it has not run.
     ///
     /// Fails:   never.
     MODIFY METHOD shutdown() {
         IF NOT .stopped THEN {
-            .stopped = TRUE
             .core->beginShutdown()
             .core->awaitWorkersExit()
+            .stopped = TRUE
         }
     }
 

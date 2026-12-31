@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0511] extern:framework-path: the framework name contains a path
+  in m0511/m0511.json, "external-dependencies"[0], "framework"
+  '/System/Library/Frameworks/Accelerate.framework'
+
+  Example:    "framework": "/System/Library/Frameworks/Accelerate.framework"
+  Corrected:  "framework": "Accelerate"
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

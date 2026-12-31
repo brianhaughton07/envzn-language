@@ -1,100 +1,299 @@
-/*
- JsonWriter.ev — the streaming JSON writer: a Serializer that renders compact RFC-8259 text.
-
- The Data Science Group, LLC (c) 2026
- Designed and Authored by Brian Haughton
- SPDX-License-Identifier: MIT
-*/
-
+// JsonWriter.ev — the streaming JSON writer: a Serializer that renders RFC-8259 text, compact or pretty.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
 MODULE Json
 
-// A bare `FloatFormat.appendF64(…)` statement does not parse (E1032, the family
-// of #351), so the void call goes through the alias.
+// A bare `FloatFormat.appendF64(…)` statement does not parse (E1032), so the
+// void call goes through the alias.
 ALIAS FloatFormat.appendF64
 
-// The output is UTF-8 bytes in one binary[]; container state is an int64[] stack (no frame
-// objects). A key or string is escaped straight into the output; integers are written as
-// digits and floats through FloatFormat.appendF64, with no String per number. The byte events
-// (putKeyBytes / putStringBytes) copy UTF-8 through, escaping only `"`, `\` and control bytes.
-// `result()` is the document as a String; `bytes()` is the same document as UTF-8, no decode.
+/// A Serializer that renders RFC-8259 JSON text, compact (the default) or pretty (JsonLayout).
+///
+/// The output is UTF-8 bytes in one binary[]; container state is an int64[] stack (no frame
+/// objects). A key or string is escaped straight into the output; integers are written as
+/// digits and floats through FloatFormat.appendF64, with no String per number. The byte events
+/// (putKeyBytes / putStringBytes) copy UTF-8 through, escaping only `"`, `\` and control bytes.
+/// `result()` is the document as a String; `bytes()` is the same document as UTF-8, no decode.
+///
+/// Every event is checked before it writes: a non-finite float, a value where an object
+/// wants a key (or a key where it wants a value), a close that does not match the open
+/// container, a byte window that is not UTF-8 text, and a second top-level value are each
+/// a FAILURE that writes nothing, so the writer is left as it was and the document can
+/// still be finished. isComplete() says whether it has been.
 FINAL CLASS JsonWriter IMPLEMENTS Serializer {
+    // The document so far, UTF-8.
     INTERNAL binary[] out
     // One entry per open container: ARRAY_EMPTY / ARRAY_SEEN / OBJECT_EMPTY /
-    // OBJECT_SEEN ("seen" = an element is already written, so the next needs a comma).
+    // OBJECT_SEEN / OBJECT_KEYED ("seen" = an element is already written, so the next
+    // needs a comma; "keyed" = a key is written and its value is next).
     INTERNAL int64[] frames
+    // Whether the top-level value has begun; a document holds exactly one.
+    INTERNAL boolean rootWritten
+    // PRETTY: a newline and two spaces a level before each member and element, and before
+    // the close of a container that has any; a space after each colon.
+    INTERNAL boolean pretty
 
+    // Frame: an array with no element written yet.
     PRIVATE CONSTANT int64 ARRAY_EMPTY = 0
+    // Frame: an array with an element written, so the next one needs a comma.
     PRIVATE CONSTANT int64 ARRAY_SEEN = 1
+    // Frame: an object with no member written yet.
     PRIVATE CONSTANT int64 OBJECT_EMPTY = 2
+    // Frame: an object with a member written, so the next key needs a comma.
     PRIVATE CONSTANT int64 OBJECT_SEEN = 3
+    // Frame: an object whose key is written and whose value is next.
+    PRIVATE CONSTANT int64 OBJECT_KEYED = 4
 
+    // The byte `"`.
     PRIVATE CONSTANT binary QUOTE = 0x22
+    // The byte `\`.
     PRIVATE CONSTANT binary BACKSLASH = 0x5C
+    // The byte `,`.
     PRIVATE CONSTANT binary COMMA = 0x2C
+    // The byte `:`.
     PRIVATE CONSTANT binary COLON = 0x3A
+    // The byte ` ` (space).
+    PRIVATE CONSTANT binary SPACE = 0x20
+    // The byte LF (newline).
+    PRIVATE CONSTANT binary NEWLINE = 0x0A
+    // The byte `-`.
     PRIVATE CONSTANT binary MINUS = 0x2D
+    // The byte `{`.
     PRIVATE CONSTANT binary LBRACE = 0x7B
+    // The byte `}`.
     PRIVATE CONSTANT binary RBRACE = 0x7D
+    // The byte `[`.
     PRIVATE CONSTANT binary LBRACKET = 0x5B
+    // The byte `]`.
     PRIVATE CONSTANT binary RBRACKET = 0x5D
+    // The bytes of `null`.
     PRIVATE CONSTANT binary[] NULL_BYTES = [0x6E, 0x75, 0x6C, 0x6C]
+    // The bytes of `true`.
     PRIVATE CONSTANT binary[] TRUE_BYTES = [0x74, 0x72, 0x75, 0x65]
+    // The bytes of `false`.
     PRIVATE CONSTANT binary[] FALSE_BYTES = [0x66, 0x61, 0x6C, 0x73, 0x65]
+    // The ASCII digits `0` to `9`, indexed by value.
     PRIVATE CONSTANT binary[] DIGIT_BYTES = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]
+    // The lowercase hex digits `0` to `f`, indexed by value.
     PRIVATE CONSTANT binary[] HEX_BYTES = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
 
+    /// Creates an empty compact writer.
+    ///
+    /// It starts with room for 1024 output bytes and 64 open containers; both grow as needed.
+    ///
+    /// Fails:   never.
     INIT() {
         .out := CREATE(1024)
         .frames := CREATE(64)
+        .rootWritten = FALSE
+        .pretty = FALSE
     }
 
-    // The live accessor: the document as a String (one UTF-8 decode).
+    /// Creates an empty writer that lays its text out as `layout` says.
+    ///
+    /// Fails:   never.
+    INIT(JsonLayout layout) {
+        .out := CREATE(1024)
+        .frames := CREATE(64)
+        .rootWritten = FALSE
+        .pretty = layout == JsonLayout.PRETTY
+    }
+
+    /// Whether the output is one whole JSON document.
+    ///
+    /// Exactly one top-level value written, and every container it opened closed.
+    ///
+    /// Fails:   never.
+    METHOD isComplete() RETURNS boolean {
+        RETURN (.rootWritten AND (.frames.length == 0))
+    }
+
+    /// isComplete() as a STATUS that says what is missing.
+    ///
+    /// For a caller that reports it.
+    ///
+    /// Fails:   STATUS FAILURE when no value was written, or when containers are still
+    ///          open (the message counts them).
+    METHOD completeness() RETURNS STATUS {
+        IF NOT .rootWritten THEN { RETURN (FAILURE("JsonWriter: the document is incomplete: no value was written")) }
+        int64 open = .frames.length
+        IF open > 0 THEN { RETURN (FAILURE(("JsonWriter: the document is incomplete: $1 container(s) left open")->format(open))) }
+        RETURN (SUCCESS)
+    }
+
+    /// The document as a String.
+    ///
+    /// One UTF-8 decode. The decode cannot fail: a String event is text already, and a byte
+    /// event is checked for UTF-8 text before it writes. The text is whatever has been written
+    /// so far, so the caller checks isComplete() first; it is a JSON document only then.
+    ///
+    /// Cost:    O(n) in the size of the output.
+    /// Fails:   never; the UNREACHABLE! behind the decode cannot be reached.
     METHOD result() RETURNS String {
         ByteBuffer utf8 := CREATE ByteBuffer(.out)
         IF (utf8 INTO String) THEN {
             String text := $=
             RETURN (text)
         }
-        RETURN ("")
+        UNREACHABLE! => "JsonWriter: the output is not UTF-8 text"
     }
 
-    // The document as UTF-8, read-only — the byte form of result(), no decode
-    // (the shape of ByteBuffer.data()).
+    /// The document as UTF-8, read-only.
+    ///
+    /// The byte form of result(), no decode (the shape of ByteBuffer.data()). As with result(),
+    /// check isComplete() first.
+    ///
+    /// Fails:   never.
     METHOD bytes() RETURNS REFERENCE binary[] {
         RETURN (.out)
     }
 
-    // A value is about to be written: inside an array, every element after the
-    // first is preceded by a comma. (Inside an object, putKey wrote it.)
-    PRIVATE MODIFY METHOD preValue() {
+    /// Readies the output for a value.
+    ///
+    /// Inside an array, every element after the first is preceded by a comma; inside an object,
+    /// the value must follow a key (putKey wrote the comma); outside any container, it must be
+    /// the first value.
+    ///
+    /// Fails:   STATUS FAILURE, writing nothing, when an object wants a key here or the
+    ///          document already holds its top-level value.
+    PRIVATE MODIFY METHOD preValue() RETURNS STATUS {
         int64 n = .frames.length
-        IF n == 0 THEN { RETURN }
+        IF n == 0 THEN {
+            IF .rootWritten THEN { RETURN (FAILURE("JsonWriter: a JSON document holds one top-level value")) }
+            .rootWritten = TRUE
+            RETURN (SUCCESS)
+        }
         int64 top = .frames[n - 1]
-        IF top == ARRAY_SEEN THEN { .out[.out.length] = COMMA }
-        ELSE IF top == ARRAY_EMPTY THEN { .frames[n - 1] = ARRAY_SEEN }
+        IF top == ARRAY_SEEN THEN {
+            .out[.out.length] = COMMA
+            IF .pretty THEN { newLine(n) }
+        }
+        ELSE IF top == ARRAY_EMPTY THEN {
+            .frames[n - 1] = ARRAY_SEEN
+            IF .pretty THEN { newLine(n) }
+        }
+        ELSE IF top == OBJECT_KEYED THEN { .frames[n - 1] = OBJECT_SEEN }
+        ELSE { RETURN (FAILURE("JsonWriter: a value inside an object needs a key first")) }
+        RETURN (SUCCESS)
     }
 
+    /// Writes a newline, then two spaces for each of `depth` levels.
+    ///
+    /// PRETTY only: the callers check the layout.
+    ///
+    /// Cost:    O(depth).
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD newLine(int64 depth) {
+        .out[.out.length] = NEWLINE
+        FOR i = 0 UNTIL depth * 2 { .out[.out.length] = SPACE }
+    }
+
+    /// Writes the colon after a key.
+    ///
+    /// In PRETTY a space follows it.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD putColon() {
+        .out[.out.length] = COLON
+        IF .pretty THEN { .out[.out.length] = SPACE }
+    }
+
+    /// Readies the output for a key.
+    ///
+    /// It must be inside an object and not where the previous key's value belongs; every key
+    /// after the first is preceded by a comma.
+    ///
+    /// Fails:   STATUS FAILURE, writing nothing, when no container is open, the open one is
+    ///          an array, or the previous key has no value yet.
+    PRIVATE MODIFY METHOD preKey() RETURNS STATUS {
+        int64 n = .frames.length
+        IF n == 0 THEN { RETURN (FAILURE("JsonWriter: putKey outside an object")) }
+        int64 top = .frames[n - 1]
+        IF top == OBJECT_KEYED THEN { RETURN (FAILURE("JsonWriter: a key inside an object needs a value first")) }
+        IF top < OBJECT_EMPTY THEN { RETURN (FAILURE("JsonWriter: putKey inside an array")) }
+        IF top == OBJECT_SEEN THEN { .out[.out.length] = COMMA }
+        IF .pretty THEN { newLine(n) }
+        .frames[n - 1] = OBJECT_KEYED
+        RETURN (SUCCESS)
+    }
+
+    /// Whether v has a JSON form.
+    ///
+    /// JSON has no token for NaN or an infinity.
+    ///
+    /// Returns: SUCCESS when v is finite.
+    /// Fails:   STATUS FAILURE naming NaN, Infinity or -Infinity otherwise.
+    PRIVATE METHOD finite(float64 v) RETURNS STATUS {
+        IF Math.isFinite(v) THEN { RETURN (SUCCESS) }
+        IF Math.isNaN(v) THEN { RETURN (FAILURE("JsonWriter: NaN has no JSON form")) }
+        IF v > 0.0 THEN { RETURN (FAILURE("JsonWriter: Infinity has no JSON form")) }
+        RETURN (FAILURE("JsonWriter: -Infinity has no JSON form"))
+    }
+
+    /// Whether src[off ..< off + len] is UTF-8 text.
+    ///
+    /// Well-formed, and every code point one a String may hold (UTFCodec.decodeUTF8's rule). An
+    /// ASCII byte needs no check, since the writer escapes control bytes and DEL, so only each
+    /// run of bytes at or above 0x80 goes to the decoder; an all-ASCII window allocates nothing.
+    ///
+    /// Cost:    O(len).
+    /// Fails:   STATUS FAILURE when the window is not UTF-8 text; PANIC
+    ///          IndexOutOfBoundsError when the window runs past src.
+    PRIVATE METHOD utf8Text(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
+        int64 i = 0
+        WHILE i < len DO {
+            IF src[off + i] < 0x80 THEN { i = i + 1 }
+            ELSE {
+                int64 start = i
+                WHILE (i < len) AND (src[off + i] >= 0x80) DO { i = i + 1 }
+                IF UTFCodec.decodeUTF8(src, off + start, i - start) THEN { }
+                ELSE { RETURN (FAILURE("JsonWriter: the bytes are not UTF-8 text")) }
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Writes `null`.
+    ///
+    /// Fails:   STATUS FAILURE when an object wants a key here, or
+    ///          the document already holds its top-level value.
     MODIFY METHOD putNull() RETURNS STATUS {
-        preValue()
+        STATUS s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         FOR (int64 i = 0; i < 4; i++) { .out[.out.length] = NULL_BYTES[i] }
         RETURN (SUCCESS)
     }
 
+    /// Writes `true` or `false`.
+    ///
+    /// Fails:   STATUS FAILURE when an object wants a key here, or
+    ///          the document already holds its top-level value.
     MODIFY METHOD putBool(boolean v) RETURNS STATUS {
-        preValue()
+        STATUS s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         IF v THEN { FOR (int64 i = 0; i < 4; i++) { .out[.out.length] = TRUE_BYTES[i] } }
         ELSE { FOR (int64 i = 0; i < 5; i++) { .out[.out.length] = FALSE_BYTES[i] } }
         RETURN (SUCCESS)
     }
 
+    /// Writes a `number`.
+    ///
+    /// A float goes through FloatFormat.appendF64, an integer that fits int64 as digits, and any
+    /// larger unsigned integer through the kernel's text conversion.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE, writing nothing, when v is NaN or an infinity, when an
+    ///          object wants a key here, or when the document already holds its
+    ///          top-level value.
     MODIFY METHOD putNumber(number v) RETURNS STATUS {
-        preValue()
         IF v->kind() == NumberKind.FLOAT THEN {
-            float64 f = v INTO float64
-            appendF64(.out, f)
-            RETURN (SUCCESS)
+            RETURN (putFloat64(v INTO float64))
         }
-        ELSE IF (v AS int64) THEN {
+        STATUS s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
+        IF (v AS int64) THEN {
             int64 i = $=
             putInt(i)
             RETURN (SUCCESS)
@@ -106,24 +305,48 @@ FINAL CLASS JsonWriter IMPLEMENTS Serializer {
         RETURN (SUCCESS)
     }
 
+    /// Writes v as decimal digits.
+    ///
+    /// Fails:   STATUS FAILURE when an object wants a key here, or
+    ///          the document already holds its top-level value.
     MODIFY METHOD putInt64(int64 v) RETURNS STATUS {
-        preValue()
+        STATUS s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         putInt(v)
         RETURN (SUCCESS)
     }
 
+    /// Writes v as decimal digits.
+    ///
+    /// It goes through putNumber.
+    ///
+    /// Fails:   STATUS FAILURE when an object wants a key here, or
+    ///          the document already holds its top-level value.
     MODIFY METHOD putUint64(uint64 v) RETURNS STATUS {
         number n = v
         RETURN (putNumber(n))
     }
 
+    /// Writes v in FloatFormat.appendF64's shortest round-trip form.
+    ///
+    /// Fails:   STATUS FAILURE, writing nothing, when v is NaN or an infinity (JSON has
+    ///          no form for either), when an object wants a key here, or when the
+    ///          document already holds its top-level value.
     MODIFY METHOD putFloat64(float64 v) RETURNS STATUS {
-        preValue()
+        STATUS s = finite(v)
+        IF s IS FAILURE THEN { RETURN (s) }
+        s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         appendF64(.out, v)
         RETURN (SUCCESS)
     }
 
-    // snprintf("%lld"): least-significant digit first into a fixed tmp, then reversed.
+    /// Appends x as decimal digits.
+    ///
+    /// A leading `-` when negative: least-significant digit first into a fixed tmp, then
+    /// reversed. Each digit's sign is dropped, so int64's minimum needs no negation.
+    ///
+    /// Fails:   never.
     PRIVATE MODIFY METHOD putInt(int64 x) {
         binary[20] tmp
         int32 n = 0
@@ -143,87 +366,148 @@ FINAL CLASS JsonWriter IMPLEMENTS Serializer {
         }
     }
 
+    /// Writes v as a quoted, escaped JSON string.
+    ///
+    /// Cost:    O(n) in the length of v.
+    /// Fails:   STATUS FAILURE when an object wants a key here, or
+    ///          the document already holds its top-level value.
     MODIFY METHOD putString(REFERENCE String v) RETURNS STATUS {
-        preValue()
+        STATUS s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         putQuoted(v)
         RETURN (SUCCESS)
     }
 
+    /// Writes key, quoted and escaped, then `:`.
+    ///
+    /// A comma comes first when it is not the object's first key.
+    ///
+    /// Cost:    O(n) in the length of key.
+    /// Fails:   STATUS FAILURE, writing nothing, when no container is open, the open one
+    ///          is an array, or the previous key has no value yet.
     MODIFY METHOD putKey(REFERENCE String key) RETURNS STATUS {
-        int64 n = .frames.length
-        IF n == 0 THEN { RETURN (FAILURE("JsonWriter: putKey outside an object")) }
-        int64 top = .frames[n - 1]
-        IF top == OBJECT_SEEN THEN { .out[.out.length] = COMMA }
-        ELSE IF top == OBJECT_EMPTY THEN { .frames[n - 1] = OBJECT_SEEN }
-        ELSE { RETURN (FAILURE("JsonWriter: putKey inside an array")) }
+        STATUS s = preKey()
+        IF s IS FAILURE THEN { RETURN (s) }
         putQuoted(key)
-        .out[.out.length] = COLON
+        putColon()
         RETURN (SUCCESS)
     }
 
+    /// Writes `[` and opens an array.
+    ///
+    /// Fails:   STATUS FAILURE when an object wants a key here, or
+    ///          the document already holds its top-level value.
     MODIFY METHOD beginArray() RETURNS STATUS {
-        preValue()
+        STATUS s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         .out[.out.length] = LBRACKET
         .frames[.frames.length] = ARRAY_EMPTY
         RETURN (SUCCESS)
     }
 
+    /// Writes `{` and opens an object.
+    ///
+    /// Fails:   STATUS FAILURE when an object wants a key here, or
+    ///          the document already holds its top-level value.
     MODIFY METHOD beginObject() RETURNS STATUS {
-        preValue()
+        STATUS s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         .out[.out.length] = LBRACE
         .frames[.frames.length] = OBJECT_EMPTY
         RETURN (SUCCESS)
     }
 
+    /// Writes `]` and closes the open array.
+    ///
+    /// Fails:   STATUS FAILURE, writing nothing and leaving the container open, when no
+    ///          container is open or the open one is an object.
     MODIFY METHOD endArray() RETURNS STATUS {
-        IF .frames.length == 0 THEN { RETURN (FAILURE("JsonWriter: endArray with no frame")) }
-        int64 top = .frames->remove(.frames.length - 1)
-        IF top > ARRAY_SEEN THEN { RETURN (FAILURE("JsonWriter: endArray closes an object")) }
+        int64 n = .frames.length
+        IF n == 0 THEN { RETURN (FAILURE("JsonWriter: endArray with no frame")) }
+        int64 open = .frames[n - 1]
+        IF open > ARRAY_SEEN THEN { RETURN (FAILURE("JsonWriter: endArray closes an object")) }
+        $? = .frames->remove(n - 1)
+        IF .pretty AND (open == ARRAY_SEEN) THEN { newLine(n - 1) }
         .out[.out.length] = RBRACKET
         RETURN (SUCCESS)
     }
 
+    /// Writes `}` and closes the open object.
+    ///
+    /// Fails:   STATUS FAILURE, writing nothing and leaving the container open, when no
+    ///          container is open, the open one is an array, or its last key has no value.
     MODIFY METHOD endObject() RETURNS STATUS {
-        IF .frames.length == 0 THEN { RETURN (FAILURE("JsonWriter: endObject with no frame")) }
-        int64 top = .frames->remove(.frames.length - 1)
-        IF top < OBJECT_EMPTY THEN { RETURN (FAILURE("JsonWriter: endObject closes an array")) }
+        int64 n = .frames.length
+        IF n == 0 THEN { RETURN (FAILURE("JsonWriter: endObject with no frame")) }
+        int64 open = .frames[n - 1]
+        IF open < OBJECT_EMPTY THEN { RETURN (FAILURE("JsonWriter: endObject closes an array")) }
+        IF open == OBJECT_KEYED THEN { RETURN (FAILURE("JsonWriter: endObject after a key with no value")) }
+        $? = .frames->remove(n - 1)
+        IF .pretty AND (open == OBJECT_SEEN) THEN { newLine(n - 1) }
         .out[.out.length] = RBRACE
         RETURN (SUCCESS)
     }
 
     // ── the byte-level contract (interfaces.ev): UTF-8 windows in, no String ──
 
+    /// Writes the UTF-8 window src[off ..< off + len] as a quoted JSON string.
+    ///
+    /// Expects: off and len lie within src.
+    /// Cost:    O(len).
+    /// Fails:   STATUS FAILURE, writing nothing, when the window is not UTF-8 text (a
+    ///          malformed sequence, or a code point a String cannot hold), when an object
+    ///          wants a key here, or when the document already holds its top-level value;
+    ///          PANIC IndexOutOfBoundsError when the window runs past src.
     MODIFY METHOD putStringBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
-        preValue()
+        STATUS s = utf8Text(src, off, len)
+        IF s IS FAILURE THEN { RETURN (s) }
+        s = preValue()
+        IF s IS FAILURE THEN { RETURN (s) }
         putQuotedBytes(src, off, len)
         RETURN (SUCCESS)
     }
 
+    /// As putKey, for the UTF-8 window src[off ..< off + len].
+    ///
+    /// Expects: off and len lie within src.
+    /// Cost:    O(len).
+    /// Fails:   STATUS FAILURE, writing nothing, when the window is not UTF-8 text, no
+    ///          container is open, the open one is an array, or the previous key has no
+    ///          value yet; PANIC IndexOutOfBoundsError when the window runs past src.
     MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
-        int64 n = .frames.length
-        IF n == 0 THEN { RETURN (FAILURE("JsonWriter: putKey outside an object")) }
-        int64 top = .frames[n - 1]
-        IF top == OBJECT_SEEN THEN { .out[.out.length] = COMMA }
-        ELSE IF top == OBJECT_EMPTY THEN { .frames[n - 1] = OBJECT_SEEN }
-        ELSE { RETURN (FAILURE("JsonWriter: putKey inside an array")) }
+        STATUS s = utf8Text(src, off, len)
+        IF s IS FAILURE THEN { RETURN (s) }
+        s = preKey()
+        IF s IS FAILURE THEN { RETURN (s) }
         putQuotedBytes(src, off, len)
-        .out[.out.length] = COLON
+        putColon()
         RETURN (SUCCESS)
     }
 
-    // `"` + UTF-8 bytes copied through, escaping only `"`, `\` and control bytes + `"`.
-    // (Multi-byte sequences are all >= 0x80, so they copy through untouched.)
+    /// Writes a UTF-8 window as a quoted string.
+    ///
+    /// `"` + UTF-8 bytes copied through, escaping only `"`, `\`, control bytes and DEL + `"`.
+    /// (Multi-byte sequences are all >= 0x80, so they copy through untouched.)
+    ///
+    /// Expects: the window lies within src (its callers have read it through utf8Text).
+    /// Cost:    O(len).
+    /// Fails:   never.
     PRIVATE MODIFY METHOD putQuotedBytes(REFERENCE binary[] src, int64 off, int64 len) {
         .out[.out.length] = QUOTE
         FOR (int64 i = 0; i < len; i++) { putTextByte(src[off + i]) }
         .out[.out.length] = QUOTE
     }
 
-    // One UTF-8 byte of a string body, escaping only `"`, `\` and control bytes.
+    /// Writes one UTF-8 byte of a string body.
+    ///
+    /// Escaping only `"`, `\`, control bytes and DEL (a String cannot hold a raw DEL, so result()
+    /// needs it escaped).
+    ///
+    /// Fails:   never.
     PRIVATE MODIFY METHOD putTextByte(binary b) {
         IF b == QUOTE THEN { putEscape(34) }
         ELSE IF b == BACKSLASH THEN { putEscape(92) }
-        ELSE IF b < 0x20 THEN {
+        ELSE IF (b < 0x20) OR (b == 0x7F) THEN {
             int32 c = b INTO int32
             IF c == 10 THEN { putEscape(110) }
             ELSE IF c == 13 THEN { putEscape(114) }
@@ -241,10 +525,14 @@ FINAL CLASS JsonWriter IMPLEMENTS Serializer {
         ELSE { .out[.out.length] = b }
     }
 
-    // `"` + the code points as escaped UTF-8 + `"`.
-    // `"` + the String as escaped UTF-8 + `"`, in one pass. Printable ASCII is its
-    // own byte; a code point above 127 goes to the kernel's one UTF-8 encoder; `"`,
-    // `\` and control characters are escaped here.
+    /// Writes a String as a quoted, escaped JSON string.
+    ///
+    /// `"` + the String as escaped UTF-8 + `"`, in one pass. Printable ASCII is its
+    /// own byte; a code point above 127 goes to the kernel's one UTF-8 encoder; `"`,
+    /// `\` and control characters are escaped here.
+    ///
+    /// Cost:    O(n) in the length of v.
+    /// Fails:   never.
     PRIVATE MODIFY METHOD putQuoted(REFERENCE String v) {
         .out[.out.length] = QUOTE
         int64 len = v->length()
@@ -272,12 +560,19 @@ FINAL CLASS JsonWriter IMPLEMENTS Serializer {
         .out[.out.length] = QUOTE
     }
 
-    // `\` + the escape letter.
+    /// Writes `\` and the escape letter.
+    ///
+    /// Fails:   never.
     PRIVATE MODIFY METHOD putEscape(int32 letter) {
         .out[.out.length] = BACKSLASH
         putOctet(letter)
     }
 
+    /// Appends v as one byte.
+    ///
+    /// A v outside 0 ... 255 writes nothing.
+    ///
+    /// Fails:   never.
     PRIVATE MODIFY METHOD putOctet(int32 v) {
         IF (v AS binary) THEN {
             binary b = $=

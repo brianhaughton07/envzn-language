@@ -1,0 +1,13 @@
+// MoveLocalIntoFieldWidget.ev — a type the surf_I_I_v_d_moveLocalIntoField case uses, ported from smokes/a1_I_I_v_d_moveLocalIntoField.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS MoveLocalIntoFieldWidget {
+    PRIVATE int32 id
+    INIT(int32 n) { .id = n }
+    METHOD identifier() RETURNS int32 { RETURN (.id) }
+}

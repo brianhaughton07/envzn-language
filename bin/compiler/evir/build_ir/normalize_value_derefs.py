@@ -92,6 +92,36 @@ def _is_ref_local_borrow(e) -> bool:
     )
 
 
+def _is_scalar_ref_local(e) -> bool:
+    """Does:    tests whether `e` is a `=@` reference LOCAL to a scalar: a primitive or an enum.
+    When:    _walk_body, at a VALUE IrAssign or IrLet.
+    Expects: e: an IR expression.
+    Returns: True for a BORROW IrVarRef bound LOCAL whose type is a REFERENCE to a PRIMITIVE or
+             an ENUM; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Scalars only, because a scalar is what the coercion contract widens: an `int32` read
+    through a reference into an `int64` slot. An array or value class read through a
+    reference keeps the copy the emitter already lowers for it.
+    """
+    if not (
+        isinstance(e, ir.IrVarRef)
+        and e.binding is ir.Binding.LOCAL
+        and e.value_shape is ValueShape.BORROW
+    ):
+        return False
+    t = e.type
+    return (
+        t is not None
+        and t.kind is TypeKind.REFERENCE
+        and bool(t.args)
+        and not t.inner.is_wrapper
+        and t.inner.kind in (TypeKind.PRIMITIVE, TypeKind.ENUM)
+    )
+
+
 def _is_ref_pipe_read(e) -> bool:
     """Does:    tests whether `e` is a `$=` pipe-slot read whose SLOT TYPE is a reference, a raw
              pointer.
@@ -394,8 +424,9 @@ def _walk_body(body, plain_ret: bool, u):
     Expects: body: a tuple of IR statements, or None or empty. plain_ret: whether a RETURN's
              value lands on the plain-value path (_plain_value_return). u: the TypeUniverse.
     Returns: the rebuilt body as a tuple, with a deref on: a plain-value RETURN; a VALUE
-             assignment from a `REFERENCE T[]` parameter (`.argv = argv`, epm Main; a
-             `=@` LOCAL there is dereferenced by the emitter already); a VALUE IrLet
+             assignment from a `REFERENCE T[]` parameter (`.argv = argv`, epm Main); a
+             VALUE IrAssign or IrLet from a `=@` LOCAL whose referent is a scalar
+             (_is_scalar_ref_local); a VALUE IrLet
              or IrAssign from a user mirror accessor (`int32 g = col[1]`); each IF clause
              condition, a loop condition, and the MATCH arm conditions. A None or empty body as
              given.
@@ -417,9 +448,27 @@ def _walk_body(body, plain_ret: bool, u):
             and _is_ref_local_borrow(s.value)
         ):
             # `.argv = argv` from a `REFERENCE String[]` param copies the array it
-            # points at (epm Main). PARAM only: a `=@` LOCAL
-            # read on the right of `=` is dereferenced by the emitter already.
+            # points at (epm Main).
             s = dc.replace(s, value=_deref(s.value, u))
+        elif (
+            isinstance(s, ir.IrAssign)
+            and s.kind is ir.AssignKind.VALUE
+            and _is_scalar_ref_local(s.value)
+        ):
+            # `before = seen` with `REFERENCE int32 seen =@ …`: the value is read
+            # through the reference, and the read is stated (an IrDeref typed
+            # `int32`) so coerce_pass, which runs after this pass, can state the
+            # widening into an `int64` slot. Left bare, the only facts on the node
+            # were the two types (translate/REQUEST_reference_widening).
+            s = dc.replace(s, value=_deref(s.value, u))
+        elif (
+            isinstance(s, ir.IrLet)
+            and s.kind is ir.AssignKind.VALUE
+            and s.init is not None
+            and _is_scalar_ref_local(s.init)
+        ):
+            # `int64 b = seen`: the same edge, at a declaration.
+            s = dc.replace(s, init=_deref(s.init, u))
         elif (
             isinstance(s, ir.IrLet)
             and s.kind is ir.AssignKind.VALUE

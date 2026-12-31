@@ -1,0 +1,32 @@
+{
+  "name": "foreignscalar",
+  "version": "0.1.0",
+  "target": "executable",
+  "entrypoint": {
+    "start": "foreignscalar::Main::start",
+    "options": {
+      "clause": {
+        "type": "String",
+        "positional": true,
+        "help": "run only this Constitution clause and the clauses inside it, e.g. I.I"
+      }
+    }
+  },
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "poll.h",
+      "sys/stat.h",
+      "sys/time.h",
+      "termios.h",
+      "time.h",
+      "unistd.h"
+    ]
+  },
+  "dependencies": [
+    {
+      "name": "evTest",
+      "path": "../../evTest"
+    }
+  ]
+}

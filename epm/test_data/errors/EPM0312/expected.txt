@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0312] deps:unpack-failed: can't unpack the downloaded package
+  in tarcache/slugify@v2.2.1.tar.gz
+  tar: could not chdir to 'tarcache/extracted'
+
+  Example:    epm install  (the download was cut off)
+  Corrected:  rm .epm/packages/repo@1.0.0.tar.gz && epm install
+  See: epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)

@@ -8,7 +8,7 @@
  * UTFCodec.decodeUTF8 / fillUTF8 go through these functions, so every String built from bytes
  * and every String written out does. The suite runs this file twice: as `utf` (the NEON or SSE2
  * front end of the host) and as `utf.scalar` (-DEV_UTF_SIMD_SCALAR, the portable core). What is
- * pinned (docs/specifications-drafted/kernel-utf-codec-design.md §E):
+ * pinned:
  *   - the WINDOW contract: an offset or count out of range, or a destination too small, is -1;
  *   - decode rejects exactly what Unicode rejects — overlong forms, surrogates, values past
  *     U+10FFFF, truncated sequences, a lone continuation byte — and accepts the rest;

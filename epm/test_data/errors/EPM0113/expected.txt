@@ -1,0 +1,9 @@
+exit: 2
+error [EPM0113] cli:selftest-unknown: no selftest check by that name
+  at the command line: epm selftest semvr
+  'semvr'
+  did you mean: semver?
+
+  Example:    epm selftest semvr
+  Corrected:  epm selftest semver
+  See: epm/CLAUDE.md §Hidden test harness in `Main.ev`

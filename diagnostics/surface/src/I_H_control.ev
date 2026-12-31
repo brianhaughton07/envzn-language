@@ -1,0 +1,140 @@
+// diagnostics / surface / src/I_H_control.ev — Section I.H, control flow: loops.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIH {
+    INIT() { }
+
+    // a1_I_H_iii_f_hotloop — when HOTLOOP does and does not help (I.H.iii(f)).
+    //
+    // COVERS: I.H.iii.f
+    //
+    // Verbatim from Constitution Article I, line 1994. The paragraph is unusual in
+    // that it classifies its own examples — BENEFICIAL, NO-OP, ERROR — and the
+    // distinction is the content:
+    //
+    //   BENEFICIAL  the bound `len` is NOT the indexed array's own length, so the
+    //               compiler cannot correlate them; the ordinary loop keeps a
+    //               per-element bounds check and HOTLOOP hoists it to one.
+    //   NO-OP       the bound IS the array's length, so the check is already elided
+    //               and HOTLOOP changes nothing.
+    //   NOT PROVABLE the body mutates the array, so a hoisted check would be stale.
+    //               HOTLOOP is a suggestion (2026-10-09; this was the E5027 error):
+    //               the loop compiles and keeps its checks. The line stays commented
+    //               exactly as the article has it.
+    //
+    // A smoke cannot observe check elision — that is what run_elision_verify.sh is
+    // for. What it CAN prove, and what matters more, is that HOTLOOP does not change
+    // the ANSWER: both loops must compute exactly what the unannotated loop computes.
+    // An optimisation hint that alters results is the failure mode worth guarding.
+    //
+    // Context added: `key`, `off`, `len`, `h`, `PRIME`, `arr` and `sum`, which the
+    // block does not declare.
+    //
+    // `key` is typed `uint8[]`, NOT `byte[]`, and the choice is forced: `byte INTO
+    // uint64` is not a conversion at all (E2086 conversion:no-such-conversion — it
+    // fails even with the element materialised into a local first), while
+    // `uint8 INTO uint64` is fine. The article does not say which `key` is, so this
+    // is a context decision rather than a defect — but a reader who reaches for the
+    // obvious `byte[]` for a hash key buffer will hit E2086 on the article's own line.
+    //
+    // Ported from smokes/a1_I_H_iii_f_hotloop.
+    METHOD surf_I_H_iii_f_hotloop(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_H_iii_f_hotloop")
+
+        uint8[] key = [10, 20, 30, 40, 50, 60]
+        int32 off = 2
+        int32 len = 3
+        uint64 h = 14695981039346656037
+        uint64 PRIME = 1099511628211
+        int32[] arr = [1, 2, 3, 4, 5]
+        int32 sum = 0
+
+        // ── the example, with ONE DOCUMENTED DEVIATION (gh #184) ────────────
+        // The article writes `* PRIME`. That PANICs — "integer multiplication
+        // overflow" — because an FNV mix must WRAP, and I.F.ii(a.iii) makes
+        // integer overflow a PANIC rather than a silent wrap. I.F.ii(a.iv), 630
+        // lines earlier in the same article, spells the identical computation
+        // `acc &* prime` and calls it "FNV mix — wraps mod 2^64, no PANIC". So
+        // the article contradicts itself and this line uses `&*`.
+        //
+        // This is the ONLY place in the Article I smoke set where example text
+        // was changed to make it run. Every other block is verbatim, and a block
+        // that only worked when reworded was reported as a finding instead. The
+        // deviation is kept here because what the smoke pins — HOTLOOP must not
+        // change the ANSWER — is worth having, and the defect is filed.
+        // BENEFICIAL — an offset slice: the bound `len` is NOT the indexed array's own
+        // length, so the compiler cannot correlate them and the ordinary loop keeps a
+        // per-element check. HOTLOOP hoists it to one `off + len <= key.length` check.
+        HOTLOOP FOR i = 0 UNTIL len {
+            h = (h BXOR (key[off + i] INTO uint64)) &* PRIME
+        }
+        // NO-OP — the bound IS the array's length, so the ordinary compiler already
+        // proves `arr[i]` in range and elides the check; HOTLOOP changes nothing here.
+        HOTLOOP FOR i = 0 UNTIL arr.length { sum = sum + arr[i] }
+        // NOT PROVABLE — `buf` is mutated in the body, so a hoisted check would be stale.
+        // It compiles, and every read keeps its check; `evc --explain` will say why.
+        // HOTLOOP FOR i = 0 UNTIL n { buf->clear()  total = total + buf[i] }
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The NO-OP loop summed the whole array.
+        r->expectBool("sum != 15", sum != 15, FALSE)
+
+        // The BENEFICIAL loop must agree, digit for digit, with the same FNV-1a
+        // mix written WITHOUT the hint. If HOTLOOP ever changed an answer rather
+        // than a bounds check, this is where it would show.
+        uint64 want = 14695981039346656037
+        int32 j = 0
+        WHILE j < len DO {
+            want = (want BXOR (key[off + j] INTO uint64)) &* PRIME
+            j = j + 1
+        }
+        r->expectBool("h != want", h != want, FALSE)
+    }
+
+    // I.H.iii (f.ii): a fresh array filled in a counted loop. The compiler writes
+    // each slot without a grow and sets the length once after the loop; none of
+    // that may show. Every case checks the elements AND the length, and the last
+    // one appends after a fill, which reads the length the fill left behind.
+    METHOD surf_I_H_iii_f_ii_provenFill(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I_H_iii_f_ii_provenFill")
+
+        binary[] src = [0x48, 0x69, 0x21, 0x7E]
+        int64 n = src.length
+
+        // FOR-UNTIL form.
+        char32[] wide := CREATE(n)
+        FOR i = 0 UNTIL n { wide[wide.length] = src[i] INTO char32 }
+        r->expectInt("FOR fill length", wide.length, 4)
+        r->expectInt("FOR fill first", wide[0] INTO int64, 72)
+        r->expectInt("FOR fill last", wide[3] INTO int64, 126)
+
+        // C-style form.
+        int64[] sq := CREATE(n)
+        FOR (int64 i = 0; i < n; i++) { sq[sq.length] = i * i }
+        r->expectInt("C-style fill length", sq.length, 4)
+        r->expectInt("C-style fill last", sq[3], 9)
+
+        // A zero count fills nothing and leaves the length at zero.
+        int64 zero = 0
+        int64[] none := CREATE(zero)
+        FOR i = 0 UNTIL zero { none[none.length] = 7 }
+        r->expectInt("zero fill length", none.length, 0)
+
+        // An append after the fill continues from the length the fill set.
+        sq[sq.length] = 100
+        r->expectInt("append after fill length", sq.length, 5)
+        r->expectInt("append after fill slot", sq[4], 100)
+        r->expectInt("append after fill keeps slot 2", sq[2], 4)
+
+        // Not provable (conditional write): keeps its grow-on-write, same answer shape.
+        int64[] odd := CREATE(n)
+        FOR i = 0 UNTIL n { IF (i % 2) == 1 THEN { odd[odd.length] = i } }
+        r->expectInt("conditional append length", odd.length, 2)
+        r->expectInt("conditional append second", odd[1], 3)
+    }
+}

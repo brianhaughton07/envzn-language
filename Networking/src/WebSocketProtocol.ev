@@ -1,47 +1,59 @@
-// WebSocketProtocol.ev
+// WebSocketProtocol.ev — WebSocket served over one connection: the upgrade and the session loop.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// WebSocket (RFC 6455) over one connection (design §7.2). serve() reads the
-// upgrade request with a RequestReader, validates it (WebSocketHandshake;
-// 400 / 403 / 404 with Connection: close), answers 101, builds the session's
-// handler from the factory as a local (X12) and runs the session loop:
-//
-//   drain the session — its own sends, then every attached subscription
-//                                               → write frames
-//   handler asked to close → send its close and end
-//   control->isDraining() or a stop → close 1001
-//   connection->waitReadable(pollMillis)        // SSL_pending, then poll
-//   readable → read one piece → frame reader → dispatch to the handler
-//
-// ping → pong; a close from the client is echoed and ends the session; a
-// protocol failure closes with the reader's code (1002 / 1007 / 1009); a
-// FAILURE from onOpen or onMessage closes with 1011. After a close it sent
-// first, the server waits up to 1 s for the client's. onClose runs exactly
-// once, with the code that ended the session (1006 when the connection
-// simply dropped).
-//
-// serve is a plain METHOD and every piece of per-session state — the
-// handler, the session, the frame reader and writer — is a local (§2.1).
+/// WebSocket (RFC 6455) over one connection. serve() reads the upgrade
+/// request with a RequestReader, validates it (WebSocketHandshake; 400 / 403
+/// / 404 with Connection: close; 500 when the accept key cannot be
+/// computed), answers 101, builds the session's handler
+/// from the factory as a local and runs the session loop:
+///
+///   drain the session — its own sends, then every attached subscription
+///                                               → write frames
+///   handler asked to close → send its close and end
+///   control->isDraining() or a stop → close 1001
+///   connection->waitReadable(pollMillis)        // SSL_pending, then poll
+///   readable → read one piece → frame reader → dispatch to the handler
+///
+/// ping → pong; a close from the client is echoed and ends the session; a
+/// protocol failure closes with the reader's code (1002 / 1007 / 1009); a
+/// FAILURE from onOpen or onMessage closes with 1011. After a close it sent
+/// first, the server waits up to 1 s for the client's. onClose runs exactly
+/// once, with the code that ended the session (1006 when the connection
+/// simply dropped).
+///
+/// serve is a plain METHOD and every piece of per-session state — the
+/// handler, the session, the frame reader and writer — is a local.
 CLASS WebSocketProtocol IMPLEMENTS Protocol {
+    // The session outbox's capacity.
     CONSTANT int64 OUTBOX_CAPACITY = 1024     // messages a handler may queue before the loop flushes
+    // The most messages one flush writes.
     CONSTANT int32 FLUSH_LIMIT = 256          // messages written per turn, so a busy hub cannot starve reads
 
+    // This connection's own factory, which builds the session's handler.
     PRIVATE WebSocketHandlerFactory factory
+    // This connection's own copy of the session options.
     PRIVATE WebSocketOptions options
 
+    /// Creates the protocol for one connection.
+    ///
+    /// It owns its own factory f and options o.
+    ///
+    /// Fails:   never.
     INIT(WebSocketHandlerFactory f, WebSocketOptions o) {
         .factory := f
         .options := o
     }
 
-    // The upgrade, then the session, on the connection's worker (see the
-    // class comment). Always SUCCESS: a refused upgrade or a session that
-    // ended badly has already been answered on the wire.
+    /// Serves the upgrade, then the session.
+    ///
+    /// Runs on the connection's worker (see the class comment).
+    ///
+    /// Fails:   never; always SUCCESS: a refused upgrade or a session that
+    ///          ended badly has already been answered on the wire.
     METHOD serve(REFERENCE Connection c, REFERENCE ServerControl control) RETURNS STATUS {
         // No upgrade request carries a body.
         RequestReader reader := CREATE RequestReader(0)
@@ -57,7 +69,12 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
                 refuse(c, verdict)
                 RETURN (SUCCESS)
             }
-            ByteBuffer accepted := WebSocketHandshake.acceptResponse(upgrade->getHeaderValue("Sec-WebSocket-Key"))
+            ByteBuffer accepted := CREATE()
+            IF WebSocketHandshake.acceptResponse(upgrade->getHeaderValue("Sec-WebSocket-Key")) THEN { accepted := $RETURNED }
+            ELSE {
+                refuse(c, 500)
+                RETURN (SUCCESS)
+            }
             IF c->send(accepted->data()) THEN {
                 // Bytes after the request are already frames.
                 ByteBuffer early := reader->remainder()
@@ -67,9 +84,15 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
         RETURN (SUCCESS)
     }
 
-    // Reads until the reader holds the upgrade request or has failed: TRUE
-    // then. FALSE when the connection ended first, or the server is draining
-    // with nothing in hand.
+    /// Reads until the reader holds the upgrade request or has failed.
+    ///
+    /// A failed or empty read with part of a request in hand finishes the
+    /// reader.
+    ///
+    /// Returns: TRUE once the reader holds a request or has failed; FALSE
+    ///          when the connection ended (or a read failed) with nothing in
+    ///          hand, or the server is draining with nothing in hand.
+    /// Fails:   never.
     PRIVATE METHOD awaitUpgrade(REFERENCE Connection c, MUTABLE REFERENCE RequestReader reader, REFERENCE ServerControl control) RETURNS boolean {
         WHILE (NOT reader->hasRequest()) AND (NOT reader->hasFailed()) DO {
             IF (NOT reader->hasPartial()) AND control->isDraining() THEN { RETURN (FALSE) }
@@ -89,7 +112,11 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
         RETURN (TRUE)
     }
 
-    // One session, from the handler's onOpen to its onClose.
+    /// Runs one session, from the handler's onOpen to its onClose.
+    ///
+    /// A FAILURE from onOpen closes with 1011 before any message.
+    ///
+    /// Fails:   never; how the session ended goes to onClose.
     PRIVATE METHOD runSession(REFERENCE Connection c, REFERENCE ServerControl control, REFERENCE HttpRequest upgrade, REFERENCE ByteBuffer early) {
         WebSocketHandler handler := .factory->newHandler()
         WebSocketSession session := CREATE WebSocketSession(OUTBOX_CAPACITY)
@@ -107,8 +134,10 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
         handler->onClose(ending->closeCode(), ending->closeReason())
     }
 
-    // The session loop (see the class comment). Returns the close that ended
-    // the session: its code and reason.
+    /// The session loop (see the class comment).
+    ///
+    /// Returns: the close that ended the session: its code and reason.
+    /// Fails:   never.
     PRIVATE METHOD converse(REFERENCE Connection c, REFERENCE ServerControl control, MUTABLE REFERENCE WebSocketHandler handler, MUTABLE REFERENCE WebSocketSession session, MUTABLE REFERENCE WebSocketFrameReader frames, MUTABLE REFERENCE WebSocketFrameWriter writer) RETURNS WebSocketEvent {
         REPEAT {
             IF NOT flush(c, session, writer) THEN { RETURN (dropped("a write failed")) }
@@ -144,15 +173,18 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
                 RETURN (closeFirst(c, frames, writer, frames->failureCode(), frames->failureReason()))
             }
         }
-        // A bare REPEAT leaves only by RETURN; E1119 does not see that it
-        // never falls out (gh #542). Delete this line when that is fixed.
+        // A bare REPEAT leaves only by RETURN, but E1119 does not see that it
+        // never falls out, so this line marks the end as unreachable.
         UNREACHABLE! => "the loop above only ends by RETURN"
     }
 
-    // Waits up to pollMillis for the client and feeds one read to the
-    // reader. TRUE while the connection lives — nothing arriving, or a read
-    // that timed out part-way through a TLS record, included; FALSE at end
-    // of stream or a failed read.
+    /// Waits up to pollMillis for the client and feeds one read to the
+    /// reader.
+    ///
+    /// Returns: TRUE while the connection lives — nothing arriving, or a read
+    ///          that timed out part-way through a TLS record, included; FALSE
+    ///          at end of stream or a failed read.
+    /// Fails:   never.
     PRIVATE METHOD readInto(REFERENCE Connection c, MUTABLE REFERENCE WebSocketFrameReader frames) RETURNS boolean {
         IF NOT c->waitReadable(.options->getPollMillis()) THEN { RETURN (TRUE) }
         IF c->receiveSome() THEN {
@@ -164,8 +196,12 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
         ELSE { RETURN ($ERR_MESSAGE->contains("timed out")) }
     }
 
-    // Writes what the session has waiting — its own sends, then its
-    // subscriptions — up to FLUSH_LIMIT messages. FALSE when a write fails.
+    /// Writes what the session has waiting, up to FLUSH_LIMIT messages.
+    ///
+    /// Its own sends go first, then its subscriptions.
+    ///
+    /// Returns: TRUE; FALSE when a write fails.
+    /// Fails:   never.
     PRIVATE METHOD flush(REFERENCE Connection c, MUTABLE REFERENCE WebSocketSession session, MUTABLE REFERENCE WebSocketFrameWriter writer) RETURNS boolean {
         int32 written = 0
         WHILE (written < FLUSH_LIMIT) AND session->takeOutgoing() DO {
@@ -177,9 +213,13 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
         RETURN (TRUE)
     }
 
-    // The server closes first: send code and reason, then wait up to 1 s for
-    // the client's close (§7.1.1) — unless the client broke the protocol,
-    // when there is nothing worth waiting for. Returns the close sent.
+    /// The server closes first: sends code and reason.
+    ///
+    /// It then waits up to 1 s for the client's close (§7.1.1) — unless the client broke the protocol or
+    /// the send failed, when there is nothing worth waiting for.
+    ///
+    /// Returns: the close sent, whatever the client did.
+    /// Fails:   never.
     PRIVATE METHOD closeFirst(REFERENCE Connection c, MUTABLE REFERENCE WebSocketFrameReader frames, MUTABLE REFERENCE WebSocketFrameWriter writer, int32 code, REFERENCE String reason) RETURNS WebSocketEvent {
         ByteBuffer wire := writer->encodeClose(code, reason)
         WebSocketEvent sent := CREATE WebSocketEvent(code, reason)
@@ -199,19 +239,29 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
         RETURN (sent)
     }
 
-    // The connection ended without a close frame: 1006 (§7.1.5), which is
-    // reported, never sent.
+    /// The event for a connection that ended without a close frame.
+    ///
+    /// Its code is 1006 (§7.1.5), which is reported, never sent.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD dropped(REFERENCE String why) RETURNS WebSocketEvent {
         WebSocketEvent e := CREATE WebSocketEvent(1006, why)
         RETURN (e)
     }
 
-    // A refused upgrade: its status with Connection: close, then whatever the
-    // client is still sending is read and dropped for a moment, so the close
-    // does not reset the connection before the answer is read (as HttpProtocol).
+    /// Answers a refused upgrade with its status and Connection: close.
+    ///
+    /// Then whatever the client is still sending is read and dropped for a moment (at most
+    /// 20 reads, 50 ms apart), so the close does not reset the connection
+    /// before the answer is read (as HttpProtocol).
+    ///
+    /// Fails:   never; a failed send or read ends it early.
     PRIVATE METHOD refuse(REFERENCE Connection c, int32 status) {
         HttpResponse response := ResponseWriter.statusResponse(status, reasonFor(status))
-        ByteBuffer wire := ResponseWriter.encode(response, TRUE)
+        // The status text is one of reasonFor's own, so the writer never refuses it.
+        ByteBuffer wire := CREATE()
+        IF ResponseWriter.encode(response, TRUE) THEN { wire := $RETURNED }
+        ELSE { RETURN }
         IF c->send(wire->data()) THEN {
             int32 rounds = 0
             WHILE (rounds < 20) AND c->waitReadable(50) DO {
@@ -225,12 +275,16 @@ CLASS WebSocketProtocol IMPLEMENTS Protocol {
         }
     }
 
-    // The reason phrase for the statuses refuse() sends; 400 is the default.
+    /// The reason phrase for the statuses refuse() sends.
+    ///
+    /// Returns: "Bad Request" for any status it does not name.
+    /// Fails:   never.
     PRIVATE METHOD reasonFor(int32 status) RETURNS String {
         IF status == 403 THEN { RETURN ("Forbidden") }
         IF status == 404 THEN { RETURN ("Not Found") }
         IF status == 413 THEN { RETURN ("Content Too Large") }
         IF status == 431 THEN { RETURN ("Request Header Fields Too Large") }
+        IF status == 500 THEN { RETURN ("Internal Server Error") }
         RETURN ("Bad Request")
     }
 }

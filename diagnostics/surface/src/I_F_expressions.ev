@@ -1,0 +1,123 @@
+// diagnostics / surface / src/I_F_expressions.ev — Section I.F, expressions and operators.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIF {
+    INIT() { }
+
+    // a1_I_F_d_orderingOperators — `OPERATOR <` on a class (I.F(d)).
+    //
+    // COVERS: I.F.d
+    //
+    // I.F(d) used to say "There is no direct operator-overloading syntax". That was
+    // never true — `operator +` has been declarable since Bug #57 — and as of
+    // 2026-08-06 the ordering operators joined it, for a reason worth stating:
+    //
+    // A PARTIAL operator cannot be an interface method. `Money`'s ordering has no
+    // answer across currencies, so it needs two doors onto the same comparison:
+    //
+    //     a < b               boolean, PANICs on a mismatch      (the bare door)
+    //     a->isLessThan(b)    (boolean | STATUS)                 (recoverable)
+    //
+    // `Comparable`'s `isLessThan` returns a bare boolean, and a pipe-XOR cannot be
+    // the result of an operator sitting in an `IF` — so the interface route cannot
+    // express the recoverable door. Hence the direct declaration. It is also why
+    // `Money` implements neither `Arithmetic` nor `Multiplier`: those presume TOTAL
+    // operations, and adding USD to EUR is not one.
+    //
+    // WHAT IS PINNED HERE: `Amt` declares `operator <` and NOTHING ELSE, and all four
+    // orderings work. If the derivation ever regresses, three of these five
+    // assertions fail rather than the build silently accepting a wrong answer.
+    //
+    // Ported from smokes/a1_I_F_d_orderingOperators.
+    METHOD surf_I_F_d_orderingOperators(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_F_d_orderingOperators")
+
+        decimal128 one = 1
+        decimal128 two = 2
+        Amt a := CREATE Amt(one)
+        Amt b := CREATE Amt(two)
+
+        // Declared directly.
+        r->expectBool("a < b", a < b, TRUE)
+        r->expectBool("b < a", b < a, FALSE)
+
+        // Derived: `>` swaps the operands.
+        r->expectBool("b > a", b > a, TRUE)
+        r->expectBool("a > b", a > b, FALSE)
+
+        // Derived: `<=` and `>=` are the negations of the swapped `<`.
+        r->expectBool("a <= b", a <= b, TRUE)
+        r->expectBool("b >= a", b >= a, TRUE)
+
+        // Equal operands — the boundary the negated forms get wrong if the
+        // derivation drops a NOT or forgets to swap.
+        Amt c := CREATE Amt(one)
+        r->expectBool("a < c", a < c, FALSE)
+        r->expectBool("a > c", a > c, FALSE)
+        r->expectBool("a <= c", a <= c, TRUE)
+        r->expectBool("a >= c", a >= c, TRUE)
+    }
+
+    // a1_I_F_d_primitiveOperators — the value-class-backed primitives keep
+    // their operators (I.F(d), I.C(g.v)).
+    //
+    // COVERS: I.C.g.v
+    //
+    // A REGRESSION GUARD, promoted from a throwaway probe. `number`, `complex` and
+    // `decimal128` are primitives BACKED BY VALUE CLASSES, so they sit on the same
+    // emitter path as a user class — `_synthesized_value_eq_ops` bridges their Envzn
+    // `equals()`/`isLessThan()` into C++ operators.
+    //
+    // When `OPERATOR < > <= >=` was opened up for user classes (2026-08-06),
+    // these three were the obvious blast radius in both directions:
+    //   * analyze — routing ordering on a class LHS through an E2060 check could have
+    //     caught decimal128, which declares `isLessThan` but no `operator <`;
+    //   * emit — a second synthesizer emitting the same C++ operators would be a
+    //     redefinition error.
+    // Neither happened, and this smoke is what keeps it that way.
+    //
+    // I.C(g.v) is also asserted in the negative direction, and it is the sharp end:
+    // `number` and `complex` are **Equatable only** — NOT Comparable. `complex < complex`
+    // must stay a compile error (E2118, pinned by compiler-battery/e2118_complexNoOrdering),
+    // so ordering is exercised here ONLY on decimal128.
+    //
+    // Ported from smokes/a1_I_F_d_primitiveOperators.
+    METHOD surf_I_F_d_primitiveOperators(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_F_d_primitiveOperators")
+
+        // ── decimal128 — the one backing primitive that IS ordered ──────────
+        decimal128 a = 1
+        decimal128 b = 2
+        r->expectBool("a < b", a < b, TRUE)
+        r->expectBool("b < a", b < a, FALSE)
+        r->expectBool("b > a", b > a, TRUE)
+        r->expectBool("a <= b", a <= b, TRUE)
+        r->expectBool("b >= a", b >= a, TRUE)
+        decimal128 c = 1
+        r->expectBool("a <= c", a <= c, TRUE)   // equal boundary
+        r->expectBool("a >= c", a >= c, TRUE)
+        r->expectBool("a < c", a < c, FALSE)
+
+        // ── number — Equatable only; arithmetic still derives ───────────────
+        number n = 5
+        number m = 5
+        r->expectBool("n == m", n == m, TRUE)
+        number p = 2
+        number q := n + p
+        r->expectBool("q == 7", q == 7, TRUE)
+
+        // ── complex — Equatable only; NO ordering (I.C(g.v)) ────────────────
+        complex c1 = 3 + 4im
+        complex c2 = 3 + 4im
+        r->expectBool("c1 == c2", c1 == c2, TRUE)
+        complex c3 := c1 + c2
+        complex want = 6 + 8im
+        r->expectBool("c3 == want", c3 == want, TRUE)
+        // `c1 < c2` is deliberately absent — E2118, and the battery pins it.
+    }
+}

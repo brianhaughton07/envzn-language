@@ -1,0 +1,116 @@
+// diagnostics / exhaustive / src/I_D_boundaries.ev — Part I.D.i and Part I.J.iii at
+// the minimum and maximum of a width: the value with no negation, and the step
+// count no array can hold.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE exhaustive
+
+CLASS ExhIDBoundaries {
+    INIT() { }
+
+    // I.D.i — the minimum of a signed width. A duration of INT64_MIN milliseconds
+    // formats, Math.abs of INT32_MIN PANICs MathError as its contract says, and a
+    // complex whose imaginary part is INT64_MIN renders as text.
+    METHOD exh_I_D_i_minimumMagnitudes(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i values at the minimum of a signed width")
+
+        int64 min64 = NumericLimits.INT64_MIN
+        TimeDuration longest := CREATE TimeDuration(min64)
+        boolean durationPanicked = FALSE
+        String durationText := ""
+        TRY {
+            durationText := longest->format()
+        }
+        RECOVER (MathError e) {
+            durationPanicked = TRUE
+        }
+        r->expectBool("TimeDuration(INT64_MIN)->format() does not PANIC", durationPanicked, FALSE)
+        r->expectBool("and its text begins with '-'", durationText->startsWith("-"), TRUE)
+
+        // abs(INT32_MIN) has no int32 answer; the contract is a MathError PANIC.
+        int32 min32 = NumericLimits.INT32_MIN
+        boolean absCaught = FALSE
+        TRY {
+            int32 never = Math.abs(min32)
+            IF never != 0 THEN { absCaught = FALSE }
+        }
+        RECOVER (MathError e) {
+            absCaught = TRUE
+        }
+        r->expectBool("Math.abs(INT32_MIN) PANICs MathError", absCaught, TRUE)
+
+        // The imaginary part is a number holding INT64_MIN; the renderer has to
+        // print its magnitude without negating it in int64.
+        number zeroPart = 0
+        number minPart = min64
+        complex z = zeroPart + minPart im
+        boolean complexPanicked = FALSE
+        String complexText := ""
+        TRY {
+            complexText := z INTO String
+        }
+        RECOVER (MathError e) {
+            complexPanicked = TRUE
+        }
+        r->expectBool("a complex with imaginary INT64_MIN INTO String does not PANIC", complexPanicked, FALSE)
+        r->expectString("and renders its magnitude", complexText, "(0 - 9223372036854775808im)")
+    }
+
+    // I.D.i — negating the minimum duration has no positive counterpart, and
+    // TimeDuration.negate documents a MathError PANIC for it.
+    METHOD exh_I_D_i_negateMinimumDuration(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.i TimeDuration.negate() at INT64_MIN ms PANICs MathError")
+        int64 min64 = NumericLimits.INT64_MIN
+        TimeDuration longest := CREATE TimeDuration(min64)
+        boolean caught = FALSE
+        TRY {
+            TimeDuration flipped := longest->negate()
+            IF flipped->getTotalMs() != 0 THEN { caught = FALSE }
+        }
+        RECOVER (MathError e) {
+            caught = TRUE
+        }
+        r->expectBool("negate() of the minimum duration PANICs MathError", caught, TRUE)
+    }
+
+    // I.J.iii — an iterator's skip by a count near the top of uint64 fails
+    // without moving the cursor. The count fits int64, so a cursor that added
+    // before it compared would overflow.
+    METHOD exh_I_J_iii_arraySkipNearMax(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iii ArrayIterator.skip(INT64_MAX) fails and leaves the cursor")
+        Array[int32] nums := CREATE Array[int32]()
+        nums->append(10)
+        nums->append(20)
+        nums->append(30)
+        uint64 huge = 9223372036854775807
+        int64 before = -1
+        int64 after = -1
+        boolean skipped = FALSE
+        boolean panicked = FALSE
+        {
+            ArrayIterator[int32] it := nums->iterator()
+            IF it->next() THEN { before = -1 }
+            IF it->peek() THEN {
+                REFERENCE int32 seen =@ $=
+                before = seen
+            }
+            TRY {
+                IF it->skip(huge) THEN { skipped = TRUE }
+            }
+            RECOVER (MathError e) {
+                panicked = TRUE
+            }
+            IF it->peek() THEN {
+                REFERENCE int32 seenAgain =@ $=
+                after = seenAgain
+            }
+        }
+        r->expectBool("skip(INT64_MAX) does not PANIC", panicked, FALSE)
+        r->expectBool("skip(INT64_MAX) returns FAILURE", skipped, FALSE)
+        r->expectInt("peek() before the skip is the second element", before, 20)
+        r->expectInt("peek() after the failed skip is the same element", after, 20)
+    }
+}

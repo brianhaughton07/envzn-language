@@ -1,0 +1,262 @@
+// diagnostics / core / src/I_J_value_types.ev — Parts I.J.iv–vi: STRUCT, GROUP
+// and VALUE CLASS.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIJValues {
+    INIT() { }
+
+    METHOD measure(REFERENCE CoreShapes s) RETURNS int32 {
+        int32 out = 0
+        MATCH (s) {
+            WHEN CoreSquare q: { out = q->area() }
+            WHEN CoreRect t: { out = t.w + t.h }
+        }
+        RETURN (out)
+    }
+
+    // I.J.iv(a) — a STRUCT is built positionally from its fields, and ':='
+    // takes a deep copy.
+    METHOD core_I_J_iv_struct(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iv a STRUCT is positional data, copied by :=")
+        CoreRow row := CREATE CoreRow("north", 3)
+        r->expectString("first field", row.text, "north")
+        r->expectInt("second field", row.n, 3)
+        CoreRow copy := DUPLICATE row
+        r->expectString("the copy has the same text", copy.text, "north")
+        r->expectInt("the copy has the same number", copy.n, 3)
+    }
+
+    // I.J.v(a)(a.i) — a GROUP holds one member value; MATCH unwraps it to
+    // the member's type.
+    METHOD core_I_J_v_groupMatch(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.v MATCH dispatches a GROUP by member type")
+        CoreShapes a := CREATE CoreSquare(5)
+        CoreShapes b := CREATE CoreRect(2, 7)
+        r->expectInt("the CoreSquare arm", measure(a), 25)
+        r->expectInt("the CoreRect arm", measure(b), 9)
+    }
+
+    // I.J.vi(a)(b) — a VALUE CLASS has methods but value identity: a copy is
+    // independent of its source.
+    METHOD core_I_J_vi_valueClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi a VALUE CLASS copies by value")
+        CoreMoney a := CREATE CoreMoney(250)
+        CoreMoney b := a->clone()
+        b->add(100)
+        r->expectInt("the source is unchanged", a.cents, 250)
+        r->expectInt("the copy changed alone", b.cents, 350)
+        r->expectInt("a method on a value class", b->dollars(), 3)
+    }
+
+    // I.J.vi — value classes live inline in an array: each slot is its own
+    // value.
+    METHOD core_I_J_vi_valueClassInArray(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi value-class elements are independent values")
+        CoreMoney[] wallet
+        wallet[wallet.length] := CREATE CoreMoney(100)
+        wallet[wallet.length] := CREATE CoreMoney(200)
+        int64 total = 0
+        FOR m IN wallet {
+            total = total + m.cents
+        }
+        r->expectInt("two inline values sum", total, 300)
+        r->expectInt("the array holds two", wallet.length, 2)
+    }
+
+    // Ported from smokes_archived/ownFileStructSmoke (I.J.iv).
+    METHOD core_I_J_iv_ownFileStructSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iv ownFileStructSmoke: own-file struct — construct + field access")
+        Vec2 v
+        v.x = 3.0
+        v.y = 4.0
+        r->expectBool("Vec2.x set", v.x == 3.0, TRUE)
+        r->expectBool("Vec2.y set", v.y == 4.0, TRUE)
+
+        // a plain by-value copy of the struct
+        Vec2 w = v
+        w.x = 5.0
+        r->expectBool("copy is independent (w.x changed)", w.x == 5.0, TRUE)
+        r->expectBool("original unchanged (v.x still 3.0)", v.x == 3.0, TRUE)
+    }
+
+    METHOD structCheckPair(REFERENCE Pair pr) RETURNS boolean {
+        RETURN (pr.key->equals("name"))
+    }
+
+    // Ported from smokes_archived/structSmoke (I.J.iv).
+    METHOD core_I_J_iv_structSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iv structSmoke: checks")
+
+        Pair p := CREATE("name", "Alice")
+
+        // `:=` deep copy — the copy carries the values, the source
+        // stays intact (proves deep copy, not move/alias).
+        Pair q := p
+        r->expectBool("q.key->equals(\"name\")", q.key->equals("name"), TRUE)
+        r->expectBool("q.value->equals(\"Alice\")", q.value->equals("Alice"), TRUE)
+        r->expectBool("p.key->equals(\"name\")", p.key->equals("name"), TRUE)
+        r->expectBool("p.value->equals(\"Alice\")", p.value->equals("Alice"), TRUE)
+
+        // pass through a by-value method parameter — the struct is
+        // copied at the call boundary; `p` survives the call.
+        boolean viaParam = structCheckPair(p)
+        r->expectBool("viaParam", viaParam, TRUE)
+        r->expectBool("p.key->equals(\"name\")", p.key->equals("name"), TRUE)
+
+        // insertion into a struct array (the vector<Pair> copy path).
+        Array[Pair] pairs := CREATE Array[Pair]()
+        Pair item := CREATE("k1", "v1")
+        pairs->append(item)
+        r->expectBool("pairs->size() != 1", pairs->size() != 1, FALSE)
+    }
+
+    // Ported from smokes_archived/groupOfGroupsSmoke (I.J.v).
+    METHOD core_I_J_v_groupOfGroupsSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── 1. Membership through a nested group ──
+        //
+        // `int32` is a member of `Numbers`; `Numbers` is the member of
+        // `Anything`. Neither `int32` nor `String` appears in `Anything`'s own
+        // member list, so each of these instantiations is a closure query that
+        // answered FALSE before #14.
+        r->beginSection("I.J.v groupOfGroupsSmoke: transitive membership")
+
+        GroupOfGroupsHolder[int32] hi := CREATE GroupOfGroupsHolder[int32]()
+        r->expectInt("primitive via Numbers", hi->tag(), 7)
+
+        GroupOfGroupsHolder[float64] hf := CREATE GroupOfGroupsHolder[float64]()
+        r->expectInt("float via Numbers", hf->tag(), 7)
+
+        GroupOfGroupsHolder[String] hs := CREATE GroupOfGroupsHolder[String]()
+        r->expectInt("class via Words", hs->tag(), 7)
+
+        GroupOfGroupsHolder[ByteBuffer] hb := CREATE GroupOfGroupsHolder[ByteBuffer]()
+        r->expectInt("second member via Words", hb->tag(), 7)
+
+        // ── 2. The WRITTEN member is still a member ──
+        //
+        // `Numbers` is written in `Anything`, so naming it directly must keep
+        // working. This is the section a destructive flatten fails: flattening
+        // `Anything` to its leaves deletes `Numbers` from the set, and
+        // `(EXCEPT Numbers)` — which I.K.ix(c) permits on a GROUP atom — would
+        // then silently exclude nothing.
+        r->beginSection("I.J.v groupOfGroupsSmoke: closure is a query, not a rewrite")
+
+        Strict[int32] si := CREATE Strict[int32]()
+        r->expectInt("EXCEPT a nested group still admits Numbers", si->tag(), 3)
+
+        Strict[int64] sl := CREATE Strict[int64]()
+        r->expectInt("and every other member of it", sl->tag(), 3)
+
+        // ── 3. The kernel's own group of groups, across a module boundary ──
+        //
+        // `Collectable` is declared in `bootstrap/envznKernel/interfaces.ev`
+        // and reaches us through `ENVZN.headers`. `Array[int32]` matches the
+        // BARE HEAD `Array` listed in `Collectors`.
+        r->beginSection("I.J.v groupOfGroupsSmoke: kernel Collectable, cross-module")
+
+        Collector[String] cs := CREATE Collector[String]()
+        r->expectInt("String via kernel Text", cs->tag(), 11)
+
+        Collector[int32] ci := CREATE Collector[int32]()
+        r->expectInt("int32 via kernel Numeric", ci->tag(), 11)
+
+        Collector[Array[int32]] ca := CREATE Collector[Array[int32]]()
+        r->expectInt("Array[int32] via bare head in Collectors", ca->tag(), 11)
+
+        Collector[Array[String]] cas := CREATE Collector[Array[String]]()
+        r->expectInt("a second instantiation of the same head", cas->tag(), 11)
+    }
+
+    // Ported from smokes_archived/nestedGroupSmoke (I.J.v).
+    METHOD core_I_J_v_nestedGroupSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.v nestedGroupSmoke: a STRUCT field typed by a nested GROUP")
+        // The smoke's assertion is that its structs.ev compiles: a STRUCT
+        // field naming a nested GROUP by its bare name (Bug #61). The
+        // declarations now live in core's structs.ev, so this module building
+        // is the check.
+        r->pass("a STRUCT with a nested-GROUP field compiles")
+    }
+
+    // Ported from smokes_archived/valueClassKeywordSmoke (I.J.vi).
+    METHOD core_I_J_vi_valueClassKeywordSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi valueClassKeywordSmoke: VALUE CLASS keyword")
+
+        // ── strict value class: construct, read-only method, MODIFY in place ──
+        ValueClassKeywordPoint p := CREATE ValueClassKeywordPoint(3, 4)
+        r->expectInt("ValueClassKeywordPoint sum", p->sumXY(), 7)
+        p->shift(10, 10)
+        r->expectInt("ValueClassKeywordPoint after shift", p->sumXY(), 27)
+        ValueClassKeywordPoint q := p
+        q->shift(1, 1)
+        r->expectInt("ValueClassKeywordPoint :=-moved then shift", q->sumXY(), 29)
+
+        // ── generic value class, STRICT (int32 key) ──
+        ValueClassKeywordPair[int32, int32] n := CREATE ValueClassKeywordPair[int32, int32](5, 100)
+        int32 needle = 5
+        r->expectInt("ValueClassKeywordPair[int] value", n->value(), 100)
+        r->expectBool("ValueClassKeywordPair[int] matches", n->matches(needle), TRUE)
+
+        // ── generic value class, MANAGED (String key → owning handle field) ──
+        ValueClassKeywordPair[String, int32] sp := CREATE ValueClassKeywordPair[String, int32]("hi", 200)
+        String hi = "hi"
+        r->expectInt("ValueClassKeywordPair[String] value", sp->value(), 200)
+        r->expectBool("ValueClassKeywordPair[String] matches", sp->matches(hi), TRUE)
+
+        // ── value classes stored INLINE in an Array (the dict's bucket storage) ──
+        Array[ValueClassKeywordPair[int32, int32]] arr := CREATE Array[ValueClassKeywordPair[int32, int32]]()
+        arr->append(CREATE ValueClassKeywordPair[int32, int32](1, 10))
+        arr->append(CREATE ValueClassKeywordPair[int32, int32](2, 20))
+        r->expectInt("Array of value class — size", arr->size(), 2)
+        r->expectInt("Array of value class — [1] value", arr[1]->value(), 20)
+    }
+
+    // Ported from smokes_archived/valueClassReturnSmoke (I.J.vi).
+    METHOD core_I_J_vi_valueClassReturnSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi valueClassReturnSmoke: chained onto a value-class return (gh #322)")
+        ValueClassReturnWidget w2 := CREATE ValueClassReturnWidget(2)
+        ValueClassReturnHolder h := CREATE ValueClassReturnHolder(w2)
+        r->expectInt("method on the result", h->peek()->identifier(), 2)
+        r->expectInt("field of the result", h->peek().id, 2)
+        r->expectInt("second read", h->peek()->identifier(), 2)
+
+        r->beginSection("I.J.vi valueClassReturnSmoke: FINAL getters keep their fields")
+        Named n := CREATE Named("x", 5)
+        Shelf s := CREATE Shelf(n, "shelf", 9)
+        String t1 := s->peek()->tag()
+        String t2 := s->peek()->tag()
+        r->expectString("value-class field, first read", t1, "x")
+        r->expectString("value-class field, second read", t2, "x")
+        r->expectInt("two-level chain", s->peek()->widget()->identifier(), 5)
+        r->expectInt("field of a field", s->peek().w.id, 5)
+        String l1 := s->look()->tag()
+        String l2 := s->look()->tag()
+        r->expectString("REFERENCE getter, second read", l2, "x")
+        String a := s->name()
+        String b := s->name()
+        r->expectString("String field, second read", b, "shelf")
+        ValueClassReturnHolder p := s->holder()
+        ValueClassReturnHolder q := s->holder()
+        r->expectInt("class field, second read", q->peek()->identifier(), 9)
+    }
+
+    // Ported from smokes_archived/valueClassSmoke (I.J.vi).
+    METHOD core_I_J_vi_valueClassSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.vi valueClassSmoke: a class named like a kernel value class, as a local and as a field")
+        // Local-declaration emission site.
+        ValDynString a := CREATE ValDynString()
+        a->bump()
+        a->bump()
+        a->bump()
+        r->expectInt("a local's MODIFY calls accumulate", a->value(), 3)
+
+        // Field-declaration emission site (via ValueClassHolder).
+        ValueClassHolder h := CREATE ValueClassHolder()
+        h.slot->bump()
+        r->expectInt("a field's MODIFY call lands", h.slot->value(), 1)
+    }
+}

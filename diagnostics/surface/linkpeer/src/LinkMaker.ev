@@ -1,0 +1,36 @@
+// LinkMaker.ev — a namespace with GENERIC methods and a String constant, called from
+// another module with that module's own type (gh #468, serde plan Phase 10).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// One generic per qualifier kind: `make` is qualified by an interface this module
+// declares (`Fillable`), `twin` by a kernel interface (`Cloneable`). Each instance is
+// built in the CALLER's batch and checked from this module's view.
+
+MODULE linkpeer
+
+NAMESPACE LinkMaker {
+    CONSTANT String TAG = "linkpeer"
+    CONSTANT int64 FACTOR = 3
+
+    TEMPLATE: GIVEN TYPE T IS Fillable:
+    METHOD make[T](int64 v) RETURNS (T value | STATUS status) {
+        T x := CREATE T()
+        STATUS st = x->fill(v * .FACTOR)
+        IF st IS FAILURE THEN {
+            status = st
+            RETURN (status)
+        }
+        value := x
+        RETURN (value)
+    }
+
+    TEMPLATE: GIVEN TYPE T IS Cloneable:
+    METHOD twin[T]() RETURNS (T value | STATUS status) {
+        T x := CREATE T()
+        value := x->clone()
+        RETURN (value)
+    }
+}

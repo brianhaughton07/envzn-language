@@ -154,8 +154,9 @@ class StmtSimpleMixin(_MixinBase):
                  `UNREACHABLE` (situation unreachable_bang) and for `THROW` (renamed to PANIC,
                  situation throw_to_panic); each stops the pass, so the build fails, then a
                  SyntaxError. E4004 for an unlabelled BREAK and E4005 for an unlabelled CONTINUE
-                 outside any loop, fatal, so the build fails. The dispatched parsers' diagnostics
-                 propagate.
+                 outside any loop, through report_error with stop_compilation=False: counted, so
+                 the build fails, while parsing goes on and the statement is marked `refused`
+                 (its follower is not E4001). The dispatched parsers' diagnostics propagate.
 
         A labelled BREAK is legal inside a labelled bare block, and whether a labelled CONTINUE's
         label names a loop (E4035) only the analyzer knows, so the loop-depth checks apply to the
@@ -278,10 +279,22 @@ class StmtSimpleMixin(_MixinBase):
                 # 4004: BREAK outside any loop — but a LABELLED break is legal
                 # inside a labelled BARE BLOCK, which is not a loop, so the
                 # depth check applies to the UNLABELLED form only.
+                #
+                # Reported WITHOUT stopping the parse (as E1184 is): a fatal here unwound to the
+                # class-member recovery, which drops the whole method (E6020 for a TaskStarter
+                # missing start()) and, from inside a nested block, resyncs on the wrong `}`
+                # (E1001 at top level). The mistake is one statement; the parse around it is
+                # sound, so it is reported once and the statement is kept, marked `refused`.
                 if ces._ces and _br_label is None and self._loop_depth == 0:
-                    ces._ces.report_fatal(
-                        4004, self.source_file, _br_tok.line, getattr(_br_tok, "col", 0), at=_br_tok
+                    ces._ces.report_error(
+                        4004,
+                        self.source_file,
+                        _br_tok.line,
+                        getattr(_br_tok, "col", 0),
+                        stop_compilation=False,
+                        at=_br_tok,
                     )
+                    return BreakStmt(label=_br_label, refused=True)
                 return BreakStmt(label=_br_label)
             if t.value == "CONTINUE":
                 # `CONTINUE <label>` names a lexically enclosing LABEL LOOP.
@@ -299,14 +312,17 @@ class StmtSimpleMixin(_MixinBase):
                 # preempted the specific E4035 ("CONTINUE needs a label that
                 # names a loop") and told the developer the wrong thing. The
                 # parser cannot see the label's target, so it defers.
+                # Not stopping the parse, for the reason given at E4004 above.
                 if ces._ces and _cont_label is None and self._loop_depth == 0:
-                    ces._ces.report_fatal(
+                    ces._ces.report_error(
                         4005,
                         self.source_file,
                         _cont_tok.line,
                         getattr(_cont_tok, "col", 0),
+                        stop_compilation=False,
                         at=_cont_tok,
                     )
+                    return ContStmt(label=_cont_label, refused=True)
                 return ContStmt(label=_cont_label)
             if t.value == "SUPER" and self.peek_ahead(1).kind == TK.LPAREN:
                 return self.parse_super_stmt()

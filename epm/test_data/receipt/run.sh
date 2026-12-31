@@ -32,12 +32,13 @@ refuse() {
   printf '%s' "$2" > "$scratch/bad.json"
   out="$("$epm" selftest receipt "$scratch/bad.json" "$scratch/never.json" 2>&1)"; code=$?
   check "$1: exit 1" "$code" "1"
+  check "$1: reports EPM0725" "$(printf '%s' "$out" | grep -c "^error \[EPM0725\]")" "1"
   check "$1: says '$3'" "$(printf '%s' "$out" | grep -c "$3")" "1"
   check "$1: writes nothing" "$([ -e "$scratch/never.json" ] && echo wrote || echo nothing)" "nothing"
 }
-refuse "another schema" '{ "schema": 2, "name": "h", "version": "1", "target": "t" }' "Receipt: schema 2 is not 1"
-refuse "no target" '{ "schema": 1, "name": "h", "version": "1" }' "Receipt: no target"
-refuse "not an object" '[1, 2]' "Receipt: not a JSON object"
+refuse "another schema" '{ "schema": 2, "name": "h", "version": "1", "target": "t" }' "^  schema 2, not 1$"
+refuse "no target" '{ "schema": 1, "name": "h", "version": "1" }' '^  "target" is missing$'
+refuse "not an object" '[1, 2]' "^  not a JSON object$"
 
 if [ "$failures" -ne 0 ]; then echo "receipt: $failures check(s) FAILED"; exit 1; fi
 echo "receipt: all checks passed"

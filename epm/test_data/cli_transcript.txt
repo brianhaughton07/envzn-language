@@ -2,24 +2,24 @@
 --help
 bogus-command
 build --help
-build --bogus smokes/a1_I_C_b_comments
-build --jobs abc smokes/a1_I_C_b_comments
-build --jobs 2 smokes/a1_I_C_b_comments
-build --prod --dev smokes/a1_I_C_b_comments
-build --optimize smokes/a1_I_C_b_comments
-build dev smokes/a1_I_C_b_comments
-build dist smokes/a1_I_C_b_comments
-build --dist smokes/a1_I_C_b_comments
-build --explain smokes/a1_I_C_b_comments
-build --debug smokes/a1_I_C_b_comments
-build --profiler smokes/a1_I_C_b_comments
-build --optimized smokes/a1_I_C_b_comments
-build --force --quiet smokes/a1_I_C_b_comments
-build --emit=cxx smokes/a1_I_C_b_comments
-build --emit=llvm smokes/a1_I_C_b_comments
-build --emit=nope smokes/a1_I_C_b_comments
-build smokes/a1_I_C_b_comments ''
-build --all smokes/a1_I_C_b_comments
+build --bogus smokes/platform
+build --jobs abc smokes/platform
+build --jobs 2 smokes/platform
+build --prod --dev smokes/platform
+build --optimize smokes/platform
+build dev smokes/platform
+build dist smokes/platform
+build --dist smokes/platform
+build --explain smokes/platform
+build --debug smokes/platform
+build --profiler smokes/platform
+build --optimized smokes/platform
+build --force --quiet smokes/platform
+build --emit=cxx smokes/platform
+build --emit=llvm smokes/platform
+build --emit=nope smokes/platform
+build smokes/platform ''
+build --all smokes/platform
 build --workspace finance
 build envzn
 clean finance
@@ -30,7 +30,7 @@ clean --workspace
 clean --help
 plan
 plan --help
-plan smokes/a1_I_C_b_comments --emit=llvm
+plan smokes/platform --emit=llvm
 externals --help
 externals epm
 list epm

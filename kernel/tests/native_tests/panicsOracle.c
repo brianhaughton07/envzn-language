@@ -8,7 +8,6 @@
  * Each panic runs in a forked child with no handler on the stack, so the
  * raise is uncaught: the parent checks the child died by SIGABRT and that its
  * stderr is exactly the uncaught-PANIC line, error type and message included.
- * Design: docs/specifications-drafted/kernel-runtime-natives-design.md §3.
  * Exits non-zero on any failed check.
  */
 #include "EV_personality.h"

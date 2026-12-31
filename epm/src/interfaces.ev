@@ -1,4 +1,4 @@
-// interfaces.ev
+// interfaces.ev — epm's interfaces.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,6 +6,11 @@
 
 MODULE epm
 
+/// A command that runs on its argument words and returns a process exit code.
 INTERFACE ICommand {
+    /// Runs the command on args.
+    ///
+    /// Returns: the process exit code; 0 is success.
+    /// Fails:   never; a failure is reported as a non-zero exit code.
     METHOD run(REFERENCE String[] args) RETURNS (int32 exitCode)
 }

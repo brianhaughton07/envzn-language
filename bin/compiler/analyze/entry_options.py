@@ -22,7 +22,9 @@
 #   on the options class   describe(args)       one CommandLineArguments declaration per field
 #                          load(args)           each parsed value into its field
 #                          forwarded(dest)      the words to hand to another program
-#                          forwardedWords / forwardedTo   where load keeps them
+#                          given(name)          whether the option `name` appeared on the
+#                                               command line, even with an empty value
+#                          forwardedWords / forwardedTo / givenWords   where load keeps them
 #   on the entry class     entryRun(argv)       fill the options through the kernel's
 #                                               EntryOptions[T], then call start(options)
 #
@@ -38,7 +40,9 @@
 #
 # Diagnostics: E9070 an options field that is not blittable or String (or a String[] that
 # is not positional); E9071 the manifest's options and the class disagree (or a generated
-# member is declared by hand).
+# member is declared by hand). The call-site check on `given(name)` — a string literal
+# naming a declared option, E9075 — is entry_options_diagnostics', which reads the words
+# synthesize records on the options class (`entry_option_words`).
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -72,8 +76,8 @@ _NO_TEXT_FORM = {
     "opaque",
     "uint",
 }
-_OPTIONS_METHODS = ("describe", "load", "forwarded")
-_OPTIONS_FIELDS = ("forwardedWords", "forwardedTo")
+_OPTIONS_METHODS = ("describe", "load", "forwarded", "given")
+_OPTIONS_FIELDS = ("forwardedWords", "forwardedTo", "givenWords")
 _ENTRY_METHOD = "entryRun"
 
 
@@ -649,7 +653,8 @@ def _load_leaf(n: int, leaf: _Leaf, spec) -> list[str]:
              or None.
     Returns: the Envzn source lines: a flag's isSet, a rest's remaining(), or a text read and, for a
              number or enum, its conversion with a FAILURE status naming the word when the text does
-             not fit.
+             not fit. Each read is followed by the line that records the word in givenWords when the
+             option appeared (_record_given).
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -657,17 +662,26 @@ def _load_leaf(n: int, leaf: _Leaf, spec) -> list[str]:
     out: list[str] = []
     name = _string(leaf.word)
     positional = spec is not None and spec.positional
+    record = f"{{ .givenWords[.givenWords.length] := {name} }}"
     if leaf.kind == "flag":
         out.append(f"{leaf.access} = args->isSet({name})")
+        out.append(f"IF {leaf.access} THEN {record}")
         return out
     if leaf.kind == "rest":
         out.append(f"{leaf.access} := args->remaining()")
+        out.append(f"IF {leaf.access}.length > 0 THEN {record}")
         return out
     text = f"entryText{n}"
     out.append(
         f"String {text} := "
         + (f"args->positional({name})" if positional else f"args->textValue({name})")
     )
+    # A positional is not an option slot, so isSet would halt on it; positional() answers ""
+    # for one not given. An option appeared exactly when isSet says so, even with "" as value.
+    if positional:
+        out.append(f"IF NOT {text}->isEmpty() THEN {record}")
+    else:
+        out.append(f"IF args->isSet({name}) THEN {record}")
     guard = f"IF NOT {text}->isEmpty() THEN {{"
     if leaf.kind == "text":
         out.append(
@@ -750,8 +764,8 @@ def _load_forwarded(ep) -> list[str]:
 
 
 def _options_source(module, opt_cls, leaves, specs, ep) -> str:
-    """Does:    writes the Envzn source of the options class's generated members: the forwardedWords
-             and forwardedTo fields, describe, load and forwarded.
+    """Does:    writes the Envzn source of the options class's generated members: the forwardedWords,
+             forwardedTo and givenWords fields, describe, load, forwarded and given.
     When:    synthesize.
     Expects: module: the module name. opt_cls: the options ClassDecl. leaves: its leaves. specs:
              option name -> manifest spec. ep: the manifest's entry point.
@@ -763,6 +777,7 @@ def _options_source(module, opt_cls, leaves, specs, ep) -> str:
     body = [
         "    PRIVATE String[] forwardedWords",
         "    PRIVATE String[] forwardedTo",
+        "    PRIVATE String[] givenWords",
         "",
         "    METHOD describe(MUTABLE REFERENCE CommandLineArguments args) {",
     ]
@@ -784,6 +799,13 @@ def _options_source(module, opt_cls, leaves, specs, ep) -> str:
         "            }",
         "        }",
         "        RETURN (entryResult)",
+        "    }",
+        "",
+        "    METHOD given(REFERENCE String name) RETURNS boolean {",
+        "        FOR entryGivenWord IN .givenWords {",
+        "            IF entryGivenWord->equals(name) THEN { RETURN (TRUE) }",
+        "        }",
+        "        RETURN (FALSE)",
         "    }",
     ]
     return f"MODULE {module}\n\nCLASS {opt_cls.name} {{\n" + "\n".join(body) + "\n}\n"
@@ -868,13 +890,16 @@ def options_class_of(entry_cls) -> "str | None":
 
 def synthesize(program, entry_point, parse_source) -> None:
     """Does:    checks the entry's options against the manifest and writes the generated members as
-             Envzn source parsed into the classes: describe, load, forwarded and the two forwarding
-             fields on the options class, entryRun on the entry class.
+             Envzn source parsed into the classes: describe, load, forwarded, given and the
+             forwardedWords / forwardedTo / givenWords fields on the options class, entryRun on the
+             entry class.
     When:    analyze/driver.analyze_program, before run 1, after the AUTO codecs are written.
     Expects: program: the parsed Program. entry_point: the manifest's entry point, or None for a
              library. parse_source: the parser entry, taking (source, file name).
     Returns: nothing.
-    Mutates: the options and entry classes: the generated members are merged in.
+    Mutates: the options and entry classes: the generated members are merged in; the options
+             class's `entry_option_words` is set to the words `given` answers for (every option but
+             the command field), which entry_options_diagnostics checks each `given` call against.
     Fails:   does nothing for a library, without a parser, or when the entry class is missing (E9036
              is the entry checks'); returns after a plain TaskStarter with no `options` block.
     Errors:  E9071 for options on a plain TaskStarter, an options class not declared in this module
@@ -908,6 +933,8 @@ def synthesize(program, entry_point, parse_source) -> None:
         _fail(9071, opt_cls, src, f"{opt_cls.name} must IMPLEMENTS TaskStarterOptions")
     leaves = _leaves(opt_cls, program, src)
     specs = _check(entry_cls, opt_cls, leaves, entry_point, src)
+    command = _command_leaf(leaves, specs)
+    opt_cls.entry_option_words = tuple(leaf.word for leaf in leaves if leaf is not command)
     generated = parse_source(
         _options_source(module, opt_cls, leaves, specs, entry_point),
         f"<entry options of {opt_cls.name}>",

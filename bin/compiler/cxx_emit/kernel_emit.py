@@ -197,7 +197,7 @@ def _render_kernel_header(
         header += (
             "//\n"
             f"// Singleton-class pattern: emitted as `class _{singleton_for}` with a\n"
-            f"// global `inline _{singleton_for} {singleton_for};` instance so user-side\n"
+            f"// global `{singleton_for}` instance (held in never-destroyed storage) so user-side\n"
             f"// `{singleton_for}->method(...)` lowers against the variable rather\n"
             "// than the type.\n"
         )

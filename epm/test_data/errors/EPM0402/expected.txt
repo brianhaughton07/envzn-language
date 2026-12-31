@@ -1,0 +1,10 @@
+exit: 1
+error [EPM0402] build:toolchain-not-built: the toolchain is not built
+  in lib/
+  missing: lib/ENVZN.evir, lib/toolchain.list
+
+  Example:    epm build in a fresh checkout, before any gmake
+  Corrected:
+    1. gmake bootstrap  (the kernel and every toolchain module)
+    2. gmake install  (the kernel only)
+  See: epm/README.md §The toolchain is make's

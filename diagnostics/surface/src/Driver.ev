@@ -1,0 +1,24 @@
+// Driver.ev — a type the surf_I_I_vi_mutableRefTypeParamSmoke case uses, ported from smokes/mutableRefTypeParamSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+/// A MUTABLE REFERENCE on a type parameter is `_ev_mut_borrow_t<T>` (param-modes
+/// §4.2): `MutableRefTypeParamWidget*` at T = MutableRefTypeParamWidget. The callee mutates the caller's object through
+/// it; it cannot rebind or release the caller's handle.
+TEMPLATE: GIVEN TYPE T IS Bumpable:
+CLASS Driver[T] {
+    INIT() { }
+    METHOD twice(MUTABLE REFERENCE T v) RETURNS int32 {
+        v->bump()
+        v->bump()
+        RETURN (v->count())
+    }
+    /// Forwards its own mutable borrow: already the slot's type, passed bare.
+    METHOD forward(MUTABLE REFERENCE T v) RETURNS int32 {
+        RETURN (.twice(v))
+    }
+}

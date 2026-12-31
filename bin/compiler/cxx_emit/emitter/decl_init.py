@@ -373,11 +373,11 @@ class DeclInitMixin(_MixinBase):
         Expects: c: the concrete IrClass. defs: the list that collects the class's out-of-line
                  definitions.
         Returns: nothing.
-        Mutates: defs: appends one definition per level, each opening with the `-debug` frame
-                 guard when it is active. self: appends the prototypes to
-                 `_pending_fn_protos`; resets the per-body state for each level; restores
-                 `_cur_class` and `_cur_field_renames` and clears `_free_self` at the end, also
-                 on an exception.
+        Mutates: defs: appends one definition per level, each opening with the drop guard
+                 (`ENVZN::_ev_drop_guard`), then the `-debug` frame guard when it is active.
+                 self: appends the prototypes to `_pending_fn_protos`; resets the per-body
+                 state for each level; restores `_cur_class` and `_cur_field_renames` and
+                 clears `_free_self` at the end, also on an exception.
         Fails:   never; a chain with no CLEANUP appends nothing.
         Errors:  none of its own; an exception from a body's lowering propagates.
         """
@@ -400,6 +400,10 @@ class DeclInitMixin(_MixinBase):
                     if owner.cleanup
                     else ""
                 )
+                # The drop guard is the body's first statement: a CLEANUP runs at drop depth
+                # above 0 wherever it is called from (the destructor, or an INIT's undo
+                # handler), so no wait inside it raises ProgramStop (graceful-exit design, P5).
+                guard = "\n        ENVZN::_ev_drop_guard __ev_dg;" + guard
                 defs.append(
                     f"{self._library_kw(owner.cleanup)}{head} {{"
                     + guard

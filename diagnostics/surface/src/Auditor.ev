@@ -1,0 +1,33 @@
+// Auditor.ev — a type the surf_I_K_iii_b_accessModifiers case uses, ported from smokes/a1_I_K_iii_b_accessModifiers.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+// The module-mate. Auditor is NOT Vault and is NOT a subclass of Vault — it is
+// simply another class in the same module, which is exactly the audience the
+// INTERNAL modifier admits (Constitution I.K.iii(b)).
+//
+// Everything in this file must COMPILE. The mirror-image accesses that must be
+// REFUSED — `v.secret`, `v->privateTriple()` — are battery cases, not smokes.
+CLASS Auditor {
+
+    INIT() { }
+
+    // INTERNAL DATA FIELD, read by a module-mate.
+    METHOD readInternalField(REFERENCE Vault v) RETURNS int32 {
+        RETURN (v.auditTag)
+    }
+
+    // INTERNAL METHOD, called by a module-mate.
+    METHOD callInternalMethod(REFERENCE Vault v) RETURNS int64 {
+        RETURN (v->internalDouble())
+    }
+
+    // A method carrying no access modifier is PUBLIC by default (I.K.iii(b)),
+    // so a module-mate reaches it — the contrast case for the two above.
+    METHOD callDefaultPublicMethod(REFERENCE Vault v) RETURNS int64 {
+        RETURN (v->tripleViaOwnPrivate())
+    }
+}

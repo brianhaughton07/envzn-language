@@ -132,7 +132,8 @@ def resolve_overload_strict(
              candidates; (None, WRONG_ARITY) when no candidate takes this many arguments; (None,
              AMBIGUOUS) for several candidates and no argument types, or a tie at the cheapest cost;
              (None, UNDECIDABLE) when nothing fits but a candidate mentions an unbound type
-             parameter; (None, NO_MATCH) otherwise.
+             parameter, unless exactly one candidate takes this many arguments, which is then
+             RESOLVED; (None, NO_MATCH) otherwise.
     Mutates: nothing.
     Fails:   every failure is a Resolution value, never an exception; UNDECIDABLE means the call
              cannot be judged before monomorphization and must not be diagnosed.
@@ -332,6 +333,19 @@ def resolve_overload_strict(
         for candidate in candidates
         for parameter in (getattr(candidate, "params", None) or [])
     ):
+        # ONE candidate of the call's arity is no choice at all: a different argument
+        # count can never be the overload, so this is the lone-candidate rule above,
+        # applied to the candidates the arity leaves, and whether its arguments fit stays
+        # check (c)'s question. Without it a second `appendRange(other, off, n)` beside
+        # `NativeArray[T].appendRange(other)` left every call on a `binary[]` receiver
+        # unresolved, and build_ir refused to choose (an E9039 at 0:0).
+        same_arity = [
+            candidate
+            for candidate in candidates
+            if len(getattr(candidate, "params", None) or []) == len(arg_types)
+        ]
+        if len(same_arity) == 1:
+            return same_arity[0], Resolution.RESOLVED
         return None, Resolution.UNDECIDABLE
     return None, Resolution.NO_MATCH
 

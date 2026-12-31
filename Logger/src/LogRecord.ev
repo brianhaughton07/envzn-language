@@ -1,4 +1,4 @@
-// LogRecord.ev
+// LogRecord.ev — one fully built log event.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,16 +6,24 @@
 
 MODULE Logger
 
-// A fully-built log event. Timestamp is stored as int64 epoch ms (a DateTime
-// field would force every INIT path to set it; the Logger stamps it from
-// CREATE DateTime()->getEpochMs()). Cloneable so it can cross a Channel (Phase 3).
+/// A fully-built log event. Timestamp is stored as int64 epoch ms (a DateTime
+/// field would force every INIT path to set it; the Logger stamps it from
+/// CREATE DateTime()->getEpochMs()). Cloneable so it can cross a Channel.
 FINAL CLASS LogRecord IMPLEMENTS Cloneable {
+    // The record's severity.
     LogLevel     level
+    // The log message.
     String       message
+    // The name of the Logger that made the record.
     String       label
+    // When the record was made, in milliseconds since the Unix epoch.
     int64        epochMs
+    // The structured key/value pairs, in order.
     Array[Field] fields
 
+    /// Creates a record, taking ownership of the strings and the fields.
+    ///
+    /// Fails:   never.
     INIT(LogLevel recLevel, String recMessage, String recLabel,
          int64 recEpochMs, Array[Field] recFields) {
         .level   = recLevel
@@ -25,30 +33,49 @@ FINAL CLASS LogRecord IMPLEMENTS Cloneable {
         .fields  := recFields
     }
 
+    /// The record's level.
+    ///
+    /// Fails:   never.
     METHOD getLevel() RETURNS LogLevel {
         RETURN (.level)
     }
 
+    /// When the record was made, in milliseconds since the Unix epoch.
+    ///
+    /// Fails:   never.
     METHOD getEpochMs() RETURNS int64 {
         RETURN (.epochMs)
     }
 
+    /// A copy of the message.
+    ///
+    /// Fails:   never.
     METHOD getMessage() RETURNS String {
         RETURN (.message->clone())
     }
 
+    /// A copy of the label.
+    ///
+    /// Fails:   never.
     METHOD getLabel() RETURNS String {
         RETURN (.label->clone())
     }
 
-    // Hands out a read-only reference to the field array. The walk + Field
-    // method calls live in the encoder (TextEncoder), which is emitted after
-    // Field is complete — calling Field methods here would hit "incomplete type
-    // Field", since the emitter orders LogRecord before Field.
+    /// A read-only reference to the field array.
+    ///
+    /// The walk and the Field method calls live in the encoders, because
+    /// LogRecord is generated before Field is complete, so Field's methods
+    /// cannot be called here.
+    ///
+    /// Fails:   never.
     METHOD fieldsRef() RETURNS REFERENCE Array[Field] {
         RETURN (.fields)
     }
 
+    /// Returns a deep copy, fields included.
+    ///
+    /// Cost:    O(size of the record).
+    /// Fails:   never.
     METHOD clone() RETURNS LogRecord {
         String       mc := .message->clone()
         String       lc := .label->clone()

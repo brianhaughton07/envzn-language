@@ -1,39 +1,53 @@
-// WebSocketFrameReader.ev
+// WebSocketFrameReader.ev — RFC 6455 frame decoding as a state machine.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// RFC 6455 framing as a state machine fed by receiveSome (design §7.2): FIN,
-// RSV (must be 0 — no extensions), opcode, mask bit, the 7/16/64-bit length,
-// the mask key, the payload. The role says which side it reads for: a SERVER
-// reader requires every frame masked, a CLIENT reader refuses any masked
-// frame. Fragments reassemble up to maxMessageBytes; control frames (≤ 125
-// bytes, never fragmented) may arrive between fragments and are delivered as
-// they come. Text must be valid UTF-8.
-//
-// A protocol failure stops the reader and names the close code to send:
-// 1002 (protocol error — wrong masking, RSV set, a bad opcode, a fragmented
-// or oversized control frame, a continuation with nothing to continue), 1007
-// (text that is not UTF-8), 1009 (a message over the limit).
-//
-// Bytes are framed from the front of `raw`: a frame is consumed only when the
-// whole of it has arrived, so a frame split across reads waits for its tail.
-// Events decoded before a failure stay ready to be taken. After a close frame
-// the stream is over and later bytes are ignored.
+/// RFC 6455 framing as a state machine fed by receiveSome: FIN, RSV (must be
+/// 0 — no extensions), opcode, mask bit, the 7/16/64-bit length, the mask
+/// key, the payload. The role says which side it reads for: a SERVER
+/// reader requires every frame masked, a CLIENT reader refuses any masked
+/// frame. Fragments reassemble up to maxMessageBytes; control frames (≤ 125
+/// bytes, never fragmented) may arrive between fragments and are delivered as
+/// they come. Text must be valid UTF-8.
+///
+/// A protocol failure stops the reader and names the close code to send:
+/// 1002 (protocol error — wrong masking, RSV set, a bad opcode, a fragmented
+/// or oversized control frame, a continuation with nothing to continue), 1007
+/// (text that is not UTF-8), 1009 (a message over the limit).
+///
+/// Bytes are framed from the front of `raw`: a frame is consumed only when the
+/// whole of it has arrived, so a frame split across reads waits for its tail.
+/// Events decoded before a failure stay ready to be taken. After a close frame
+/// the stream is over and later bytes are ignored.
 CLASS WebSocketFrameReader {
+    // Which side this reader reads for; decides the masking rule.
     PRIVATE WebSocketRole role
+    // The largest message reassembled, in bytes.
     PRIVATE int64 maxMessageBytes
+    // Bytes received but not yet consumed as whole frames.
     PRIVATE DynamicByteBuffer raw
+    // Events decoded and waiting for takeEvent.
     PRIVATE Queue[WebSocketEvent] ready
+    // The opcode of the fragmented message in progress.
     PRIVATE int32 openOpcode            // 1 or 2 while a fragmented message is open; 0 otherwise
+    // The fragmented message's payload so far.
     PRIVATE DynamicByteBuffer fragments // that message's payload so far
+    // TRUE once a close frame has arrived; later bytes are ignored.
     PRIVATE boolean closeSeen
+    // The close code to send after a protocol failure; 0 before one.
     PRIVATE int32 failure
+    // The reason to send with failure; "" before one.
     PRIVATE String failureText
 
+    /// Creates a reader for role that reassembles messages of up to
+    /// maxMessageBytes.
+    ///
+    /// SERVER: frames must be masked; CLIENT: they must not be.
+    ///
+    /// Fails:   never.
     INIT(WebSocketRole role, int64 maxMessageBytes) {
         .role = role
         .maxMessageBytes = maxMessageBytes
@@ -46,19 +60,31 @@ CLASS WebSocketFrameReader {
         .failureText = ""
     }
 
-    // Takes the next piece of the stream; any number of whole frames, or part of one.
+    /// Takes the next piece of the stream and decodes every whole frame it
+    /// completes.
+    ///
+    /// A piece is any number of whole frames, or part of one. Ignored once
+    /// the reader has failed or seen a close.
+    ///
+    /// Cost:    O(n) in the bytes fed, plus a dropFirst on the buffer for
+    ///          each frame consumed.
+    /// Fails:   never; a protocol failure is recorded (hasFailed).
     MODIFY METHOD feed(REFERENCE ByteBuffer piece) {
         IF (.failure != 0) OR .closeSeen THEN { RETURN }
         $? := .raw->append(piece)
         WHILE ((.failure == 0) AND (NOT .closeSeen)) AND takeFrame() DO { }
     }
 
-    // TRUE when a message or control frame is ready for takeEvent.
+    /// TRUE when a message or control frame is ready for takeEvent.
+    ///
+    /// Fails:   never.
     METHOD hasEvent() RETURNS boolean {
         RETURN (.ready->size() > 0)
     }
 
-    // The oldest ready event; FAILURE when none is ready.
+    /// The oldest ready event.
+    ///
+    /// Fails:   STATUS FAILURE("no event is ready") when none is ready.
     MODIFY METHOD takeEvent() RETURNS (WebSocketEvent e | STATUS s) {
         IF .ready->dequeue() THEN {
             e := $RETURNED
@@ -68,33 +94,52 @@ CLASS WebSocketFrameReader {
         RETURN (s)
     }
 
-    // TRUE once the peer broke the protocol; the reader takes nothing more.
+    /// TRUE once the peer broke the protocol; the reader takes nothing more.
+    ///
+    /// Fails:   never.
     METHOD hasFailed() RETURNS boolean {
         RETURN (.failure != 0)
     }
 
-    // The close code to send once failed (1002 / 1007 / 1009); 0 before.
+    /// The close code to send once failed (1002 / 1007 / 1009).
+    ///
+    /// Returns: 0 before a failure.
+    /// Fails:   never.
     METHOD failureCode() RETURNS int32 {
         RETURN (.failure)
     }
 
-    // A one-line reason to send with failureCode() ("RSV bits set", …).
+    /// A one-line reason to send with failureCode() ("a reserved bit is
+    /// set", …).
+    ///
+    /// Returns: "" before a failure.
+    /// Fails:   never.
     METHOD failureReason() RETURNS String {
         RETURN (.failureText->clone())
     }
 
     // ---- the state machine ----------------------------------------------
 
-    // Stops the reader with a close code; FALSE, so a caller can RETURN it.
+    /// Stops the reader with a close code and reason.
+    ///
+    /// Returns: FALSE, so a caller can RETURN it.
+    /// Fails:   never.
     PRIVATE MODIFY METHOD fail(int32 code, REFERENCE String why) RETURNS boolean {
         .failure = code
         .failureText := DUPLICATE why
         RETURN (FALSE)
     }
 
-    // Consumes one whole frame from the front of raw: TRUE when it did. The
-    // header is judged as soon as it is in, so a frame that can never be
-    // accepted (an oversized message) fails before its payload arrives.
+    /// Consumes one whole frame from the front of raw.
+    ///
+    /// The header is judged
+    /// as soon as it is in, so a frame that can never be accepted (an
+    /// oversized message) fails before its payload arrives.
+    ///
+    /// Returns: TRUE when a frame was consumed and accepted; FALSE when more
+    ///          bytes are needed or the reader failed.
+    /// Cost:    O(length) for the payload, plus the dropFirst on raw.
+    /// Fails:   never; a protocol failure is recorded through fail.
     PRIVATE MODIFY METHOD takeFrame() RETURNS boolean {
         int64 have = .raw->size()
         IF have < 2 THEN { RETURN (FALSE) }
@@ -129,8 +174,13 @@ CLASS WebSocketFrameReader {
         RETURN (deliverFrame(opcode, fin, payload))
     }
 
-    // The checks a frame's first two bytes decide: RSV, the opcode, masking
-    // for this role, control-frame shape, and fragment sequencing.
+    /// The checks a frame's first two bytes decide.
+    ///
+    /// RSV, the opcode, masking for this role, control-frame shape, and
+    /// fragment sequencing.
+    ///
+    /// Returns: TRUE when legal; FALSE after recording a 1002 failure.
+    /// Fails:   never.
     PRIVATE MODIFY METHOD headerIsLegal(binary first, int32 opcode, boolean fin, boolean masked, int64 shortLength) RETURNS boolean {
         IF (first BAND 0x70) != 0x00 THEN { RETURN (fail(1002, "a reserved bit is set")) }
         boolean control = opcode >= 8
@@ -148,7 +198,12 @@ CLASS WebSocketFrameReader {
         RETURN (TRUE)
     }
 
-    // The payload's bytes, the mask key (RFC 6455 §5.3) undone when there is one.
+    /// The payload's bytes, the mask key (RFC 6455 §5.3) undone when there is
+    /// one.
+    ///
+    /// Expects: raw holds at + length bytes, and the key at keyAt when masked.
+    /// Cost:    O(length).
+    /// Fails:   PANIC on an out-of-range index when Expects is not met.
     PRIVATE METHOD unmasked(int64 at, int64 length, boolean masked, int64 keyAt) RETURNS binary[] {
         binary[] payload := CREATE(length)
         IF masked THEN {
@@ -160,8 +215,13 @@ CLASS WebSocketFrameReader {
         RETURN (payload)
     }
 
-    // Turns one frame into an event: a control frame at once, a data frame
-    // when it completes its message. TRUE unless the frame failed the reader.
+    /// Turns one frame into an event.
+    ///
+    /// A control frame becomes one at once, a data frame when it completes
+    /// its message.
+    ///
+    /// Returns: TRUE unless the frame failed the reader.
+    /// Fails:   never; a failure is recorded through fail.
     PRIVATE MODIFY METHOD deliverFrame(int32 opcode, boolean fin, REFERENCE binary[] payload) RETURNS boolean {
         IF opcode == 8 THEN { RETURN (takeClose(payload)) }
         IF opcode == 9 THEN {
@@ -185,7 +245,10 @@ CLASS WebSocketFrameReader {
         RETURN (deliverMessage(whole, assembled))
     }
 
-    // A complete text (1) or binary (2) message; text that is not UTF-8 is 1007.
+    /// Queues a complete text (1) or binary (2) message.
+    ///
+    /// Returns: TRUE; FALSE after a 1007 failure for text that is not UTF-8.
+    /// Fails:   never; a failure is recorded through fail.
     PRIVATE MODIFY METHOD deliverMessage(int32 opcode, ByteBuffer bytes) RETURNS boolean {
         IF opcode == 2 THEN {
             $? := .ready->enqueue(CREATE WebSocketEvent(CREATE WebSocketMessage(bytes)))
@@ -199,8 +262,16 @@ CLASS WebSocketFrameReader {
         RETURN (fail(1007, "a text message is not valid UTF-8"))
     }
 
-    // A close frame: no body is 1005; otherwise a 2-byte code a peer may
-    // send (§7.4) and an optional UTF-8 reason.
+    /// Reads a close frame's body and queues the close.
+    ///
+    /// No body is 1005; otherwise a 2-byte code a peer may send (§7.4,
+    /// WebSocketCloseCode) and an optional UTF-8 reason. The stream is over
+    /// either way.
+    ///
+    /// Returns: TRUE when the close is queued; FALSE after a 1002 failure (a
+    ///          one-byte body or a code that may not be sent) or a 1007 one (a
+    ///          reason that is not UTF-8).
+    /// Fails:   never; a failure is recorded through fail.
     PRIVATE MODIFY METHOD takeClose(REFERENCE binary[] body) RETURNS boolean {
         .closeSeen = TRUE
         IF body.length == 0 THEN {
@@ -209,7 +280,7 @@ CLASS WebSocketFrameReader {
         }
         IF body.length == 1 THEN { RETURN (fail(1002, "a close body of one byte")) }
         int32 code = ((body[0] INTO int32) * 256) + (body[1] INTO int32)
-        IF NOT sendable(code) THEN {
+        IF NOT WebSocketCloseCode.isSendable(code) THEN {
             RETURN (fail(1002, ("close code $1 may not be sent")->format(code)))
         }
         ByteBuffer whole := CREATE ByteBuffer(body)
@@ -220,14 +291,5 @@ CLASS WebSocketFrameReader {
             RETURN (TRUE)
         }
         RETURN (fail(1007, "a close reason is not valid UTF-8"))
-    }
-
-    // The codes a close frame may carry (RFC 6455 §7.4): 1000–1003 and
-    // 1007–1014 of the registered ones, and 3000–4999 for libraries and apps.
-    // 1004–1006 and 1015 are never sent; they only describe a missing code.
-    PRIVATE METHOD sendable(int32 code) RETURNS boolean {
-        IF (code >= 1000) AND (code <= 1003) THEN { RETURN (TRUE) }
-        IF (code >= 1007) AND (code <= 1014) THEN { RETURN (TRUE) }
-        RETURN ((code >= 3000) AND (code <= 4999))
     }
 }

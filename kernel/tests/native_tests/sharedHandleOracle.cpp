@@ -4,7 +4,7 @@
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
 //
-// Pins the layout of docs/specifications-drafted/shared-arc-design.md: one
+// Pins the shared-handle layout: one
 // word, the strong count at `obj − 8`, the allocation starting and freed at
 // `obj − 8`. Run under ASan + UBSan (run.sh): a wrong free address, a
 // double free, a leak or a use-after-free is invisible to an assertion and

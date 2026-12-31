@@ -1,41 +1,55 @@
-// Router.ev
+// Router.ev — the HTTP route table: one handler per method and path.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The route table (design §7.1): one RequestHandler per method and path. A
-// path ending in `/*` is a prefix route — `/static/*` matches `/static/a/b`.
-// Lookup tries the exact paths first, then the prefix routes (longest
-// first); no route with the path is 404, routes with the path but not the
-// method is 405 with Allow listing the methods they have.
-//
-// Cloneable because HttpServer gives every connection its own copy
-// (`CREATE HttpProtocol(.routes->clone(), …)`): the clone holds clones of
-// the handlers, and a handler's SHARED MUTABLE REFERENCE state is shared by
-// original and clone (X6).
-//
-// Routes are three parallel lists in registration order — the method's
-// name, the path, the handler — so Allow lists methods in the order they
-// were added. A handler is found by a scan: a route table is short.
+/// The route table: one RequestHandler per method and path. A path ending in
+/// `/*` is a prefix route — `/static/*` matches `/static/a/b`. Lookup tries
+/// the exact paths first, then the prefix routes (longest first); no route
+/// with the path is 404, routes with the path but not the method is 405 with
+/// Allow listing the methods they have.
+///
+/// Cloneable because HttpServer gives every connection its own copy
+/// (`CREATE HttpProtocol(.routes->clone(), …)`): the clone holds clones of
+/// the handlers, and a handler's SHARED MUTABLE REFERENCE state is shared by
+/// original and clone.
+///
+/// Routes are three parallel lists in registration order — the method's
+/// name, the path, the handler — so Allow lists methods in the order they
+/// were added. A handler is found by a scan: a route table is short.
 CLASS Router IMPLEMENTS Cloneable {
+    // Each route's handler, in registration order.
     PRIVATE Array[RequestHandler] handlers
+    // Each route's method name, parallel to handlers.
     PRIVATE String[] methods
+    // Each route's path pattern, parallel to handlers.
     PRIVATE String[] paths
 
+    /// Creates an empty table.
+    ///
+    /// Fails:   never.
     INIT() {
         .handlers := CREATE Array[RequestHandler]()
     }
 
-    // Registers handler for method on path; a path ending in `/*` is a prefix
-    // route. Before the server runs: every connection gets a clone of this table.
+    /// Registers handler for method on path.
+    ///
+    /// A path ending in `/*` is a prefix route. Every connection gets a clone
+    /// of this table. A second route with the same method and path never answers.
+    ///
+    /// Expects: called before the server runs.
+    /// Cost:    O(1) amortized.
+    /// Fails:   never; the append's STATUS is discarded.
     MODIFY METHOD add(HttpMethod method, REFERENCE String path, RequestHandler handler) {
         addNamed(RequestWriter.methodName(method), path, handler)
     }
 
-    // Which route answers `method path`: see RouteMatch.
+    /// Which route answers `method path`: see RouteMatch.
+    ///
+    /// Cost:    O(r), r = the number of routes (O(r²) for a 404 or 405).
+    /// Fails:   never.
     METHOD lookup(HttpMethod method, REFERENCE String path) RETURNS RouteMatch {
         RouteMatch found
         int64 index = routeFor(RequestWriter.methodName(method), path)
@@ -52,8 +66,12 @@ CLASS Router IMPLEMENTS Cloneable {
         RETURN (found)
     }
 
-    // The matched handler's response, or the router's own 404 / 405 (with
-    // the Allow header) when nothing matches.
+    /// The matched handler's response.
+    ///
+    /// Returns: the router's own 404, or 405 with the Allow header, when
+    ///          nothing matches.
+    /// Cost:    O(r) for the lookup, plus the handler.
+    /// Fails:   whatever the matched handler raises.
     METHOD dispatch(REFERENCE HttpRequest request) RETURNS HttpResponse {
         String path := request->getPath()
         int64 index = routeFor(RequestWriter.methodName(request->getMethod()), path)
@@ -70,12 +88,17 @@ CLASS Router IMPLEMENTS Cloneable {
         RETURN (refused)
     }
 
-    // How many routes have been added.
+    /// How many routes have been added.
+    ///
+    /// Fails:   never.
     METHOD routeCount() RETURNS int64 {
         RETURN (.handlers->size())
     }
 
-    // Every route, each handler cloned; shared handler state stays shared (X6).
+    /// Every route, each handler cloned; shared handler state stays shared.
+    ///
+    /// Cost:    O(r) plus each handler's clone.
+    /// Fails:   whatever a handler's clone() raises.
     METHOD clone() RETURNS Router {
         Router copy := CREATE Router()
         FOR (int64 i = 0; i < .paths.length; i++) {
@@ -85,15 +108,24 @@ CLASS Router IMPLEMENTS Cloneable {
         RETURN (copy)
     }
 
-    // add, with the method already spelled as text — what clone() replays.
+    /// add, with the method already spelled as text — what clone() replays.
+    ///
+    /// Cost:    O(1) amortized.
+    /// Fails:   never; the append's STATUS is discarded.
     PRIVATE MODIFY METHOD addNamed(REFERENCE String methodName, REFERENCE String path, RequestHandler handler) {
         .methods[.methods.length] := methodName->clone()
         .paths[.paths.length] := path->clone()
         .handlers->append(handler)
     }
 
-    // The route for methodName and path, -1 when none: an exact path first,
-    // then the longest prefix route whose `/x/` starts the path.
+    /// The route for methodName and path.
+    ///
+    /// An exact path wins first, then the longest prefix route whose `/x/`
+    /// starts the path.
+    ///
+    /// Returns: the route's index, or -1 when none matches.
+    /// Cost:    O(r).
+    /// Fails:   never.
     PRIVATE METHOD routeFor(REFERENCE String methodName, REFERENCE String path) RETURNS int64 {
         int64 best = -1
         int64 bestLength = -1
@@ -109,8 +141,12 @@ CLASS Router IMPLEMENTS Cloneable {
         RETURN (best)
     }
 
-    // The methods of every route with this path, in registration order,
-    // as Allow spells them ("GET, PUT"); "" when no route has the path.
+    /// The methods of every route with this path, in registration order.
+    ///
+    /// Returns: the list as Allow spells it ("GET, PUT"); "" when no route
+    ///          has the path.
+    /// Cost:    O(r²) at worst: each route rescans the list built so far.
+    /// Fails:   never.
     PRIVATE METHOD allowFor(REFERENCE String path) RETURNS String {
         DynamicString allow := CREATE()
         FOR (int64 i = 0; i < .paths.length; i++) {
@@ -123,14 +159,19 @@ CLASS Router IMPLEMENTS Cloneable {
         RETURN (allow->toString())
     }
 
-    // TRUE when pattern is a prefix route (`/x/*`) and path starts with `/x/`.
+    /// TRUE when pattern is a prefix route (`/x/*`) and path starts with `/x/`.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD matchesPrefix(REFERENCE String pattern, REFERENCE String path) RETURNS boolean {
         IF NOT pattern->endsWith("/*") THEN { RETURN (FALSE) }
         String stem := pattern->substring(0, pattern->length() - 1)
         RETURN (path->startsWith(stem))
     }
 
-    // TRUE when methodName is already in the Allow list being built.
+    /// TRUE when methodName is already in the Allow list being built.
+    ///
+    /// Cost:    O(n) in the list's length.
+    /// Fails:   never.
     PRIVATE METHOD listed(REFERENCE String allow, REFERENCE String methodName) RETURNS boolean {
         String[] names := allow->split(", ")
         FOR name IN names {

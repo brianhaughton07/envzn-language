@@ -1,0 +1,35 @@
+// diagnostics / robustness / src/I_D_conversions.ev — Part I.D.viii, a conversion
+// whose input could make it run away.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE robustness
+
+CLASS RobIDConversions {
+    // The termination bound. Generous on purpose: this is not a speed check.
+    PRIVATE CONSTANT int64 TERMINATION_NANOS = 1000000000
+
+    INIT() { }
+
+    // I.D.viii — float text with a long mantissa and an exponent past every width
+    // reads in bounded time. A parser that scaled by the exponent one power at a
+    // time would run for minutes. This is a TERMINATION check with an absolute
+    // bound of one second, not a speed check: any sane parser is far inside it.
+    METHOD rob_I_D_viii_hugeExponentTerminates(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii a huge float exponent parses in bounded time")
+        String text := "123456789012345678901234567890e99999999999"
+        MeasuringTimer t := CREATE MeasuringTimer()
+        t->silence()
+        boolean parsed = FALSE
+        IF (text INTO float64) THEN {
+            float64 v = $=
+            parsed = v > 0.0
+        }
+        int64 nanos = t->elapsedNanos()
+        float64 ms = (nanos INTO float64) / 1000000.0
+        r->expectBool("30 digits e99999999999 INTO float64 succeeds", parsed, TRUE)
+        r->expectBool(("and finishes in under 1 s (took $1 ms)")->format(ms), nanos < TERMINATION_NANOS, TRUE)
+    }
+}

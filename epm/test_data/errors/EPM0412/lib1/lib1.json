@@ -1,0 +1,6 @@
+{
+  "name": "lib1",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "dependencies": []
+}

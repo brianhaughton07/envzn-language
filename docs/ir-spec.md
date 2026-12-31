@@ -71,12 +71,13 @@ Envzn compiles through its own intermediate representation, the **EvIR**. The fr
 - **`IrCall`** — a method or namespace/static call, overload resolved by argument types
 - **`IrCreate`** — a heap-class `CREATE` — allocation reached through an owning handle
 - **`IrFormatObject`** — the `FormatArgument` of a handle argument to a format call — a class or interface object, a `FOREIGN_TYPE` pointer, an array or EMPTY: ABSENT when null, FORMATTABLE when the object implements `Formattable` (tested on the object), else UNKNOWN (format-argument-design §4)
-- **`IrStaticValue`** — a compile-time-constant value built once and read by reference — `IDENTITY(…)` (A13)
+- **`IrStaticValue`** — a compile-time-constant value built once and read by reference — `IDENTITY(…)` (A13), and a string literal lent to a read-only `String` parameter (#706)
 - **`IrIdentityThroughLens`** — `IDENTITY(x)` of an object held through a class lens — the lens's static record, re-named from the object's tag at run time (Q20)
 - **`IrNdAlloc`** — an implicit dense N-D construction `float64[m,n]` / `float64[3,4]` — `ENVZN::EvNdArray<elem, RANK>(dims…)`, a selector resolving to `_NdArray` (blittable) or `_NdObjectArray` (object)
 - **`IrInit`** — an `INIT` constructor — its initializer list and body
 - **`IrSuperInit`** — a `SUPER(...)` base-constructor call, emitted in the initializer list *(sub-node)*
-- **`IrLambda`** — a lambda — expression form, block form, or no-parameter task body
+- **`IrLambda`** — a lambda — expression form, block form, or no-parameter task body; it states the function a backend outlines for it (REFERENCE parameter types, the owed return type, its captures, its `<type>._lambda<n>` symbol)
+- **`IrCapture`** — one binding a lambda reads from its enclosing frame — a local, a parameter, an enclosing lambda's parameter, or `self` — held by reference *(sub-node)*
 
 ### Part A.v — Bindings and assignment
 
@@ -526,14 +527,14 @@ Envzn compiles through its own intermediate representation, the **EvIR**. The fr
 |---|---|---|
 | constructor (INIT) | `Probe(const ENVZN::EvArray<_ev_unique<String>>& argv) { }` | I.K.v |
 
-**`IrLambda`** — a lambda — expression form, block form, or no-parameter task body
+**`IrLambda`** — a lambda — expression form, block form, or no-parameter task body; it states the function a backend outlines for it (REFERENCE parameter types, the owed return type, its captures, its `<type>._lambda<n>` symbol)
 
 | Variant / concept | C++ lowering | Const. |
 |---|---|---|
 | lambda block | `[&](<params>) { /* body */ }` | — |
 | lambda expr | `[&](<params>) { /* body */ }` | — |
 
-> **Sub-nodes** (structural components, lowered as part of their parent — no standalone form): `IrSuperInit` — a `SUPER(...)` call, emitted in the `IrInit` initializer list.
+> **Sub-nodes** (structural components, lowered as part of their parent — no standalone form): `IrSuperInit` — a `SUPER(...)` call, emitted in the `IrInit` initializer list; `IrCapture` — a binding of a lambda's environment; C++ captures it with `[&]`, so it lowers to nothing of its own.
 
 > **Defined in the IR, lowering not yet spec-traced** (node present in `compiler/evir/nodes.py`; see `compiler/evir/emitter.py` for current emission): `IrFormatObject`, `IrStaticValue`, `IrIdentityThroughLens`.
 
@@ -1180,11 +1181,17 @@ The implicit iterator of the first form is owned by the loop and dropped at loop
 
 The `IDENTITY(subject)` reflection intrinsic (I.K.iii(e)) lowers to an `IrStaticValue`: a compile-time-constant value built once and read by reference (serde design §4.2 A13). The analyzer computes the `Identity` field values from the subject's static type and binding. The IR builder synthesizes an `IrCreate` of the kernel `STRUCT Identity`, whose arguments are those values as literal nodes — `IrStringLit`, `IrBoolLit`, `IrIntLit`, `IrArrayLit`s of the nested `IdentityField` / `IdentityMethod` / `IdentityParameter` constructions — and wraps it as the `IrStaticValue`'s `value`. Its `key` is a hash of the facts alone (no span, no node id, no file), so equal values written at two sites or in two modules name one instance. The expression is a read-only borrow of that instance: an owning edge (`Identity id := IDENTITY(P)`, `String n := IDENTITY(P).name`) is given an `IrDuplicate` by the IR builder, exactly as a CONSTANT read is, so no backend ever moves out of it. The C++ backend emits one guarded `inline` accessor holding a function-local static per key and file; the LLVM form is a `linkonce_odr constant`.
 
+A string literal lent to a parameter that only reads it is the second producer of an `IrStaticValue` (#706). When a `String` literal is the argument of a non-owning, non-`MUTABLE` parameter whose type is `String` or a type parameter, in a method call or a `CREATE` alike, the IR builder wraps the `IrStringLit` as the `value` of an `IrStaticValue` and lends it through an `IrGetPointee`, so the call reads one shared instance instead of building a `String` and freeing it when the call returns. Its `key` is `str_` followed by the first sixteen hex digits of the SHA-1 of the literal's UTF-8, so the same text names one instance across sites, classes and modules. `String` is immutable, which is what makes sharing safe. An owning parameter and an assignment still build their own `String` as before, and so does a `MUTABLE` parameter. The verify phase reads a static whose `value` is an `IrStringLit` as the literal it wraps, so the reference checker reaches the verdicts it reached before the rewrite: a literal returned as a reference is still E3046. The C++ backend emits the same guarded accessor as for `IDENTITY`, `_ev_static_str_<key>()`, holding a function-local static `_ev_unique<String>`, and the call reads it with `.get()`.
+
 A format call's arguments (I.F.vi) are `FormatArgument`s. Before the full analysis runs, the analyzer rewrites each argument of a `FormatArgument...` parameter into `CREATE FormatArgument(arg)`, and a `String` or `DynamicString` `format`/`formatWith` call into `Formatter.format(text, …)`. Ordinary overload resolution then picks each INIT, so a scalar or text argument is an `IrCreate` carrying its `init_symbol`. A literal resolves by its type alone (an `int64`, a `float64`). A value class is decided there too: its `toString()` text if it implements `Formattable`, else `FormatKind.UNKNOWN`. The IR builder packs the tail into one `IrArrayLit` typed `FormatArgument[]`. A HANDLE argument (a class or interface object, a `FOREIGN_TYPE` pointer, an array, EMPTY) has no INIT; it lowers to an `IrFormatObject`, whose outcome — ABSENT, FORMATTABLE or UNKNOWN — is decided at run time. `tests_object` is false when no object can implement `Formattable` (a `FOREIGN_TYPE` pointer), so only the null test is made and the pointer is never borrowed.
+
+A conversion **into `decimal128`** from a `String`, `float32`, `float64`, `number`, `complex`, `ByteBuffer`, `int128` or `uint128` is compiler-assembled (I.D): no kernel operator can construct the value-class primitive. Its `IrConvert` names the kernel parts helper that reads the source in `conv_ns` (for a `String`, `DecimalText.parseDecimalParts`), which returns `(DecimalParts | STATUS)`; on SUCCESS the value is Decimal128's `INIT(int128 coeff, int32 exp)` over the parts' fields, and a FAILURE passes its STATUS on. The node states every piece of that, so no backend works it out: `parts_symbol` is the helper's symbol, `init_symbol` the INIT's (`ENVZN:Decimal128._init(int128,int32)->(void)`), and `parts_fields` the two fields read, coefficient first. A source of 64 bits or fewer widens exactly into an `IrCreate` of the same INIT instead, and is total.
 
 ### Part C.iv — Abstractions
 
 A class lowers to a C++ class. Its data fields become members and its methods become member functions. The `MODIFY` distinction of I.K.vi lowers to the C++ const qualifier: a read-only Envzn method emits as a `const` member function, a `MODIFY` method as a non-const one. The const-correctness Envzn enforces at its own level is thereby carried into the emitted code. `INIT` becomes a constructor and `CLEANUP`, together with the field-destruction chain, becomes the destructor. `FINAL` emits the C++ `final` specifier, which both forbids subclassing and lets the C++ compiler devirtualize and inline calls — the mechanism behind the optional iterator inlining of C.iii.
+
+**The half-built object (I.K.v(c)).** A `PANIC` that leaves an `INIT` releases the object under construction, and the EvIR carries every fact a backend needs to do it; no separate record states it. Let L be the level whose `INIT` panicked. The backend (1) runs, most-derived first, the `cleanup_symbol` of each ancestor of L, reached through `IrClass.extends`, and runs no `CLEANUP` of L or of any level below it; (2) releases every owning field of the whole most-derived object, inherited fields included, in reverse declaration order, the most-derived level's fields first. Each field is read off `IrClass.fields`: a field owns when it is not `CONSTANT`, not a `REFERENCE` or `MUTABLE REFERENCE` (`ref_shape`), and its type is an owning handle; a `SHARED MUTABLE REFERENCE` (`is_strong_smr`) gives up its strong count. Each release is null-checked, because a handle starts null and only the fields the `INIT`s reached hold storage (`String` and `ByteBuffer` included, which start null in storage); a class-typed field is released through its type's `IrClass.drop_symbol`, an interface-typed one by dispatch, as `IrDrop.drop_dispatch` is, and an array field by the array substrate; (3) frees the storage. This is the class teardown a backend already performs for `_drop`, with the `CLEANUP` chain cut at L. The C++ backend realizes it in `make_ev_unique` and each level's `INIT` helper; the LLVM backend reads the same facts.
 
 An interface lowers to an abstract C++ class of pure virtual functions, and a class that implements one gains a vtable. A call through an interface-typed reference is an ordinary virtual call — one pointer indirection — and that is the whole runtime cost of the polymorphic collections of I.K.vii. A `GROUP` lowers to a `std::variant` over its member types; a group member that recurses through `Box` lowers that `Box` to a `_ev_unique` indirection, which is what breaks the otherwise self-referential variant. An enum lowers by form: a simple enum to a C++ enumeration, a raw-value enum to one carrying its primitive values, and an associated-value enum to a tagged representation that a `MATCH` destructures.
 
@@ -1266,4 +1273,4 @@ The kernel is authored as Envzn source — roughly one hundred ten `.ev` files �
 
 ---
 
-*End of specification. Section A specifies 106 EvIR nodes in 14 groups; Section B records 519 TSV-traced lowering rows; Section C is curated narrative. Regenerate Sections A and B with the spec-spec generator.*
+*End of specification. Section A specifies 107 EvIR nodes in 14 groups; Section B records 519 TSV-traced lowering rows; Section C is curated narrative. Regenerate Sections A and B with the spec-spec generator.*

@@ -1,0 +1,19 @@
+// diagnostics / core / src/CoreTally.ev — a value class whose default is not
+// zero bytes, for the array-slot cases (I.J.vi): INIT() sets 5, so a slot that
+// was defaulted reads 5 and a slot left as zeroed bytes would read 0.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+VALUE CLASS CoreTally IMPLEMENTS CoreCounted {
+    int64 n
+
+    INIT() { .n = 5 }
+
+    INIT(int64 v) { .n = v }
+
+    METHOD count() RETURNS int64 { RETURN (.n) }
+}

@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0723] package:source-date-before-1970: SOURCE_DATE_EPOCH is before 1970
+  in the environment, SOURCE_DATE_EPOCH
+  '-1'
+
+  Example:    SOURCE_DATE_EPOCH=-1 epm package
+  Corrected:  unset SOURCE_DATE_EPOCH && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)

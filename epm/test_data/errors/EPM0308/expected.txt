@@ -1,0 +1,10 @@
+exit: 1
+error [EPM0308] deps:not-github: the git URL is not a GitHub repository
+  at the command line: epm add https://gitlab.com/owner/repo@1.0.0
+  'https://gitlab.com/owner/repo'
+
+  Example:    epm add https://gitlab.com/owner/repo@1.0.0
+  Corrected:
+    1. epm add https://github.com/owner/repo@1.0.0
+    2. clone it and use "path": "../repo"
+  See: epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)

@@ -104,6 +104,9 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
         getattr(program, "call_resolutions", None) or {},
         getattr(program, "operator_plans", None) or {},
     )
+    builder._lambda_signatures = (
+        getattr(getattr(program, "symbols", None), "lambda_signatures", None) or {}
+    )
     # The universe's declaring-module map, for the IR's supertype edges.
     builder._module_of_declaration, builder._names_declared_by_module = _declaring_modules(
         program, dep_programs, getattr(program.symbols, "current_module", "") or ""

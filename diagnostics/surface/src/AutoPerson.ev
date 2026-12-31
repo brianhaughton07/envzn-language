@@ -1,0 +1,67 @@
+// AutoPerson.ev — a type whose codecs are AUTO (serde plan Phase 11, I.P): one of
+// each field kind the generator writes a line for.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS AutoPerson IMPLEMENTS Serializable, Reconstructable {
+    CONSTANT int32 SCHEMA_VERSION = 3
+    String name
+    int64 age
+    int32 small
+    uint8 level
+    float64 ratio
+    boolean member
+    AutoAddress home
+    Array[int64] tags
+    Array[String] labels
+    AutoTone tone
+    ByteBuffer avatar
+    DateTime born
+    DERIVED String display
+
+    INIT() {
+        .name = ""
+        .age = 0
+        .small = 0
+        .level = 0
+        .ratio = 0.0
+        .member = FALSE
+        .home := CREATE AutoAddress()
+        .tags := CREATE Array[int64]()
+        .labels := CREATE Array[String]()
+        .tone = AutoTone.WARM
+        .avatar := CREATE ByteBuffer()
+        .born := CREATE DateTime()
+        .display = ""
+    }
+
+    MODIFY METHOD sample() RETURNS STATUS {
+        .name = "Ada"
+        .age = 36
+        .small = -5
+        .level = 7
+        .ratio = 1.5
+        .member = TRUE
+        .home.city = "Leeds"
+        .home.zip = 12
+        $? = .tags->append(7)
+        $? = .tags->append(9000000000)
+        $? = .labels->append("x")
+        .tone = AutoTone.COOL
+        .avatar := "hi" INTO ByteBuffer
+        IF DateTimeFactory->newDateTime(1990, 4, 12, 8, 30, 15, 250) THEN { .born := $= } ELSE { RETURN (FAILURE($!)) }
+        RETURN (RESTORE())
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        .display := ("$1 ($2)")->format(.name, .age)
+        RETURN (SUCCESS)
+    }
+}

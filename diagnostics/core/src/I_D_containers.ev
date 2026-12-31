@@ -1,0 +1,185 @@
+// diagnostics / core / src/I_D_containers.ev — Part I.D.vi, the text and
+// binary containers: String, ByteBuffer, DynamicString, DynamicByteBuffer.
+//
+// That the immutable pair cannot be mutated is a REJECTION, and rejection
+// belongs to compiler-battery/, not here.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIDContainers {
+    INIT() { }
+
+    // I.D.vi(a), I.D.vii — a String counts code points, not bytes, and every
+    // apparent change returns a new String.
+    METHOD core_I_D_vi_string(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.vi String: code points, and immutable")
+        String s = "héllo"
+        r->expectInt("five code points", s->length(), 5)
+        // toUpper folds ASCII only (kernel String.ev); the case here is that it
+        // returns a NEW String, so it uses ASCII text.
+        String word = "hello"
+        String upper := word->toUpper()
+        r->expectString("toUpper returns a new String", upper, "HELLO")
+        r->expectString("the original is unchanged", word, "hello")
+        r->expectBool("startsWith", s->startsWith("hé"), TRUE)
+        IF s->find("llo") THEN {
+            int64 got = $=
+            r->expectInt("find returns the code-point index", got, 2)
+        }
+        ELSE {
+            r->fail("find returns the code-point index", "find found nothing")
+        }
+    }
+
+    // I.D.vi — DynamicString is the mutable text form; toString freezes it.
+    METHOD core_I_D_vi_dynamicString(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.vi DynamicString grows in place")
+        DynamicString d := CREATE DynamicString()
+        $? := d->append("ab")
+        $? := d->append('c')
+        $? := d->prepend(">")
+        r->expectInt("its length follows the appends", d->length(), 4)
+        String frozen := d->toString()
+        r->expectString("toString yields the text", frozen, ">abc")
+    }
+
+    // I.D.vi(c) — the binary axis holds bytes: a String encodes to UTF-8, so
+    // the byte count is not the code-point count.
+    METHOD core_I_D_vi_byteBuffer(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.vi ByteBuffer holds bytes, not code points")
+        String s = "héllo"
+        ByteBuffer b := s INTO ByteBuffer
+        r->expectInt("é takes two UTF-8 bytes", b->length(), 6)
+        IF (b INTO String) THEN {
+            String back := $=
+            r->expectString("and decodes back to the same text", back, "héllo")
+        }
+        ELSE {
+            r->fail("and decodes back to the same text", "UTF-8 decode failed")
+        }
+    }
+
+    // I.D.vi(c) — UTF-8 at every width, byte for byte. A non-ASCII String encodes
+    // through the kernel's C engine (UTFCodec.fillUTF8), and Json decodes non-ASCII text through
+    // UTFCodec.decodeUTF8 (2026-10-22). A byte count cannot see a wrong byte, so
+    // every byte is compared. The long case runs past the engine's block width, so
+    // its SIMD loop is exercised and not only its scalar tail.
+    METHOD core_I_D_vi_utf8Widths(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.vi UTF-8 at 1, 2, 3 and 4 bytes, byte for byte")
+        // a (U+0061), é (U+00E9), € (U+20AC), 😀 (U+1F600)
+        String s = "aé€😀"
+        ByteBuffer b := s INTO ByteBuffer
+        binary[] want := CREATE()
+        want[want.length] = 0x61
+        want[want.length] = 0xC3
+        want[want.length] = 0xA9
+        want[want.length] = 0xE2
+        want[want.length] = 0x82
+        want[want.length] = 0xAC
+        want[want.length] = 0xF0
+        want[want.length] = 0x9F
+        want[want.length] = 0x98
+        want[want.length] = 0x80
+        ByteBuffer expected := CREATE ByteBuffer(want)
+        r->expectInt("ten bytes for four code points", b->length(), 10)
+        r->expectBool("each width encodes to its RFC 3629 bytes", b->equals(expected), TRUE)
+
+        // 50 copies of "é€😀x": 200 code points, 500 bytes.
+        DynamicString d := CREATE DynamicString()
+        binary[] longWant := CREATE()
+        FOR k = 0 UNTIL 50 {
+            $? := d->append("é€😀x")
+            FOR j = 1 UNTIL 10 { longWant[longWant.length] = want[j] }
+            longWant[longWant.length] = 0x78
+        }
+        String text := d->toString()
+        ByteBuffer lb := text INTO ByteBuffer
+        ByteBuffer longExpected := CREATE ByteBuffer(longWant)
+        r->expectInt("a long mixed String encodes to 500 bytes", lb->length(), 500)
+        r->expectBool("and every one of them is right", lb->equals(longExpected), TRUE)
+
+        IF UTFCodec.decodeUTF8(longWant, 0, longWant.length) THEN {
+            char32[] wide := $=
+            int64 m = wide.length
+            String back := CREATE String(wide, m)
+            r->expectString("decodeUTF8 returns the same text", back, text)
+        }
+        ELSE {
+            r->fail("decodeUTF8 returns the same text", "decodeUTF8 failed on valid UTF-8")
+        }
+        // A window in the middle: bytes 1..3 of "xéy" are é alone.
+        binary[] framed := CREATE()
+        framed[framed.length] = 0x78
+        framed[framed.length] = 0xC3
+        framed[framed.length] = 0xA9
+        framed[framed.length] = 0x79
+        IF UTFCodec.decodeUTF8(framed, 1, 2) THEN {
+            char32[] one := $=
+            int64 c = one.length
+            String e := CREATE String(one, c)
+            r->expectString("decodeUTF8 honours the window", e, "é")
+        }
+        ELSE {
+            r->fail("decodeUTF8 honours the window", "decodeUTF8 failed on a valid window")
+        }
+    }
+
+    // I.D.vi(c) — what UTF-8 decode must refuse: malformed bytes, and well-formed
+    // bytes whose code point is not text (the Tier-1 rule a String holds).
+    METHOD core_I_D_vi_utf8Rejects(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.vi UTF-8 decode refuses what is not text")
+        r->expectBool("an overlong encoding (C0 AF)", decodes(0xC0, 0xAF, 0x00, 2), FALSE)
+        r->expectBool("an encoded surrogate (ED A0 80)", decodes(0xED, 0xA0, 0x80, 3), FALSE)
+        r->expectBool("a truncated sequence (E2 82)", decodes(0xE2, 0x82, 0x00, 2), FALSE)
+        r->expectBool("a lone continuation byte (80)", decodes(0x80, 0x00, 0x00, 1), FALSE)
+        r->expectBool("a control byte that is not whitespace (01)", decodes(0x01, 0x00, 0x00, 1), FALSE)
+        r->expectBool("a noncharacter (EF BF BF, U+FFFF)", decodes(0xEF, 0xBF, 0xBF, 3), FALSE)
+        r->expectBool("while é (C3 A9) decodes", decodes(0xC3, 0xA9, 0x00, 2), TRUE)
+        binary[] two := CREATE()
+        two[two.length] = 0xC3
+        two[two.length] = 0xA9
+        boolean outside = FALSE
+        IF UTFCodec.decodeUTF8(two, 1, 2) THEN { outside = TRUE }
+        r->expectBool("a window past the end", outside, FALSE)
+
+        // Encode refuses a code point that is not a scalar, and a buffer it would append to.
+        int32 hi = 55296
+        char32[] bad := CREATE()
+        bad[bad.length] = hi INTO char32
+        binary[] dst := CREATE()
+        r->expectStatusFailure("fillUTF8 refuses a surrogate (U+D800)", UTFCodec.fillUTF8(dst, bad, 0, 1))
+        int32 ok = 233
+        char32[] good := CREATE()
+        good[good.length] = ok INTO char32
+        binary[] used := CREATE()
+        used[used.length] = 0x41
+        r->expectStatusFailure("fillUTF8 refuses a buffer that is not empty", UTFCodec.fillUTF8(used, good, 0, 1))
+    }
+
+    // Up to three bytes, the first `n` of them, through UTFCodec.decodeUTF8.
+    PRIVATE METHOD decodes(binary b0, binary b1, binary b2, int64 n) RETURNS boolean {
+        binary[] src := CREATE()
+        src[src.length] = b0
+        IF n > 1 THEN { src[src.length] = b1 }
+        IF n > 2 THEN { src[src.length] = b2 }
+        IF UTFCodec.decodeUTF8(src, 0, n) THEN { RETURN (TRUE) }
+        RETURN (FALSE)
+    }
+
+    // I.D.vi — DynamicByteBuffer is the mutable byte form.
+    METHOD core_I_D_vi_dynamicByteBuffer(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.vi DynamicByteBuffer grows in place")
+        DynamicByteBuffer d := CREATE DynamicByteBuffer()
+        $? := d->append(0x41)
+        $? := d->append(0x42)
+        $? := d->setAt(0, 0x5A)
+        r->expectInt("two bytes appended", d->length(), 2)
+        String s = "ZB"
+        ByteBuffer expected := s INTO ByteBuffer
+        r->expectBool("setAt replaced the first byte", d->startsWith(expected), TRUE)
+    }
+}

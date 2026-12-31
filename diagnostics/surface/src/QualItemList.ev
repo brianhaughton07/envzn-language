@@ -1,0 +1,17 @@
+// diagnostics / surface / src/QualItemList.ev — the TEMPLATE form of a generic base, module-qualified (I.K.ii).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+CLASS QualItemList[T] EXTENDS ENVZN::LinkedList[T] {
+    INIT() { }
+
+    OVERRIDE METHOD clone() RETURNS QualItemList[T] {
+        QualItemList[T] r := CREATE QualItemList[T]()
+        RETURN (r)
+    }
+}

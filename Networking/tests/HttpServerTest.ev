@@ -46,6 +46,8 @@ CLASS HttpServerTest {
         testOversizedHeadersAre431(r)
         testAMalformedRequestIs400(r)
         testExpectContinueIsAnswered100BeforeTheBody(r)
+        testAHandlersInjectedHeaderIsAnswered500(r)
+        testAClientRefusesAnInjectedHeaderBeforeSending(r)
         r->beginSection("HttpServer: drain")
         testTheRequestInHandFinishesDuringTheDrain(r)
     }
@@ -355,6 +357,47 @@ CLASS HttpServerTest {
             r->expectBool(("then the body is answered 200 ($1)")->format(final), final->startsWith("HTTP/1.1 200 "), TRUE)
         }
         ELSE { r->fail("Expect: 100-continue is answered", $ERR_MESSAGE) }
+    }
+
+    METHOD testAHandlersInjectedHeaderIsAnswered500(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "a handler's injected header is answered 500", port) THEN {
+            String reply := rawReply(port, "GET /inject HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            r->expectBool(("a handler's CR LF header value is answered 500 ($1)")->format(reply), reply->startsWith("HTTP/1.1 500 "), TRUE)
+            r->expectBool("and the injected header never reaches the wire", reply->contains("Set-Cookie"), FALSE)
+            r->expectBool("and the connection is closed", reply->contains("\r\nConnection: close\r\n"), TRUE)
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testAClientRefusesAnInjectedHeaderBeforeSending(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "a client refuses an injected header", port) THEN {
+            injectingClient(r, port)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // A PlainHttpClient asked to send X-Note: "a" CR LF "X-Injected: 1".
+    METHOD injectingClient(MUTABLE REFERENCE evTest::TestRunner r, int32 port) {
+        PlainHttpClient client := plainClient(port)
+        Array[HttpHeader] headers := CREATE Array[HttpHeader]()
+        headers->append(CREATE HttpHeader("X-Note", "a\r\nX-Injected: 1"))
+        ByteBuffer empty := CREATE()
+        HttpResponse resp := client->request(HttpMethod.GET, "/hello", headers, empty)
+        r->expectInt(("the client refuses it as status 0 ($1)")->format(resp->getStatusText()), statusOf(resp), 0)
+        r->expectBool("naming the header", resp->getStatusText()->contains("X-Note"), TRUE)
+        r->expectInt("and opens no connection", client->connectionsOpened() INTO int64, 0)
     }
 
     // ── drain ────────────────────────────────────────────────────────────

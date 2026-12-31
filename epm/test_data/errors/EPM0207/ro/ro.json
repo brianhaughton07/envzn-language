@@ -1,0 +1,12 @@
+{
+  "name": "ro",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [
+    {
+      "name": "Json",
+      "version": "1.0.0",
+      "path": "../Json"
+    }
+  ]
+}

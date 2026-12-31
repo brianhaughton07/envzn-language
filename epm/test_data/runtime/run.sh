@@ -24,6 +24,11 @@ shipped="libENVZN.dylib,libNetworking.dylib,libmlearn.dylib"
     "$epm" selftest runtime-check "$here/$case.otool" "$shipped"
     echo "exit=$?"
   done
+  # A target with no Homebrew prefix declares nothing: /opt/<x>/… is not formula <x>.
+  printf 'import json\nprint(json.dumps({"brewPrefix": "", "runtimeFormulas": {"anaconda3": "conda"}}))\n' > "$scratch/evbuild.py"
+  echo "# no Homebrew prefix"
+  EV_EVBUILD="$scratch/evbuild.py" "$epm" selftest runtime-check "$here/anaconda.otool" "$shipped"
+  echo "exit=$?"
   echo "# live: epm itself"
   otool -L ../bin/epm > "$scratch/epm.otool"
   "$epm" selftest runtime-check "$scratch/epm.otool" "$shipped" > "$scratch/live.txt"

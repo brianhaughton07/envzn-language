@@ -1,0 +1,339 @@
+// diagnostics / core / src/I_M_status.ev — Part I.M.i, recoverable failure:
+// STATUS and the return shapes.
+// (Decision 1, 2026-10-17: the non-sample cases of I.M.i are level 2.)
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIMStatus {
+    INIT() { }
+
+    METHOD outcome(int32 kind) RETURNS STATUS {
+        IF kind == 0 THEN { RETURN (SUCCESS) }
+        IF kind == 1 THEN { RETURN (PARTIAL_SUCCESS("some")) }
+        RETURN (FAILURE("none", 7))
+    }
+
+    METHOD halve(int32 n) RETURNS (int32 half | STATUS s) {
+        IF n % 2 != 0 THEN {
+            s = FAILURE("odd", 3)
+            RETURN (s)
+        }
+        half = n / 2
+        RETURN (half)
+    }
+
+    METHOD divide(int32 a, int32 b) RETURNS (int32 q, int32 rem | STATUS s) {
+        IF b == 0 THEN {
+            s = FAILURE("division by zero")
+            RETURN (s)
+        }
+        q = a / b
+        rem = a % b
+        RETURN (q, rem)
+    }
+
+    // I.M.i — the three STATUS kinds are distinct, and IS tests each.
+    METHOD core_I_M_i_statusKinds(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i SUCCESS, PARTIAL_SUCCESS and FAILURE are distinct")
+        STATUS ok = outcome(0)
+        STATUS part = outcome(1)
+        STATUS bad = outcome(2)
+        r->expectBool("SUCCESS IS SUCCESS", ok IS SUCCESS, TRUE)
+        r->expectBool("PARTIAL_SUCCESS IS PARTIAL_SUCCESS", part IS PARTIAL_SUCCESS, TRUE)
+        r->expectBool("PARTIAL_SUCCESS is not FAILURE", part IS FAILURE, FALSE)
+        r->expectBool("FAILURE IS FAILURE", bad IS FAILURE, TRUE)
+    }
+
+    // I.M.i, I.H.v — MATCH over a STATUS binds the message in its arms.
+    METHOD core_I_M_i_matchBindsMessage(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i MATCH over STATUS binds the message")
+        STATUS s = outcome(2)
+        String seen := ""
+        MATCH s {
+            WHEN SUCCESS:              { seen := "success" }
+            WHEN FAILURE(msg):         { seen := msg }
+            WHEN PARTIAL_SUCCESS(msg): { seen := msg }
+        }
+        r->expectString("the FAILURE arm bound its message", seen, "none")
+    }
+
+    // I.M.i — a pipe-XOR result is consumed as a condition: $= on success,
+    // $! and $# on failure.
+    METHOD core_I_M_i_pipeXor(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i pipe-XOR: $= on success, $! and $# on failure")
+        IF halve(10) THEN {
+            int32 got = $=
+            r->expectInt("$= reads the value", got, 5)
+        }
+        ELSE { r->fail("$= reads the value", "halve(10) failed") }
+        String why := ""
+        int32 code = 0
+        IF halve(7) THEN { r->fail("halve(7) fails", "it succeeded") }
+        ELSE {
+            why := $!
+            code = $#
+        }
+        r->expectString("$! reads the message", why, "odd")
+        r->expectInt("$# reads the code", code, 3)
+    }
+
+    // I.M.i — the success side of a pipe may carry several slots.
+    METHOD core_I_M_i_multiSlotPipe(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i a pipe's success side may carry several slots")
+        IF divide(17, 5) THEN {
+            int32 got = $=[0]
+            r->expectInt("$=[0]", got, 3)
+            int32 got2 = $=[1]
+            r->expectInt("$=[1]", got2, 2)
+        }
+        ELSE { r->fail("divide(17, 5)", "failed") }
+        boolean refused = FALSE
+        IF divide(1, 0) THEN { refused = FALSE }
+        ELSE { refused = TRUE }
+        r->expectBool("the failure side", refused, TRUE)
+    }
+
+    // I.M.i — a pipe's STATUS half is the condition: SUCCESS takes the THEN
+    // branch, FAILURE the other; a bare STATUS is tested with IS.
+    METHOD core_I_M_i_statusAsCondition(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i a pipe's STATUS half is the condition")
+        int32 taken = 0
+        IF halve(4) THEN { taken = taken + 1 }
+        IF halve(5) THEN { taken = taken + 10 }
+        STATUS s = outcome(0)
+        IF s IS SUCCESS THEN { taken = taken + 100 }
+        r->expectInt("the SUCCESS pipe and the IS SUCCESS test ran", taken, 101)
+        int32 drained = 0
+        Queue[int32] q := CREATE Queue[int32]()
+        $? := q->enqueue(1)
+        $? := q->enqueue(2)
+        $? := q->enqueue(3)
+        WHILE q->dequeue() DO {
+            int32 got = $=
+            drained = drained + got
+        }
+        r->expectInt("WHILE consumes a pipe until FAILURE", drained, 6)
+    }
+
+    // I.M.i (gh #448, #470) — a call returning a plain STATUS is a condition too:
+    // SUCCESS is TRUE, anything else FALSE, and the ELSE reads the failure.
+    METHOD core_I_M_i_bareStatusCondition(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i a plain STATUS call is a condition, and its ELSE reads $!")
+        int32 taken = 0
+        IF outcome(0) THEN { taken = taken + 1 }
+        IF outcome(2) THEN { taken = taken + 100 } ELSE { taken = taken + 10 }
+        IF NOT outcome(2) THEN { taken = taken + 1000 }
+        boolean ready = TRUE
+        IF ready AND outcome(0) THEN { taken = taken + 10000 }
+        STATUS st = outcome(2)
+        IF st THEN { taken = taken + 100000 }
+        r->expectInt("each plain-STATUS condition took its SUCCESS/FAILURE branch", taken, 11011)
+        String why = ""
+        IF outcome(2) THEN { why = "none" } ELSE { why := $! }
+        r->expectBool("$! in the ELSE is the failure's message", why->length() > 0, TRUE)
+    }
+
+    // Ported from smokes_archived/partialSuccessSmoke (I.M.i).
+    METHOD core_I_M_i_partialSuccessSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i partialSuccessSmoke: PARTIAL_SUCCESS distinguished from SUCCESS/FAILURE")
+
+        STATUS s = PARTIAL_SUCCESS("half done", 7)
+        String captured = ""
+        int32 which = 0
+        MATCH s {
+            WHEN SUCCESS:              { which = 1 }
+            WHEN FAILURE(msg):         { which = 2 }
+            WHEN PARTIAL_SUCCESS(msg): { which = 3 }
+        }
+        r->expectInt("PARTIAL_SUCCESS selects its own MATCH arm", which, 3)
+
+        // IS FAILURE guard must NOT match a PARTIAL_SUCCESS
+        boolean isFail = FALSE
+        IF s IS FAILURE THEN { isFail = TRUE }
+        r->expectBool("PARTIAL_SUCCESS is not FAILURE", isFail, FALSE)
+    }
+
+    // Ported from smokes_archived/pipeArmScopeSmoke (I.M.i).
+    METHOD core_I_M_i_pipeArmScopeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i pipeArmScopeSmoke")
+        String hay = "hello world"
+        String hit = "world"
+        String miss = "zzzz"
+
+        r->beginSection("I.M.i pipeArmScopeSmoke: plain condition — success token in THEN, failure token in ELSE")
+        int64 found = -1
+        IF hay->find(hit) THEN { found = $RETURNED }
+        ELSE { found = -2 }
+        r->expectBool("THEN read $RETURNED on a hit", found >= 0, TRUE)
+
+        boolean sawFailure = FALSE
+        IF hay->find(miss) THEN { sawFailure = FALSE }
+        ELSE {
+            String why := $!
+            sawFailure = why->length() > 0
+        }
+        r->expectBool("ELSE read $! on a miss", sawFailure, TRUE)
+
+        r->beginSection("I.M.i pipeArmScopeSmoke: NEGATED condition — the arms swap, and both reads stay legal")
+        // `IF NOT call()` runs its THEN on FAILURE, so there the THEN is the
+        // failure arm and the ELSE is the success arm. Two things had to be
+        // true for this section to pass, and neither was until 2026-09-02:
+        // the ANALYZER had to accept `$!` in that THEN and reject `$RETURNED`
+        // there (the E6053 arm rule), and the EMITTER had to honour the NOT at
+        // all — it was dropping it, running both branches inverted against the
+        // source with no diagnostic.
+        boolean negFail = FALSE
+        IF NOT hay->find(miss) THEN {
+            String why := $!
+            negFail = why->length() > 0
+        }
+        ELSE { negFail = FALSE }
+        r->expectBool("NOT: THEN is the FAILURE arm, $! legal and correct there", negFail, TRUE)
+
+        int64 negFound = -1
+        IF NOT hay->find(hit) THEN { negFound = -2 }
+        ELSE { negFound = $RETURNED }
+        r->expectBool("NOT: ELSE is the SUCCESS arm, $RETURNED legal and correct there", negFound >= 0, TRUE)
+
+        boolean negWhileRan = FALSE
+        WHILE NOT hay->find(hit) DO {
+            negWhileRan = TRUE
+            BREAK
+        }
+        r->expectBool("WHILE NOT: body must not run when the call succeeds", negWhileRan, FALSE)
+
+        r->beginSection("I.M.i pipeArmScopeSmoke: verbose aliases share the scope rule (I.M.i(c.i))")
+        int64 aliasFound = -1
+        IF hay->find(hit) THEN { aliasFound = $RETURNED }
+        ELSE { aliasFound = -2 }
+        r->expectBool("$RETURNED alias in the success arm", aliasFound >= 0, TRUE)
+
+        boolean aliasErr = FALSE
+        IF hay->find(miss) THEN { aliasErr = FALSE }
+        ELSE {
+            String m := $ERR_MESSAGE
+            aliasErr = m->length() > 0
+        }
+        r->expectBool("$ERR_MESSAGE alias in the failure arm", aliasErr, TRUE)
+    }
+
+    METHOD pipeBasicV2Producer() RETURNS (Token t | STATUS s) {
+        t := CREATE Token(42)
+        RETURN (t)
+    }
+
+    // Ported from smokes_archived/pipeBasicV2Smoke (I.M.i).
+    METHOD core_I_M_i_pipeBasicV2Smoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i pipeBasicV2Smoke: $= and $RETURNED read the success slot")
+        // First block: read the success slot via the short form `$=`.
+        IF .pipeBasicV2Producer() THEN {
+            Token got := $=
+            r->expectInt("$= reads the success value", got.id, 42)
+        }
+        ELSE { r->fail("$= reads the success value", "unexpected ELSE") }
+        // Second block (a fresh pipe call): the verbose alias `$RETURNED`.
+        IF .pipeBasicV2Producer() THEN {
+            Token gotAlias := $RETURNED
+            r->expectInt("$RETURNED reads the same slot", gotAlias.id, 42)
+        }
+        ELSE { r->fail("$RETURNED reads the same slot", "unexpected ELSE") }
+    }
+
+    METHOD pipeElseIfV2Pick(int32 n) RETURNS (int32 v | STATUS s) {
+        IF (n <= 0) THEN {
+            s = FAILURE("non-positive")
+            RETURN (s)
+        }
+        v = n * 2
+        RETURN (v)
+    }
+
+    // Ported from smokes_archived/pipeElseIfV2Smoke (I.M.i).
+    METHOD core_I_M_i_pipeElseIfV2Smoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i pipeElseIfV2Smoke: a pipe in an ELSE IF")
+        int32 arm = 0
+        int32 v = 0
+        IF .pipeElseIfV2Pick(0) THEN {
+            arm = 1
+        }
+        ELSE IF .pipeElseIfV2Pick(21) THEN {
+            arm = 2
+            v = $=
+        }
+        ELSE {
+            arm = 3
+        }
+        r->expectInt("the failed first pipe fell through to the ELSE IF pipe", arm, 2)
+        r->expectInt("$= in the ELSE IF reads its own pipe", v, 42)
+    }
+
+    METHOD pipeElseV2Producer() RETURNS (Token t | STATUS s) {
+        s = FAILURE("boom", 42)
+        RETURN (s)
+    }
+
+    // Ported from smokes_archived/pipeElseV2Smoke (I.M.i).
+    METHOD core_I_M_i_pipeElseV2Smoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i pipeElseV2Smoke: $! / $ERR_MESSAGE and $# / $ERR_CODE")
+        IF .pipeElseV2Producer() THEN {
+            r->fail("the producer fails", "unexpected THEN")
+        }
+        ELSE {
+            // Verify both spellings of both failure-side accessors.
+            String err := $!
+            String errAlias := $ERR_MESSAGE
+            int32 code = $#
+            int32 codeAlias = $ERR_CODE
+            r->expectString("$! reads the message", err, "boom")
+            r->expectString("$ERR_MESSAGE reads the message", errAlias, "boom")
+            r->expectInt("$# reads the code", code, 42)
+            r->expectInt("$ERR_CODE reads the code", codeAlias, 42)
+        }
+    }
+
+    METHOD pipeWhileV2Source(int32 i) RETURNS (int32 v | STATUS s) {
+        IF i >= 4 THEN {
+            s = FAILURE("done")
+            RETURN (s)
+        }
+        v = i * i
+        RETURN (v)
+    }
+
+    // Ported from smokes_archived/pipeWhileV2Smoke (I.M.i).
+    METHOD core_I_M_i_pipeWhileV2Smoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i pipeWhileV2Smoke: WHILE consumes a pipe until FAILURE")
+        // Walk i = 0, 1, 2, 3. .pipeWhileV2Source(4) returns FAILURE → WHILE exits.
+        int32 i = 0
+        int32 total = 0
+        WHILE .pipeWhileV2Source(i) DO {
+            int32 v = $RETURNED
+            total = total + v
+            i = i + 1
+        }
+        r->expectInt("the loop summed every success", total, 14)
+        r->expectInt("and stopped at the first FAILURE", i, 4)
+    }
+
+    // Ported from smokes_archived/statusPipeSmoke (I.M.i).
+    METHOD core_I_M_i_statusPipeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.M.i statusPipeSmoke: positive: STATUS pipe-XOR ($=, success/failure)")
+        Producer p := CREATE Producer()
+        int32 got = 0
+        IF p->next() THEN {
+            got = $=
+        }
+        r->expectInt("pipe success slot via $=", got, 42)
+        boolean sawFail = FALSE
+        IF p->next() THEN {
+        }
+        ELSE {
+            sawFail = TRUE
+        }
+        r->expectBool("second call fails", sawFail, TRUE)
+    }
+}

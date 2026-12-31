@@ -1,0 +1,78 @@
+// diagnostics / robustness / src/Main.ev — Level 5, the ROBUSTNESS tier.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Answers: do the measured operations grow as their documented `Cost:` lines
+// say, and do the inputs that could run away still finish, ON THIS MACHINE?
+// This level measures cost, not correctness. A green run says nothing about
+// whether the answers are right; the lower levels say that.
+//
+// It runs ALONE, never as part of a lower level: its cases take seconds, and a
+// timing is only honest on a machine that is not also building or running
+// anything else.
+//
+// A growth case is a RATIO: the same operation timed at size n and at 2n, the
+// fastest of three runs at each, and time(2n) / time(n) held under 3.0. Linear
+// growth gives about 2, quadratic about 4. A ratio needs no reference machine,
+// which a bound in milliseconds would. Each case prints both times, so a
+// failure explains itself.
+//
+// The three authoring rules of level 1 hold here too, and run_diagnostics.sh
+// lints them before it builds: no reading emitted C++, assert only observable
+// behaviour, never assert on diagnostic text.
+//
+// THE DRIVER. A case is a method named rob_<clause>_<name> on the clause class
+// of its file (I_J_growth.ev holds RobIJGrowth). Envzn cannot list a class's
+// methods, so every case is called here by name, exactly once, and
+// run_diagnostics.sh fails the run when one is not — or when its clause is not
+// a heading of the constitution.
+//
+// THE FILTER. `robustness <clause>` (run_diagnostics.sh --level 5 --clause I.J)
+// runs only the clause classes inside that clause, or containing it.
+//
+// DEPENDENCIES: evTest. Nothing else.
+
+MODULE robustness
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF DiagnosticsOptions {
+    // TRUE when `outer` is `inner` or a clause that contains it, at a dot:
+    // I.D contains I.D.iv; I.D.i does not.
+    METHOD contains(REFERENCE String outer, REFERENCE String inner) RETURNS boolean {
+        IF inner->equals(outer) THEN { RETURN (TRUE) }
+        String withDot := ("$1.")->format(outer)
+        RETURN (inner->startsWith(withDot))
+    }
+
+    // Does this run include the clause class for `clause`?
+    METHOD runs(REFERENCE DiagnosticsOptions options, REFERENCE String clause) RETURNS boolean {
+        IF options.clause->isEmpty() THEN { RETURN (TRUE) }
+        IF contains(options.clause, clause) THEN { RETURN (TRUE) }
+        RETURN (contains(clause, options.clause))
+    }
+
+    METHOD start(REFERENCE DiagnosticsOptions options) RETURNS STATUS {
+        printline("diagnostics: level 5 (robustness) — measures cost, not correctness")
+        evTest::TestRunner r := CREATE()
+
+        IF runs(options, "I.D.viii") THEN {
+            RobIDConversions convs := CREATE RobIDConversions()
+            convs->rob_I_D_viii_hugeExponentTerminates(r)
+        }
+
+        IF runs(options, "I.J.ii") THEN {
+            RobIJGrowth growth := CREATE RobIJGrowth()
+            growth->rob_I_J_ii_dequeBackIsConstant(r)
+            growth->rob_I_J_ii_keysIsLinear(r)
+            growth->rob_I_J_ii_keyPoolBounded(r)
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("diagnostics level 5 failed"))
+        }
+        printline("robustness ok")
+        RETURN (SUCCESS)
+    }
+}

@@ -1,0 +1,9 @@
+exit: 1
+error [EPM0202] manifest:no-module: no module in that folder
+  at the command line: epm list Netwrking
+  'Netwrking' holds no <name>.json manifest
+  did you mean: Networking?
+
+  Example:    epm build Netwrking
+  Corrected:  epm build Networking
+  See: epm/README.md §Examples

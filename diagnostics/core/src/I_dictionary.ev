@@ -1,0 +1,100 @@
+// diagnostics / core / src/I_dictionary.ev — Dictionary with the default
+// hasher, moved to level 2 by the parent design's §4 (I.J.ii collections,
+// I.J.iii iteration).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreDictionary {
+    INIT() { }
+
+    // I.J.ii — insert and look up; a missing key is a FAILURE, not a default.
+    METHOD core_I_J_ii_dictionaryInsertLookup(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Dictionary insert, lookup and a missing key")
+        Dictionary[String, int32, DefaultHasher[String]] d :=
+            CREATE ChainedHashDictionary[String, int32, DefaultHasher[String]]()
+        $? := d->insert("one", 1)
+        $? := d->insert("two", 2)
+        r->expectInt("size", d->size(), 2)
+        IF d->lookup("two") THEN {
+            int32 got = $=
+            r->expectInt("lookup finds the value", got, 2)
+        }
+        ELSE { r->fail("lookup finds the value", "\"two\" missing") }
+        boolean missing = FALSE
+        IF d->lookup("three") THEN { missing = FALSE }
+        ELSE { missing = TRUE }
+        r->expectBool("a missing key fails the lookup", missing, TRUE)
+        r->expectBool("contains", d->contains("one"), TRUE)
+    }
+
+    // I.J.ii — insert on an existing key replaces; remove takes the entry out.
+    METHOD core_I_J_ii_dictionaryReplaceRemove(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Dictionary replace and remove")
+        Dictionary[String, int32, DefaultHasher[String]] d :=
+            CREATE ChainedHashDictionary[String, int32, DefaultHasher[String]]()
+        $? := d->insert("k", 1)
+        $? := d->insert("k", 9)
+        r->expectInt("a second insert does not add a key", d->size(), 1)
+        IF d->lookup("k") THEN {
+            int32 got = $=
+            r->expectInt("it replaced the value", got, 9)
+        }
+        ELSE { r->fail("it replaced the value", "\"k\" missing") }
+        IF d->remove("k") THEN {
+            int32 got2 = $=[1]
+            r->expectInt("remove hands back the value", got2, 9)
+        }
+        ELSE { r->fail("remove hands back the value", "\"k\" missing") }
+        r->expectBool("and the dictionary is empty", d->isEmpty(), TRUE)
+    }
+
+    // I.J.iii — FOR … IN visits every key once (order unspecified for a hash
+    // dictionary, so the check sums).
+    METHOD core_I_J_iii_dictionaryIteration(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.iii FOR … IN over a Dictionary visits each key once")
+        Dictionary[int32, int32, DefaultHasher[int32]] d :=
+            CREATE ChainedHashDictionary[int32, int32, DefaultHasher[int32]]()
+        FOR (int32 i = 1; i <= 10; i++) {
+            $? := d->insert(i, i * i)
+        }
+        int32 keys = 0
+        int32 keySum = 0
+        int32 copied = 0
+        FOR k IN d {
+            keys = keys + 1
+            keySum = keySum + k
+            int32 kk = k
+            copied = copied + kk
+        }
+        r->expectInt("ten keys visited", keys, 10)
+        // gh #447: a primitive key bound by FOR … IN over a Dictionary is read
+        // as its value — in arithmetic and when copied into a local.
+        r->expectInt("each key read once", keySum, 55)
+        r->expectInt("each key copied once", copied, 55)
+    }
+    // I.K.iv — Dictionary equality is Equatable's equals(): two empty
+    // dictionaries are equal, insertion order does not matter, and one extra
+    // entry makes them unequal.
+    METHOD core_I_K_iv_emptyDictionariesEqual(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iv Dictionary equality: empty, order-free, and exact")
+        Dictionary[String, int32, DefaultHasher[String]] a :=
+            CREATE ChainedHashDictionary[String, int32, DefaultHasher[String]]()
+        Dictionary[String, int32, DefaultHasher[String]] b :=
+            CREATE ChainedHashDictionary[String, int32, DefaultHasher[String]]()
+        r->expectBool("two empty dictionaries are equal", a->equals(b), TRUE)
+        $? := a->insert("one", 1)
+        $? := a->insert("two", 2)
+        $? := a->insert("three", 3)
+        $? := b->insert("three", 3)
+        $? := b->insert("one", 1)
+        $? := b->insert("two", 2)
+        r->expectBool("the same entries in another order are equal", a->equals(b), TRUE)
+        $? := b->insert("four", 4)
+        r->expectBool("one extra entry makes them unequal", a->equals(b), FALSE)
+        r->expectBool("in either direction", b->equals(a), FALSE)
+    }
+}

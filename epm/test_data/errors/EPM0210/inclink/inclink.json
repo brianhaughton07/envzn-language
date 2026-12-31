@@ -1,0 +1,11 @@
+{
+  "name": "inclink",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [],
+  "package": {
+    "include": [
+      "NOTES.md"
+    ]
+  }
+}

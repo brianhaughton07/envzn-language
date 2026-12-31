@@ -1,0 +1,36 @@
+// diagnostics / surface / src/OpaqueMem.ev — a LOAD out-param straight into an `opaque` field (I.I.viii (c.i)).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// posix_memalign(void **memptr, size_t alignment, size_t size) hands its
+// pointer back through an out-param, as sqlite3_open_v2 does its sqlite3*.
+FOREIGN_TYPE BIND (void *) MemPtr
+FOREIGN BIND posix_memalign(LOAD MemPtr memptr, C.size_t alignment, C.size_t size) RETURNS int32
+// `free` is bound in I_D_reserved_cabi.ev over `Block`, and a bind name has one
+// signature per module (E2097), so the 64 bytes are deliberately not freed.
+FOREIGN BIND memset(MemPtr s, int32 c, C.size_t n) RETURNS MemPtr
+
+CLASS OpaqueMem {
+    PRIVATE opaque mem
+
+    INIT() { }
+
+    // The out-param lands in the field with no typed local in between: the
+    // compiler fills a typed temporary and boxes it into `.mem`.
+    MODIFY METHOD allocate(int64 size) RETURNS (int32 rc) {
+        UNSAFE { rc = FOREIGN::posix_memalign(.mem, 16, size) }
+        RETURN (rc)
+    }
+
+    // Read back at the FOREIGN boundary: memset writes all `size` bytes through
+    // the pointer the field carries, so a wrong pointer would fault here.
+    METHOD clear(int64 size) RETURNS (boolean held) {
+        held = .mem->loaded()
+        UNSAFE { MemPtr same := FOREIGN::memset(.mem, 0, size) }
+        RETURN (held)
+    }
+}

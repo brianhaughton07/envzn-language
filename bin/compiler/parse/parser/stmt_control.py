@@ -642,16 +642,27 @@ class StmtControlMixin(_MixinBase):
         When:    _parse_keyword_leading_stmt, on PARALLEL.
         Expects: nothing; the cursor is at PARALLEL.
         Returns: a ParallelStmt, spanned from the keyword.
-        Mutates: self.pos: advanced past the block.
+        Mutates: self.pos: advanced past the block. self._loop_depth: zero for the body,
+                 restored after it, also on an error.
         Fails:   never quietly.
-        Errors:  SyntaxError from expect; parse_block's diagnostics propagate.
+        Errors:  SyntaxError from expect; parse_block's diagnostics propagate, among them
+                 E4004 / E4005 for an unlabelled BREAK / CONTINUE with no loop inside the body.
 
         Legal only inside an enclosing CONCURRENT block, which the analyzer enforces (E4105). The
         body runs as a task on a new OS thread and registers with the innermost CONCURRENT scope
         (flat join model, ENVZN_CONSTITUTION.md I.L.ii).
         """
         tok = self.expect(TK.KEYWORD, "PARALLEL")
-        body = self.parse_block()
+        # The body is a task's own (I.L.ii(d), gh #747): a loop around the PARALLEL
+        # does not enclose it, so an unlabelled BREAK / CONTINUE in it with no loop of
+        # its own has no loop to leave (E4004 / E4005), as in a LAMBDA's block body. A
+        # labelled one crossing it is E4036 (analyze/label_diagnostics).
+        outer_loop_depth = self._loop_depth
+        self._loop_depth = 0
+        try:
+            body = self.parse_block()
+        finally:
+            self._loop_depth = outer_loop_depth
         return self.spanned(ParallelStmt(body), tok)
 
     def parse_for(self) -> "ForStmt | ForInStmt | CStyleForStmt | NdForEachStmt":
@@ -2006,8 +2017,8 @@ class StmtControlMixin(_MixinBase):
                  E4027 / E2103 point at the clause) and the FINALLY body or None.
         Mutates: self.pos: advanced past the statement.
         Fails:   never quietly.
-        Errors:  E4016 through report_error with stop_compilation, so the build fails unless a
-                 `.evrc` answer skips it, for RECOVER of the bare base `Error`. E4017, fatal, for a
+        Errors:  E4016, fatal and so never skipped by a `.evrc` answer, for RECOVER of the bare
+                 base `Error` (the analyzer refuses the other spellings). E4017, fatal, for a
                  TRY with neither RECOVER nor FINALLY. W10013, a warning, for an empty RECOVER body;
                  W10042, a warning, for a RECOVER body that only PANICs the caught type again. E1123
                  through _check_continuation_layout for a cuddled RECOVER / FINALLY (AMB-009).
@@ -2037,15 +2048,26 @@ class StmtControlMixin(_MixinBase):
                 self.advance()  # consume ::
                 error_type_namespace, error_type = error_type, self.expect(TK.IDENT).value
             # 4016: CATCH catches base `Error` — too broad; prefer specific type.
-            # Use report_error (not report_fatal) so a `.evrc` "= A" skip is honored.
-            # Only the bare spelling: a qualified `mod::Error` never matched here.
+            # report_fatal, so NO `.evrc` answer can skip it: a RECOVER of the base Error
+            # would also catch ProgramStop, which only the entry frames may handle
+            # (graceful-exit design, gh #754). Only the bare spelling here; the analyzer
+            # (recovery_diagnostics._check_recover_catch_type) refuses every other spelling
+            # that resolves to the kernel's Error or to ProgramStop.
+            # DEAD-CANDIDATE 2026-12-30 report_error let a `.evrc` "= A" skip it:
+            #     ces._ces.report_error(
+            #         4016,
+            #         self.source_file,
+            #         error_type_tok.line,
+            #         getattr(error_type_tok, "col", 0),
+            #         stop_compilation=True,
+            #         at=error_type_tok,
+            #     )
             if ces._ces and error_type == "Error" and error_type_namespace is None:
-                ces._ces.report_error(
+                ces._ces.report_fatal(
                     4016,
                     self.source_file,
                     error_type_tok.line,
                     getattr(error_type_tok, "col", 0),
-                    stop_compilation=True,
                     at=error_type_tok,
                 )
             bind_name = self.expect(TK.IDENT).value

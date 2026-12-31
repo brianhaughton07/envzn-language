@@ -1,0 +1,36 @@
+// diagnostics / surface / src/OpaqueBox.ev — an `opaque` handed from owner to owner (I.D.v (c)).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// `opaque` is move-only: every ownership transfer is `:=` and moves it, as a
+// class handle moves. Before 2026-10-20 each of these reached clang as a copy of a box whose
+// copy constructor is deleted (E9028). translate/REQUEST_opaque_move.md, item 1.
+CLASS OpaqueBox {
+    PRIVATE opaque held
+
+    // An INIT argument, then `:=` from an owning parameter into a field.
+    INIT(opaque handle) { .held := handle }
+
+    // A plain parameter, then `:=` from it into a field. An `opaque` is bound like
+    // an object: `=` from another `opaque` is E3023, as it is for a class handle.
+    MODIFY METHOD replace(opaque handle) { .held := handle }
+
+    // A local `opaque`, returned: the RETURN moves it out.
+    METHOD fresh(int32 value) RETURNS opaque {
+        opaque made := opaque[int32]->wrap(value)
+        RETURN (made)
+    }
+
+    // The int32 the box holds, read through a clone so the box stays loaded.
+    // A clone of a non-handle payload is still a deep copy.
+    METHOD peek() RETURNS int32 {
+        int32 value = -1
+        opaque copy := .held->clone()
+        IF opaque[int32]->unwrap(copy) THEN { value = $= }
+        RETURN (value)
+    }
+}

@@ -1,0 +1,10 @@
+exit: 1
+error [EPM0512] extern:linked-library-gone: a library the program links to is missing
+  in m0512/build/m0512
+  '<case>/m0512/lib/libgone.dylib'
+
+  Example:    epm externals --verify after brew uninstall pcre2
+  Corrected:
+    1. brew install pcre2
+    2. epm build --force  (link what is installed now)
+  See: docs/specifications-implemented/external-dependencies-design.md §9. The use cases and the method that implements each

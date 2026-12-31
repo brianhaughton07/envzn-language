@@ -1,0 +1,12 @@
+{
+  "name": "B",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [
+    {
+      "name": "A",
+      "version": "^2.0.0",
+      "path": "../A"
+    }
+  ]
+}

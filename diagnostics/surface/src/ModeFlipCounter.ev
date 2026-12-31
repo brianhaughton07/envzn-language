@@ -1,0 +1,30 @@
+// ModeFlipCounter.ev — a type the surf_I_I_vi_modeFlipSmoke case uses, ported from smokes/modeFlipSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// modeFlipSmoke / ModeFlipCounter.ev — class with a method that exercises
+// the L-8 OWNING → HANDLE mode flip on a local.
+//
+// Pattern:
+//   ModeFlipCounter c := CREATE ModeFlipCounter()    // OWNING — c is unique_ptr<ModeFlipCounter>
+//   c->bump()                         // use as owning
+//   c =@ .stored                      // mode flip — c becomes ModeFlipCounter*
+//   c->bump()                         // use as handle
+//
+// Pre-L-8: validator rejected the flip with "was declared owning".
+// Post-L-8: emitter lifts via a renamed identifier (`c__h`) so subsequent
+// reads redirect to a fresh raw pointer; the original unique_ptr drops
+// at scope exit.
+
+MODULE surface
+
+CLASS ModeFlipCounter {
+    INTERNAL int32 n
+
+    INIT() { .n = 0 }
+
+    MODIFY METHOD bump() { .n = .n + 1 }
+    METHOD value() RETURNS int32 { RETURN (.n) }
+}

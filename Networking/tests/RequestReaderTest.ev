@@ -25,6 +25,8 @@ CLASS RequestReaderTest {
         r->beginSection("RequestReader: bodies and delivery")
         testContentLengthBodyIsReadExactly(r)
         testChunkedBodyIsAssembled(r)
+        testChunkExtensionIsIgnored(r)
+        testChunkSizeHexEitherCase(r)
         testOneBytePerFeedParses(r)
         testPipelinedRequestsComeOutInOrder(r)
         r->beginSection("RequestReader: refusals")
@@ -32,6 +34,16 @@ CLASS RequestReaderTest {
         testHttp11WithoutHostIs400(r)
         testContentLengthAboveTheLimitIs413(r)
         testNineKilobytesOfHeadersIs431(r)
+        testZeroThenDifferentContentLengthIs400(r)
+        testRepeatedEqualContentLengthIsAccepted(r)
+        testChunkedWithZeroContentLengthIs400(r)
+        testMalformedChunkSizeIs400(r)
+        testChunkWithoutCrlfIs400(r)
+        testAControlByteInAHeaderIs400(r)
+        testAControlByteInTheRequestLineIs400(r)
+        testATabInAHeaderValueIsAccepted(r)
+        testAUtf8HeaderValueIsAccepted(r)
+        testALoneC1ByteInAHeaderIs400(r)
         r->beginSection("RequestReader: keep-alive and 100-continue")
         testHttp10WithoutKeepAliveDoesNotKeepAlive(r)
         testHttp11KeepsAliveByDefault(r)
@@ -134,6 +146,27 @@ CLASS RequestReaderTest {
         ELSE { r->fail("a chunked body is assembled", $ERR_MESSAGE) }
     }
 
+    METHOD testChunkExtensionIsIgnored(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nabc\r\n0\r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("a chunk extension is ignored", bodyText(req), "abc")
+        }
+        ELSE { r->fail("a chunk extension is ignored", $ERR_MESSAGE) }
+        IF parse("POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\t ;x\r\nabc\r\n0\r\n\r\n") THEN {
+            HttpRequest spaced := $RETURNED
+            r->expectString("whitespace before a chunk extension is allowed", bodyText(spaced), "abc")
+        }
+        ELSE { r->fail("whitespace before a chunk extension is allowed", $ERR_MESSAGE) }
+    }
+
+    METHOD testChunkSizeHexEitherCase(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\nb\r\nabcdefghijk\r\n0\r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("upper- and lower-case hex sizes", bodyText(req), "0123456789abcdefghijk")
+        }
+        ELSE { r->fail("upper- and lower-case hex sizes", $ERR_MESSAGE) }
+    }
+
     METHOD testOneBytePerFeedParses(MUTABLE REFERENCE evTest::TestRunner r) {
         RequestReader rd := CREATE RequestReader(1048576)
         String text = "POST /one HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok"
@@ -180,6 +213,38 @@ CLASS RequestReaderTest {
     // The head alone says the body is too large: refused before it arrives.
     METHOD testContentLengthAboveTheLimitIs413(MUTABLE REFERENCE evTest::TestRunner r) {
         r->expectInt("Content-Length above the limit is 413", errorAfter("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n", 16), 413)
+    }
+
+    // A first Content-Length of 0 still counts: a later, different one is a
+    // second answer to where the request ends (RFC 7230 §3.3.2).
+    METHOD testZeroThenDifferentContentLengthIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("Content-Length 0 then 5 is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\nhello", 1048576), 400)
+    }
+
+    METHOD testRepeatedEqualContentLengthIsAccepted(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok") THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("an identical repeated Content-Length frames the body", bodyText(req), "ok")
+        }
+        ELSE { r->fail("an identical repeated Content-Length is accepted", $ERR_MESSAGE) }
+    }
+
+    // Both framings, even with a zero Content-Length, is refused (RFC 7230 §3.3.3).
+    METHOD testChunkedWithZeroContentLengthIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("chunked with Content-Length 0 is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n", 1048576), 400)
+    }
+
+    // A chunk-size line is 1*HEXDIG, then the line end or a `;` extension.
+    METHOD testMalformedChunkSizeIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("a chunk size of zz is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n\r\n", 1048576), 400)
+        r->expectInt("an empty chunk size is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n\r\nabc\r\n0\r\n\r\n", 1048576), 400)
+        r->expectInt("a chunk size of 3Q is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3Q\r\nabc\r\n0\r\n\r\n", 1048576), 400)
+        r->expectInt("a space then the line end is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3 \r\nabc\r\n0\r\n\r\n", 1048576), 400)
+        r->expectInt("a 17-hex-digit chunk size is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nabc\r\n0\r\n\r\n", 1048576), 400)
+    }
+
+    METHOD testChunkWithoutCrlfIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("chunk data not followed by CR LF is 400", errorAfter("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\r\n0\r\n\r\n", 1048576), 400)
     }
 
     METHOD testNineKilobytesOfHeadersIs431(MUTABLE REFERENCE evTest::TestRunner r) {
@@ -231,5 +296,55 @@ CLASS RequestReaderTest {
         r->expectBool("a head with Expect: 100-continue asks for 100", rd->needsContinue(), TRUE)
         rd->noteContinueSent()
         r->expectBool("and stops asking once it is sent", rd->needsContinue(), FALSE)
+    }
+
+    // The reader rd is left in after piece, fed whole.
+    METHOD readerAfter(REFERENCE ByteBuffer piece) RETURNS RequestReader {
+        RequestReader rd := CREATE RequestReader(1048576)
+        rd->feed(piece)
+        RETURN (rd)
+    }
+
+    // A control byte used to vanish from the header value; now it is refused.
+    METHOD testAControlByteInAHeaderIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := readerAfter(TestBytes.withByte("GET / HTTP/1.1\r\nHost: localhost\r\nX-Thing: a#b\r\n\r\n", 0x01))
+        r->expectInt("a control byte in a header value is 400", rd->errorStatus(), 400)
+        r->expectBool(("naming the header ($1)")->format(rd->errorReason()), rd->errorReason()->contains("X-Thing"), TRUE)
+        RequestReader named := readerAfter(TestBytes.withByte("GET / HTTP/1.1\r\nHost: localhost\r\nX-#Thing: ab\r\n\r\n", 0x7F))
+        r->expectInt("DEL in a header name is 400", named->errorStatus(), 400)
+        RequestReader nul := readerAfter(TestBytes.withByte("GET / HTTP/1.1\r\nHost: local#host\r\n\r\n", 0x00))
+        r->expectInt("a NUL in Host is 400", nul->errorStatus(), 400)
+    }
+
+    METHOD testAControlByteInTheRequestLineIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := readerAfter(TestBytes.withByte("GET /a#b HTTP/1.1\r\nHost: localhost\r\n\r\n", 0x1B))
+        r->expectInt("a control byte in the target is 400", rd->errorStatus(), 400)
+    }
+
+    METHOD testATabInAHeaderValueIsAccepted(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := readerAfter(TestBytes.withByte("GET / HTTP/1.1\r\nHost: localhost\r\nX-Thing: a#b\r\n\r\n", 0x09))
+        r->expectInt("HTAB in a value is no error", rd->errorStatus(), 0)
+        IF rd->takeRequest() THEN {
+            HttpRequest req := $RETURNED
+            r->expectInt("and is kept in the value", req->getHeaderValue("X-Thing")->length(), 3)
+        }
+        ELSE { r->fail("HTAB in a value is accepted", $ERR_MESSAGE) }
+    }
+
+    // Raw UTF-8 in a value is text, not a 400.
+    METHOD testAUtf8HeaderValueIsAccepted(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := CREATE RequestReader(1048576)
+        feedText(rd, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Price: 5 €\r\n\r\n")
+        r->expectInt("a UTF-8 header value is no error", rd->errorStatus(), 0)
+        IF rd->takeRequest() THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("and reads as the text it spells", req->getHeaderValue("X-Price"), "5 €")
+        }
+        ELSE { r->fail("a UTF-8 header value is accepted", $ERR_MESSAGE) }
+    }
+
+    METHOD testALoneC1ByteInAHeaderIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := readerAfter(TestBytes.withByte("GET / HTTP/1.1\r\nHost: localhost\r\nX-Thing: a#b\r\n\r\n", 0x85))
+        r->expectInt("a lone C1 byte in a value is 400", rd->errorStatus(), 400)
     }
 }

@@ -2,6 +2,8 @@
 # Toolchain's package side (P1b step 1b.4): `epm selftest package-toolchain` must report
 # exactly what `evbuild package-config` resolved — Toolchain.ev reads, never decides — and a
 # failed evbuild must stop it with exit 1 and evbuild's reason.
+# `epm selftest toolchain-load`: a second Toolchain.load replaces the first, and an evbuild that
+# prints no JSON object fails the load.
 # Usage: run.sh <epm>   (from epm/)
 #
 # The expectation is computed here from evbuild's own JSON, because the values are this
@@ -42,5 +44,16 @@ printf 'import sys\nprint("evbuild package-config: no package values for testlan
 out="$(EV_EVBUILD="$scratch/evbuild.py" "$epm" selftest package-toolchain 2>&1)"; code=$?
 if [ "$code" -ne 1 ] || ! printf '%s' "$out" | grep -q "no package values for testland"; then
   echo "package-toolchain: a failed evbuild gave exit $code: $out"; exit 1
+fi
+# Toolchain.load twice on one Toolchain: the flags of one load, not of two.
+out="$("$epm" selftest toolchain-load 2>&1)"; code=$?
+if [ "$code" -ne 0 ]; then echo "toolchain-load: a second load changed the flags (exit $code): $out"; exit 1; fi
+
+# An evbuild that exits 0 but prints no JSON object: the load fails (EPM0603), naming the command it ran.
+printf 'print("")\n' > "$scratch/empty.py"
+out="$(EV_EVBUILD="$scratch/empty.py" "$epm" selftest toolchain-load 2>&1)"; code=$?
+if [ "$code" -ne 1 ] || ! printf '%s' "$out" | grep -q '^error \[EPM0603\]' \
+   || ! printf '%s' "$out" | grep -q "^  'python3 .*/empty.py config --json': Json parse error"; then
+  echo "toolchain-load: an empty evbuild gave exit $code: $out"; exit 1
 fi
 echo "package-toolchain: all checks passed"

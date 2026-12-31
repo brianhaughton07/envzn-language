@@ -68,6 +68,20 @@ CLASS Main IMPLEMENTS TaskStarter {
             w = 42
         }
         r->expectInt("write then read cell 0", cellInt(masked, 0), 42)
+        // The index operator updates existing cells only: a write at length()
+        // is refused, so the value count and the mask never disagree.
+        boolean pastEndRefused = FALSE
+        TRY {
+            MUTABLE REFERENCE int64 w =@ masked[masked->length()]
+            w = 7
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            pastEndRefused = TRUE
+        }
+        r->expectBool("write at length() is refused", pastEndRefused, TRUE)
+        r->expectInt("refused write leaves length", masked->length(), 3)
+        r->expectInt("refused write leaves nullCount", masked->nullCount(), 1)
+        r->expectBool("refused write leaves cell 2 present", masked->isNull(2), FALSE)
 
         // ── fillNull → all present, null replaced ─────────────────────────
         r->beginSection("fillNull")
@@ -274,6 +288,149 @@ CLASS Main IMPLEMENTS TaskStarter {
         r->expectInt("fillNull nullCount = 0", rfilled->nullCount(), 0)
         r->expectString("fillNull replaced the null", rfilled->get(1), "z")
         r->expectString("fillNull left present cells", rfilled->get(0), "ax")
+
+        r->beginSection("TextColumn null cell over a non-empty slot")
+        // "ab" , <null over "cd"> , "e" — the null cell's slot holds bytes, but
+        // a null reads as "" with byteLength 0 whatever its slot holds.
+        int64[] soffs
+        soffs[0] = 0
+        soffs[1] = 2
+        soffs[2] = 4
+        soffs[3] = 5
+        binary[] sbytes
+        sbytes[0] = 0x61
+        sbytes[1] = 0x62
+        sbytes[2] = 0x63
+        sbytes[3] = 0x64
+        sbytes[4] = 0x65
+        uint8[] smask5
+        smask5[0] = 5
+        IF mda::TextColumns.adopt(soffs, sbytes, smask5) THEN {
+            mda::TextColumn sc := $RETURNED
+            r->expectBool("slot null isNull(1)", sc->isNull(1), TRUE)
+            r->expectString("slot null get(1) is empty", sc->get(1), "")
+            r->expectInt("slot null byteLength(1) is 0", sc->byteLength(1), 0)
+            r->expectString("present neighbour get(2)", sc->get(2), "e")
+            r->expectInt("present neighbour byteLength(0)", sc->byteLength(0), 2)
+        }
+        ELSE {
+            r->fail("adopt accepts a null over a non-empty slot", $ERR_MESSAGE)
+        }
+
+        r->beginSection("TextColumn gather boundaries")
+        // The last row and the -1 null marker are in range; a row at or past
+        // length() is refused, as get refuses it.
+        int64[] grows
+        grows[0] = 2
+        grows[1] = -1
+        grows[2] = 0
+        mda::TextColumn gath := rc->gather(grows)
+        r->expectInt("gather length", gath->length(), 3)
+        r->expectString("gather last row", gath->get(0), "b")
+        r->expectBool("gather -1 is null", gath->isNull(1), TRUE)
+        r->expectString("gather row 0", gath->get(2), "ax")
+
+        r->beginSection("TextColumns.adopt validates the buffers")
+        // A byte that begins no UTF-8 sequence is refused at adoption, so get()
+        // never meets it.
+        int64[] badOffs
+        badOffs[0] = 0
+        badOffs[1] = 1
+        binary[] badBytes
+        badBytes[0] = 0xFF
+        uint8[] oneMask
+        oneMask[0] = 1
+        IF mda::TextColumns.adopt(badOffs, badBytes, oneMask) THEN {
+            mda::TextColumn badCol := $RETURNED
+            r->fail("adopt refuses 0xFF", "adopt accepted a byte that is not UTF-8")
+        }
+        ELSE {
+            r->pass("adopt refuses 0xFF")
+        }
+
+        // Offsets that descend.
+        int64[] descOffs
+        descOffs[0] = 0
+        descOffs[1] = 2
+        descOffs[2] = 1
+        binary[] abc
+        abc[0] = 0x61
+        abc[1] = 0x62
+        abc[2] = 0x63
+        uint8[] twoMask
+        twoMask[0] = 3
+        IF mda::TextColumns.adopt(descOffs, abc, twoMask) THEN {
+            mda::TextColumn descCol := $RETURNED
+            r->fail("adopt refuses descending offsets", "adopt accepted offsets 0,2,1")
+        }
+        ELSE {
+            r->pass("adopt refuses descending offsets")
+        }
+
+        // A last offset past the end of the bytes.
+        int64[] longOffs
+        longOffs[0] = 0
+        longOffs[1] = 5
+        IF mda::TextColumns.adopt(longOffs, abc, oneMask) THEN {
+            mda::TextColumn longCol := $RETURNED
+            r->fail("adopt refuses an offset past the bytes", "adopt accepted offset 5 over 3 bytes")
+        }
+        ELSE {
+            r->pass("adopt refuses an offset past the bytes")
+        }
+
+        // A two-byte sequence split across two cells: the buffer as a whole is
+        // valid UTF-8, but neither cell is.
+        int64[] splitOffs
+        splitOffs[0] = 0
+        splitOffs[1] = 1
+        splitOffs[2] = 2
+        binary[] eAcute
+        eAcute[0] = 0xC3
+        eAcute[1] = 0xA9
+        IF mda::TextColumns.adopt(splitOffs, eAcute, twoMask) THEN {
+            mda::TextColumn splitCol := $RETURNED
+            r->fail("adopt refuses a sequence split across cells", "adopt accepted C3 | A9")
+        }
+        ELSE {
+            r->pass("adopt refuses a sequence split across cells")
+        }
+
+        // A mask of the wrong length is refused, not an abort.
+        uint8[] noMask
+        IF mda::TextColumns.adopt(descOffs, abc, noMask) THEN {
+            mda::TextColumn maskCol := $RETURNED
+            r->fail("adopt refuses a short mask", "adopt accepted an empty mask for 2 cells")
+        }
+        ELSE {
+            r->pass("adopt refuses a short mask")
+        }
+
+        // Valid multi-byte text is adopted and reads back: "héllo" then U+1F600.
+        int64[] mbOffs
+        mbOffs[0] = 0
+        mbOffs[1] = 6
+        mbOffs[2] = 10
+        binary[] mbBytes
+        mbBytes[0] = 0x68
+        mbBytes[1] = 0xC3
+        mbBytes[2] = 0xA9
+        mbBytes[3] = 0x6C
+        mbBytes[4] = 0x6C
+        mbBytes[5] = 0x6F
+        mbBytes[6] = 0xF0
+        mbBytes[7] = 0x9F
+        mbBytes[8] = 0x98
+        mbBytes[9] = 0x80
+        IF mda::TextColumns.adopt(mbOffs, mbBytes, twoMask) THEN {
+            mda::TextColumn mbCol := $RETURNED
+            r->expectInt("multi-byte adopt length", mbCol->length(), 2)
+            r->expectString("multi-byte get(0)", mbCol->get(0), "héllo")
+            r->expectString("multi-byte get(1)", mbCol->get(1), "😀")
+        }
+        ELSE {
+            r->fail("adopt accepts valid multi-byte text", $ERR_MESSAGE)
+        }
 
         r->beginSection("TextColumn unique + indexOf")
         String[] uvals

@@ -1,0 +1,10 @@
+exit: 2
+error [EPM0107] cli:ambiguous-target: names both a folder and a workspace
+  at the command line: epm build envzn
+  'envzn' is the folder ./envzn and the workspace envzn-workspace.json
+
+  Example:    epm build envzn  (a folder ./envzn is here too)
+  Corrected:
+    1. name the folder as a path: ./envzn
+    2. rename the folder, so the word names only the workspace: mv envzn envzn-src
+  See: docs/specifications-drafted/epm-package-publish-design.md §20.2 Resolving a word

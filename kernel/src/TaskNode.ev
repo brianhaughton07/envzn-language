@@ -1,0 +1,43 @@
+/*
+ TaskNode.ev — the TaskNode class, one cell of the chain of Tasks a TaskScope owns.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// One cell of the chain of Tasks a TaskScope owns until joinAll, owning one Task. The head
+/// sentinel holds none.
+///
+/// A Task is not Cloneable, so the scope keeps its Tasks in a chain of moves rather than an
+/// Array. Each node owns the next; TaskScope unlinks them one at a time.
+INTERNAL CLASS TaskNode {
+
+    // The task, owned; EMPTY in the head sentinel.
+    Task task
+
+    // The next cell, owned; EMPTY at the end.
+    TaskNode next
+
+
+    /// Creates the head sentinel.
+    INIT() {
+        .task = EMPTY
+        .next = EMPTY
+    }
+
+
+    /// Creates a cell that takes ownership of task.
+    INIT(Task task) {
+        .next = EMPTY
+        .task := task
+    }
+
+
+    CLEANUP {
+        // Nothing to do: .next and .task free themselves.
+    }
+}

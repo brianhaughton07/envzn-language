@@ -1,0 +1,9 @@
+exit: 1
+error [EPM0306] deps:name-mismatch: that folder holds a module with another name
+  at the command line: epm add json --path Json
+  'Json' declares itself 'Json'
+  did you mean: Json?
+
+  Example:    epm add json --path ../Json
+  Corrected:  epm add Json --path ../Json
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)

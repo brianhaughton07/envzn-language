@@ -31,6 +31,17 @@ NAMESPACE TestBytes {
         RETURN ("<not UTF-8>")
     }
 
+    // text's UTF-8 bytes with every '#' replaced by value: how a test writes
+    // a control byte that a String cannot hold.
+    METHOD withByte(REFERENCE String text, binary value) RETURNS ByteBuffer {
+        binary[] bytes := bytesOf(text)
+        FOR i = 0 UNTIL bytes.length {
+            IF bytes[i] == 0x23 THEN { bytes[i] = value }
+        }
+        ByteBuffer b := CREATE ByteBuffer(bytes)
+        RETURN (b)
+    }
+
     // n copies of one byte.
     METHOD filled(int64 n, binary value) RETURNS binary[] {
         binary[] bytes := CREATE(n)

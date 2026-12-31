@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0708] package:foreign-homebrew: the program links another machine's Homebrew
+  in bin/hello
+  '/usr/local/opt/openssl@3/lib/libssl.3.dylib' (this machine's prefix is /opt/homebrew)
+
+  Example:    epm package  (links /usr/local/opt/pcre2 on an Apple-silicon Mac)
+  Corrected:  export EV_EXTERNAL_PCRE2_PREFIX=$(brew --prefix)/opt/pcre2 && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)

@@ -34,7 +34,8 @@ class StmtReturnMixin(_MixinBase):
                  spaces. The emitter's current-method state (_cur_slots,
                  _cur_ret_reference, _cur_ret_class_shaped, _cur_ret_narrowed_type) is
                  set by emit_method.
-        Returns: the C++ statement. In a slot-returning method, _emit_slot_return's
+        Returns: the C++ statement. Inside a PARALLEL body (self._task_exit set), a
+                 `goto` to the task's exit, which it marks used. In a slot-returning method, _emit_slot_return's
                  tuple; a bare `return;` with no value; in a REFERENCE-returning method,
                  the referent as lowered. In a class-shaped (`T*`) method: an
                  owning self-field is cloned, never released (a release would steal the
@@ -48,6 +49,12 @@ class StmtReturnMixin(_MixinBase):
         Errors:  none of its own; an error emitting the value propagates.
         """
         pad = " " * indent
+        if self._task_exit is not None:
+            # A RETURN in a PARALLEL body ends the task (I.L.ii(d)); the analyzer refused
+            # any value (E2077). Leave through the task's exit, which clears
+            # `_ev_current_task`, never by the method's return shape.
+            self._task_exit[1] = True
+            return f"{pad}goto {self._task_exit[0]};"
         if self._cur_slots is not None:
             return self._emit_slot_return([s.value] if s.value is not None else [], pad)
         if s.value is None:
@@ -63,25 +70,29 @@ class StmtReturnMixin(_MixinBase):
         # local) are deferred and surface as DIFF). [flagged: above-floor review]
         if self._cur_ret_class_shaped:
             v = s.value
-            if (
-                isinstance(v, ir.IrFieldRead)
-                and isinstance(v.obj, ir.IrSelf)
-                and v.type is not None
-                and not v.type.is_wrapper
-                and v.type.kind in (TypeKind.CLASS, TypeKind.INTERFACE)
-            ):
-                cn = tl.lower_class_name(v.type, self.u)
-                # The field access is emitted through `emit_expr`, NOT
-                # spelled `this->{field}` here. Building it textually bypassed the
-                # `IrFieldRead` lowering and with it BOTH of the things that
-                # lowering does: the `_ev_lazy` wrapper that materialises `""` for
-                # a never-assigned always-present field, and the
-                # field/method-collision rename. `RETURN (.name)` on an
-                # auto-initialised `String` therefore emitted `*this->name` over a
-                # NULL handle — a raw SIGSEGV on the field the constitution
-                # (I.E.e.i) promises is `""`, reachable from the most ordinary
-                # accessor a developer can write.
-                return f"{pad}return ENVZN::_ev_as_lens(make_ev_unique<{cn}>(*{self.emit_expr(v)}).release());"
+            # DEAD-CANDIDATE 2026-12-14 — #710: build_ir now wraps `RETURN (.field)` of an
+            # owned class field in an IrDuplicate (lower_stmt._returns_owned_self_field), so
+            # the copy runs through clone() and this copy-construct arm is unreachable.
+            # Remove after a clean full-suite run.
+            # if (
+            #     isinstance(v, ir.IrFieldRead)
+            #     and isinstance(v.obj, ir.IrSelf)
+            #     and v.type is not None
+            #     and not v.type.is_wrapper
+            #     and v.type.kind in (TypeKind.CLASS, TypeKind.INTERFACE)
+            # ):
+            #     cn = tl.lower_class_name(v.type, self.u)
+            #     # The field access is emitted through `emit_expr`, NOT
+            #     # spelled `this->{field}` here. Building it textually bypassed the
+            #     # `IrFieldRead` lowering and with it BOTH of the things that
+            #     # lowering does: the `_ev_lazy` wrapper that materialises `""` for
+            #     # a never-assigned always-present field, and the
+            #     # field/method-collision rename. `RETURN (.name)` on an
+            #     # auto-initialised `String` therefore emitted `*this->name` over a
+            #     # NULL handle — a raw SIGSEGV on the field the constitution
+            #     # (I.E.e.i) promises is `""`, reachable from the most ordinary
+            #     # accessor a developer can write.
+            #     return f"{pad}return ENVZN::_ev_as_lens(make_ev_unique<{cn}>(*{self.emit_expr(v)}).release());"
             # value-class return (DynamicString/DynamicByteBuffer): the local is a
             # stack VALUE, not an owning handle — heap-allocate from it so the
             # class-shaped `T*` return type is satisfied

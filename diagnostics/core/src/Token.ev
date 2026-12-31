@@ -1,0 +1,15 @@
+// diagnostics / core / src (ported from smokes_archived/pipeBasicV2Smoke) / Token.ev — small owned-class used by Main's pipe-return.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Token {
+    int32 id
+
+    INIT(int32 i) {
+        .id = i
+    }
+}

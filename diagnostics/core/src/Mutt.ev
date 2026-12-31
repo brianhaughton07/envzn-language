@@ -1,0 +1,13 @@
+// diagnostics / core / src/Mutt.ev — ported from smokes_archived/recoveryPlacementSmoke/Mutt.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Mutt IMPLEMENTS Dog {
+    INIT() { }
+
+    METHOD bark() RETURNS int32 { RETURN (2) }
+}

@@ -33,6 +33,108 @@ CLASS Main IMPLEMENTS TaskStarter {
         RETURN (TRUE)
     }
 
+    /// A dialect for the row-width tests: `delim` and `quote`, a header row
+    /// when `header`, and `NA` as the only null sentinel.
+    PRIVATE METHOD dialect(binary delim, binary quote, boolean header) RETURNS Data::CsvOptions {
+        Data::CsvOptions o
+        o.delimiter = delim
+        o.quote = quote
+        o.hasHeader = header
+        o.trimHeaderNames = FALSE
+        o.autoSuffixDuplicateNames = TRUE
+        String[] sentinels
+        sentinels[0] := "NA"
+        o.nullSentinels = sentinels
+        RETURN (o)
+    }
+
+    /// Writes `text` to `path` and reads it back with dialect `o`.
+    PRIVATE METHOD readCsvText(REFERENCE String path, REFERENCE String text, REFERENCE Data::CsvOptions o) RETURNS (Data::DataFrame f | STATUS s) {
+        IF NOT writeFile(path, text) THEN {
+            s = FAILURE("could not write the CSV fixture")
+            RETURN (s)
+        }
+        Data::CsvSource src := CREATE Data::CsvSource(path, o)
+        IF src->read() THEN {
+            f := $RETURNED
+            RETURN (f)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    /// Writes `text` to `path` and reads it back with dialect `o`, column `x`
+    /// declared NUMBER.
+    PRIVATE METHOD readDeclaredNumber(REFERENCE String path, REFERENCE String text, REFERENCE Data::CsvOptions o) RETURNS (Data::DataFrame f | STATUS s) {
+        IF NOT writeFile(path, text) THEN {
+            s = FAILURE("could not write the CSV fixture")
+            RETURN (s)
+        }
+        Data::CsvSource src := CREATE Data::CsvSource(path, o)
+        src->column("x", Data::ColumnType.NUMBER)
+        IF src->read() THEN {
+            f := $RETURNED
+            RETURN (f)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    /// The message a read of `text` with dialect `o` fails with, or "read
+    /// succeeded" when it does not fail.
+    PRIVATE METHOD csvRefusal(REFERENCE String path, REFERENCE String text, REFERENCE Data::CsvOptions o) RETURNS String {
+        IF readCsvText(path, text, o) THEN {
+            Data::DataFrame unexpected := $RETURNED
+            String succeeded := ("read succeeded with $1 rows")->format(unexpected->rowCount())
+            RETURN (succeeded)
+        }
+        ELSE {
+            String msg := $ERR_MESSAGE
+            RETURN (msg)
+        }
+    }
+
+    // HACK(gh #291): a LAMBDA that holds an owned local stages its return in a
+    // temporary and copies it, which DynamicString refuses. The two withColumn
+    // row lambdas therefore delegate here, so each lambda body is one RETURN of
+    // an rvalue. Inline these back into their lambdas when #291 lands.
+
+    /// The row's first and last names joined by one space.
+    PRIVATE METHOD fullName(REFERENCE Data::Row row) RETURNS DynamicString {
+        DynamicString d := CREATE DynamicString(row->text("first"))
+        STATUS s1 = d->append(" ")
+        IF s1 IS FAILURE THEN { }
+        STATUS s2 = d->append(row->text("last"))
+        IF s2 IS FAILURE THEN { }
+        RETURN (d)
+    }
+
+    /// The six-kind row rendered as `name(+|-)2*price@day/stamp/active`.
+    PRIVATE METHOD rowSummary(REFERENCE Data::Row row) RETURNS DynamicString {
+        DynamicString d := CREATE DynamicString(row->text("name"))
+        IF row->bool("active") THEN {
+            $? = d->append("+")
+        }
+        ELSE {
+            $? = d->append("-")
+        }
+        decimal128 p = row->decimal("price")
+        decimal128 doubled = p + p
+        $? = d->append(doubled INTO String)
+        $? = d->append("@")
+        DateTime w := row->dateTime("when")
+        $? = d->append(w.day INTO String)
+        $? = d->append("/")
+        $? = d->append(row->text("stamp"))
+        $? = d->append("/")
+        $? = d->append(row->text("active"))
+        RETURN (d)
+    }
+
     METHOD start() RETURNS STATUS {
         evTest::TestRunner r := CREATE()
 
@@ -189,6 +291,44 @@ CLASS Main IMPLEMENTS TaskStarter {
         }
         ELSE {
             r->fail("sanitize read", "CsvSource->read() returned FAILURE on control byte")
+        }
+
+        // ── CsvSource: a byte that is not UTF-8 at all (0xFF) in a text cell ──
+        // header "c\n", then a row "a" + FF + "b\n". The read must not abort,
+        // and every cell of the text column must read back as a String.
+        r->beginSection("CsvSource malformed UTF-8")
+        binary[] ffRaw
+        ffRaw[ffRaw.length] = 0x63
+        ffRaw[ffRaw.length] = 0x0A
+        ffRaw[ffRaw.length] = 0x61
+        ffRaw[ffRaw.length] = 0xFF
+        ffRaw[ffRaw.length] = 0x62
+        ffRaw[ffRaw.length] = 0x0A
+        String ffPath := "/tmp/envzn_datatest_ff.csv"
+        File ff := CREATE File(ffPath)
+        STATUS fo = ff->openWrite()
+        IF fo IS FAILURE THEN {
+            RETURN (FAILURE("ff: open write"))
+        }
+        IF ff->write(ffRaw) THEN {
+            int64 ffWrote = $RETURNED
+        }
+        ELSE {
+            RETURN (FAILURE("ff: write"))
+        }
+        STATUS fc = ff->close()
+        IF fc IS FAILURE THEN {
+            RETURN (FAILURE("ff: close"))
+        }
+        Data::CsvSource ffSrc := CREATE Data::CsvSource(ffPath)
+        IF ffSrc->read() THEN {
+            Data::DataFrame ffDf := $RETURNED
+            r->expectInt("malformed UTF-8 rowCount", ffDf->rowCount(), 1)
+            REFERENCE Data::TextColumn ffCol =@ ffDf->textColumn("c")
+            r->expectBool("malformed UTF-8 cell reads as text", ffCol->get(0)->length() > 0, TRUE)
+        }
+        ELSE {
+            r->fail("malformed UTF-8 read", $ERR_MESSAGE)
         }
 
         // ── CsvSource: strip a leading UTF-8 BOM (EF BB BF) — issue #145 ──
@@ -371,6 +511,156 @@ CLASS Main IMPLEMENTS TaskStarter {
             r->fail("victim5 read", "CsvSource->read() returned FAILURE")
         }
 
+        // ── #667: groupByUnique must not confuse ("a","b|c") with ("a|b","c") ──
+        r->beginSection("groupByUnique pair keys (#667)")
+        IF readCsvText("/tmp/envzn_datatest_gbu.csv", "k,v\na,b|c\na|b,c\nm,1\nm,2\n", dialect(0x2C, 0x22, TRUE)) THEN {
+            Data::DataFrame gdf := $RETURNED
+            Data::DataFrame gu := gdf->groupByUnique("k", "v")
+            r->expectInt("a and a|b are both single-valued keys", gu->rowCount(), 2)
+            REFERENCE Data::TextColumn gk =@ gu->textColumn("k")
+            r->expectString("first key a", gk->get(0), "a")
+            r->expectString("second key a|b", gk->get(1), "a|b")
+        }
+        ELSE { r->fail("groupByUnique fixture", $ERR_MESSAGE) }
+
+        // ── NaN: refused as a quantile, one fixed place in a sort, skipped by MIN/MAX ──
+        r->beginSection("NaN in a FLOAT column")
+        float64 nanZero = 0.0
+        float64 nanV = nanZero / nanZero
+        String nanValName := "v"
+        String nanTagName := "tag"
+        String nanKeyName := "g"
+
+        float64[] nanA
+        nanA[0] = 3.0
+        nanA[1] = nanV
+        nanA[2] = 1.0
+        nanA[3] = nanV
+        nanA[4] = 2.0
+        boolean[] nanAll5
+        int64[] nanTagA
+        FOR i = 0 UNTIL 5 {
+            nanAll5[nanAll5.length] = TRUE
+            nanTagA[nanTagA.length] = i
+        }
+        Data::NumberColumn nanColA := CREATE Data::NumberColumn(nanValName, nanA, nanAll5)
+        IF nanColA->quantile(nanV) THEN {
+            r->fail("quantile(NaN)", "expected FAILURE")
+        }
+        ELSE {
+            r->pass("quantile(NaN) is FAILURE")
+        }
+        IF nanColA->median() THEN {
+            float64 nanMed = $=
+            r->expectBool("median skips NaN cells (of 1, 2, 3)", nanMed == 2.0, TRUE)
+        }
+        ELSE {
+            r->fail("median with NaN cells", "expected a value")
+        }
+        r->expectBool("minimum skips NaN", nanColA->minimum() == 1.0, TRUE)
+        r->expectBool("maximum skips NaN", nanColA->maximum() == 3.0, TRUE)
+        r->expectBool("sum propagates NaN", Math.isNaN(nanColA->sum()), TRUE)
+        r->expectBool("mean propagates NaN", Math.isNaN(nanColA->mean()), TRUE)
+
+        Data::NumberColumn nanTagColA := CREATE Data::NumberColumn(nanTagName, nanTagA, nanAll5)
+        Data::FrameBuilder nanFbA := CREATE Data::FrameBuilder()
+        nanFbA->addColumn(nanColA)
+        nanFbA->addColumn(nanTagColA)
+        Data::DataFrame nanDfA := nanFbA->build()
+        String[] nanBy
+        nanBy[0] := "v"
+        Data::DataFrame nanSortA := nanDfA->sortBy(nanBy, TRUE)
+        REFERENCE Data::NumberColumn nsaV =@ nanSortA->numberColumn("v")
+        REFERENCE Data::NumberColumn nsaT =@ nanSortA->numberColumn("tag")
+        r->expectBool("NaN sort A [0] is 1", nsaV->float64At(0) == 1.0, TRUE)
+        r->expectBool("NaN sort A [1] is 2", nsaV->float64At(1) == 2.0, TRUE)
+        r->expectBool("NaN sort A [2] is 3", nsaV->float64At(2) == 3.0, TRUE)
+        r->expectBool("NaN sort A [3] is NaN", Math.isNaN(nsaV->float64At(3)), TRUE)
+        r->expectBool("NaN sort A [4] is NaN", Math.isNaN(nsaV->float64At(4)), TRUE)
+        r->expectInt("NaNs tie, keeping source order [3]", nsaT->int64At(3), 1)
+        r->expectInt("NaNs tie, keeping source order [4]", nsaT->int64At(4), 3)
+
+        float64[] nanB
+        nanB[0] = nanV
+        nanB[1] = 2.0
+        nanB[2] = nanV
+        nanB[3] = 3.0
+        nanB[4] = 1.0
+        Data::NumberColumn nanColB := CREATE Data::NumberColumn(nanValName, nanB, nanAll5)
+        Data::FrameBuilder nanFbB := CREATE Data::FrameBuilder()
+        nanFbB->addColumn(nanColB)
+        Data::DataFrame nanDfB := nanFbB->build()
+        Data::DataFrame nanSortB := nanDfB->sortBy(nanBy, TRUE)
+        REFERENCE Data::NumberColumn nsbV =@ nanSortB->numberColumn("v")
+        r->expectBool("NaN sort B [0] is 1", nsbV->float64At(0) == 1.0, TRUE)
+        r->expectBool("NaN sort B [1] is 2", nsbV->float64At(1) == 2.0, TRUE)
+        r->expectBool("NaN sort B [2] is 3", nsbV->float64At(2) == 3.0, TRUE)
+        r->expectBool("NaN sort B [3] is NaN", Math.isNaN(nsbV->float64At(3)), TRUE)
+        r->expectBool("NaN sort B [4] is NaN", Math.isNaN(nsbV->float64At(4)), TRUE)
+
+        // [NaN, null, 2, 1]: NaN after every number, nulls after NaN, both directions
+        float64[] nanC
+        nanC[0] = nanV
+        nanC[1] = 0.0
+        nanC[2] = 2.0
+        nanC[3] = 1.0
+        boolean[] nanCPresent
+        nanCPresent[0] = TRUE
+        nanCPresent[1] = FALSE
+        nanCPresent[2] = TRUE
+        nanCPresent[3] = TRUE
+        Data::NumberColumn nanColC := CREATE Data::NumberColumn(nanValName, nanC, nanCPresent)
+        Data::FrameBuilder nanFbC := CREATE Data::FrameBuilder()
+        nanFbC->addColumn(nanColC)
+        Data::DataFrame nanDfC := nanFbC->build()
+        Data::DataFrame nanSortC := nanDfC->sortBy(nanBy, TRUE)
+        REFERENCE Data::NumberColumn nscV =@ nanSortC->numberColumn("v")
+        r->expectBool("NaN+null ascending [0] is 1", nscV->float64At(0) == 1.0, TRUE)
+        r->expectBool("NaN+null ascending [1] is 2", nscV->float64At(1) == 2.0, TRUE)
+        r->expectBool("NaN+null ascending [2] is NaN", Math.isNaN(nscV->float64At(2)), TRUE)
+        r->expectBool("NaN+null ascending [3] is null", nscV->isNull(3), TRUE)
+        Data::DataFrame nanSortCd := nanDfC->sortBy(nanBy, FALSE)
+        REFERENCE Data::NumberColumn nscdV =@ nanSortCd->numberColumn("v")
+        r->expectBool("NaN+null descending [0] is 2", nscdV->float64At(0) == 2.0, TRUE)
+        r->expectBool("NaN+null descending [1] is 1", nscdV->float64At(1) == 1.0, TRUE)
+        r->expectBool("NaN+null descending [2] is NaN", Math.isNaN(nscdV->float64At(2)), TRUE)
+        r->expectBool("NaN+null descending [3] is null", nscdV->isNull(3), TRUE)
+
+        // groups: g=1 → [NaN, 5, 2]; g=2 → [NaN, NaN]
+        float64[] nanG
+        nanG[0] = nanV
+        nanG[1] = 5.0
+        nanG[2] = 2.0
+        nanG[3] = nanV
+        nanG[4] = nanV
+        int64[] nanKeys
+        nanKeys[0] = 1
+        nanKeys[1] = 1
+        nanKeys[2] = 1
+        nanKeys[3] = 2
+        nanKeys[4] = 2
+        Data::NumberColumn nanColG := CREATE Data::NumberColumn(nanValName, nanG, nanAll5)
+        Data::NumberColumn nanKeyCol := CREATE Data::NumberColumn(nanKeyName, nanKeys, nanAll5)
+        Data::FrameBuilder nanFbG := CREATE Data::FrameBuilder()
+        nanFbG->addColumn(nanKeyCol)
+        nanFbG->addColumn(nanColG)
+        Data::DataFrame nanDfG := nanFbG->build()
+        String[] nanByG
+        nanByG[0] := "g"
+        Data::GroupBy nanGb := nanDfG->groupBy(nanByG)
+        Data::DataFrame nanMin := nanGb->minimum("v")
+        REFERENCE Data::NumberColumn nanMinV =@ nanMin->numberColumn("v")
+        r->expectBool("group MIN of [NaN, 5, 2] is 2", nanMinV->float64At(0) == 2.0, TRUE)
+        r->expectBool("group MIN of an all-NaN group is present", nanMinV->isNull(1), FALSE)
+        r->expectBool("group MIN of an all-NaN group is NaN", Math.isNaN(nanMinV->float64At(1)), TRUE)
+        Data::DataFrame nanMax := nanGb->maximum("v")
+        REFERENCE Data::NumberColumn nanMaxV =@ nanMax->numberColumn("v")
+        r->expectBool("group MAX of [NaN, 5, 2] is 5", nanMaxV->float64At(0) == 5.0, TRUE)
+        r->expectBool("group MAX of an all-NaN group is NaN", Math.isNaN(nanMaxV->float64At(1)), TRUE)
+        Data::DataFrame nanSum := nanGb->sum("v")
+        REFERENCE Data::NumberColumn nanSumV =@ nanSum->numberColumn("v")
+        r->expectBool("group SUM propagates NaN", Math.isNaN(nanSumV->float64At(0)), TRUE)
+
         // ── CsvSource: requireColumns strict schema ──────────────────────
         r->beginSection("CsvSource requireColumns")
         String reqText := "name,age\nalice,30\nbob,25\n"
@@ -409,6 +699,30 @@ CLASS Main IMPLEMENTS TaskStarter {
         ELSE {
             r->fail("require exact", "read FAILED on an exact schema")
         }
+        // #666: with no header the columns are col0, col1, … — the schema is
+        // checked against those names, never against the first data row
+        String nohPath := "/tmp/envzn_datatest_require_nohdr.csv"
+        IF writeFile(nohPath, "alice,30\nbob,25\n") THEN {
+            Data::ColumnSpec[] nohSchema
+            Data::ColumnSpec nh0
+            nh0.name = "col0"
+            nh0.type = Data::ColumnType.TEXT
+            nohSchema[nohSchema.length] = nh0
+            Data::ColumnSpec nh1
+            nh1.name = "col1"
+            nh1.type = Data::ColumnType.NUMBER
+            nohSchema[nohSchema.length] = nh1
+            Data::CsvSource nohSrc := CREATE Data::CsvSource(nohPath, dialect(0x2C, 0x22, FALSE))
+            nohSrc->requireColumns(nohSchema)
+            IF nohSrc->read() THEN {
+                Data::DataFrame nohDf := $RETURNED
+                r->expectInt("headerless schema col0,col1 reads both rows", nohDf->rowCount(), 2)
+            }
+            ELSE {
+                r->fail("headerless requireColumns", $ERR_MESSAGE)
+            }
+        }
+        ELSE { r->fail("headerless fixture", "could not write") }
         // mismatched schema [name, email] -> the read must FAIL (email missing / age extra)
         Data::ColumnSpec[] badSchema
         Data::ColumnSpec bp0
@@ -779,14 +1093,7 @@ CLASS Main IMPLEMENTS TaskStarter {
         IF wcSrc->read() THEN {
             Data::DataFrame wcRaw := $RETURNED
             Data::DataFrame wcFrame := wcRaw->withColumn("full", LAMBDA (row) {
-                DynamicString d := CREATE DynamicString(row->text("first"))
-                STATUS s1 = d->append(" ")
-                IF s1 IS FAILURE THEN { }
-                STATUS s2 = d->append(row->text("last"))
-                IF s2 IS FAILURE THEN { }
-                // HACK(gh #291): see the map lambda above — `RETURN (d)` of an
-                // owned local should move; the emitter copies. Restore when fixed.
-                RETURN (d->clone())
+                RETURN (fullName(row))      // HACK(gh #291): see fullName
             })
             r->expectInt("withColumn appends -> 3 columns", wcFrame->columnCount(), 3)
             r->expectBool("withColumn adds 'full'", wcFrame->hasColumn("full"), TRUE)
@@ -830,10 +1137,38 @@ CLASS Main IMPLEMENTS TaskStarter {
                 fiRows2 = fiRows2 + 1
             }
             r->expectInt("second FOR-IN is a fresh walk", fiRows2, 3)
+            // #661: peek is the row next() would yield, and leaves the held row alone
+            Data::RowIterator pit := fiFrame->iterator()
+            IF pit->peek() THEN {
+                REFERENCE Data::Row p0 =@ $RETURNED
+                r->expectString("peek before next is row 0", p0->text("name"), "Alice")
+            }
+            ELSE { r->fail("peek before next", "FAILURE") }
+            IF pit->next() THEN {
+                REFERENCE Data::Row n0 =@ $RETURNED
+                IF pit->peek() THEN {
+                    REFERENCE Data::Row p1 =@ $RETURNED
+                    r->expectString("peek after next(row 0) is row 1", p1->text("name"), "Bob")
+                }
+                ELSE { r->fail("peek after next", "FAILURE") }
+                r->expectString("the row next() gave is still row 0", n0->text("name"), "Alice")
+            }
+            ELSE { r->fail("next", "FAILURE") }
         }
         ELSE {
             r->fail("forin read", "CsvSource->read() returned FAILURE")
         }
+
+        // ── #668: a timestamp offset must be in range ──────────────────────
+        r->beginSection("Iso8601 offset range (#668)")
+        r->expectInt("+05:30 is a TZ timestamp", Data::Iso8601.zoneClassOf("2024-01-01T00:00:00+05:30"), 4)
+        r->expectInt("+23:59 is the largest accepted", Data::Iso8601.zoneClassOf("2024-01-01T00:00:00+23:59"), 4)
+        r->expectInt("+99:99 is not a timestamp", Data::Iso8601.zoneClassOf("2024-01-01T00:00:00+99:99"), 0)
+        r->expectInt("+24:00 is not a timestamp", Data::Iso8601.zoneClassOf("2024-01-01T00:00:00+24:00"), 0)
+        r->expectInt("-05:60 is not a timestamp", Data::Iso8601.zoneClassOf("2024-01-01T00:00:00-05:60"), 0)
+        r->expectInt("-05:30 is -330 minutes", Data::Iso8601.offsetMinutesOf("2024-01-01T00:00:00-05:30") INTO int64, -330)
+        r->expectInt("a date has no offset", Data::Iso8601.offsetMinutesOf("2024-01-01") INTO int64, 0)
+        r->expectInt("+99:99 has no offset", Data::Iso8601.offsetMinutesOf("2024-01-01T00:00:00+99:99") INTO int64, 0)
 
         // ── D-1: BoolColumn from literal 0/1 + mask ───────────────────────
         r->beginSection("D-1 BoolColumn literal")
@@ -873,6 +1208,26 @@ CLASS Main IMPLEMENTS TaskStarter {
         r->expectInt("filterRows length", kept->length(), 3)
         r->expectInt("filterRows nullCount", kept->nullCount(), 1)
         r->expectBool("filterRows isNull(1)", kept->isNull(1), TRUE)
+        // #662: a keep mask that does not cover the column is refused
+        boolean[] shortKeep
+        shortKeep[0] = TRUE
+        shortKeep[1] = TRUE
+        boolean shortRefused = FALSE
+        TRY {
+            Data::IColumn sk := flags->filterRows(shortKeep)
+            r->expectInt("short mask kept (must not get here)", sk->length(), -1)
+        }
+        RECOVER (IndexOutOfBoundsError e) { shortRefused = TRUE }
+        r->expectBool("bool filterRows refuses a short mask", shortRefused, TRUE)
+        boolean[] longKeep
+        FOR li = 0 UNTIL 6 { longKeep[li] = TRUE }
+        boolean longRefused = FALSE
+        TRY {
+            Data::IColumn lk := flags->filterRows(longKeep)
+            r->expectInt("long mask kept (must not get here)", lk->length(), -1)
+        }
+        RECOVER (IndexOutOfBoundsError e) { longRefused = TRUE }
+        r->expectBool("bool filterRows refuses a long mask", longRefused, TRUE)
         Data::IColumn renamed := flags->withName("renamed")
         r->expectString("withName name", renamed->name(), "renamed")
         r->expectInt("withName length", renamed->length(), 4)
@@ -1057,6 +1412,15 @@ CLASS Main IMPLEMENTS TaskStarter {
         r->expectBool("literal decimal has no source text", prices->hasSourceText(), FALSE)
         decimal128 zero = 0
         Data::DecimalColumn dFilled := prices->fillNull(zero)
+        boolean[] dShort
+        dShort[0] = TRUE
+        boolean dShortRefused = FALSE
+        TRY {
+            Data::IColumn dk := prices->filterRows(dShort)
+            r->expectInt("decimal short mask kept (must not get here)", dk->length(), -1)
+        }
+        RECOVER (IndexOutOfBoundsError e) { dShortRefused = TRUE }
+        r->expectBool("decimal filterRows refuses a short mask (#662)", dShortRefused, TRUE)
         r->expectInt("decimal fillNull nullCount", dFilled->nullCount(), 0)
         decimal128 f3 = dFilled->get(3)
         r->expectString("decimal fillNull get(3)", f3 INTO String, "0")
@@ -1292,6 +1656,58 @@ CLASS Main IMPLEMENTS TaskStarter {
         Data::IColumn tRenamed := tz->withName("renamed")
         r->expectString("temporal withName", tRenamed->name(), "renamed")
 
+        // #662: every IColumn kind refuses a keep mask that does not cover it
+        // (old Text/Number/Temporal rowsFromKeep walked keep.length and
+        // silently dropped the tail; Decimal walked past its end)
+        r->beginSection("filterRows mask length, every column kind (#662)")
+        boolean[] mk1
+        mk1[0] = TRUE
+        String[] mkTextVals
+        mkTextVals[0] := "x"
+        mkTextVals[1] := "y"
+        mkTextVals[2] := "z"
+        mda::TextColumn mkTextStore := CREATE mda::TextColumn(mkTextVals)
+        String mkTextName := "t"
+        Data::TextColumn mkText := CREATE Data::TextColumn(mkTextName, mkTextStore)
+        boolean mkTextRefused = FALSE
+        TRY {
+            Data::IColumn mkt := mkText->filterRows(mk1)
+            r->expectInt("text short mask kept (must not get here)", mkt->length(), -1)
+        }
+        RECOVER (IndexOutOfBoundsError e) { mkTextRefused = TRUE }
+        r->expectBool("text filterRows refuses a short mask (#662)", mkTextRefused, TRUE)
+        int64[] mkNumVals
+        boolean[] mkNumPresent
+        FOR mi = 0 UNTIL 3 {
+            mkNumVals[mkNumVals.length] = mi
+            mkNumPresent[mkNumPresent.length] = TRUE
+        }
+        String mkNumName := "n"
+        Data::NumberColumn mkNum := CREATE Data::NumberColumn(mkNumName, mkNumVals, mkNumPresent)
+        boolean mkNumRefused = FALSE
+        TRY {
+            Data::IColumn mkn := mkNum->filterRows(mk1)
+            r->expectInt("number short mask kept (must not get here)", mkn->length(), -1)
+        }
+        RECOVER (IndexOutOfBoundsError e) { mkNumRefused = TRUE }
+        r->expectBool("number filterRows refuses a short mask (#662)", mkNumRefused, TRUE)
+        boolean mkDateRefused = FALSE
+        TRY {
+            Data::IColumn mkd := dates->filterRows(mk1)
+            r->expectInt("temporal short mask kept (must not get here)", mkd->length(), -1)
+        }
+        RECOVER (IndexOutOfBoundsError e) { mkDateRefused = TRUE }
+        r->expectBool("temporal filterRows refuses a short mask (#662)", mkDateRefused, TRUE)
+        boolean[] mkLong
+        FOR mj = 0 UNTIL 6 { mkLong[mj] = TRUE }
+        boolean mkDecLongRefused = FALSE
+        TRY {
+            Data::IColumn mkdl := prices->filterRows(mkLong)
+            r->expectInt("decimal long mask kept (must not get here)", mkdl->length(), -1)
+        }
+        RECOVER (IndexOutOfBoundsError e) { mkDecLongRefused = TRUE }
+        r->expectBool("decimal filterRows refuses a long mask (#662)", mkDecLongRefused, TRUE)
+
         // ── D-3: frame accessor + derived canonical write ─────────────────
         r->beginSection("D-3 TemporalColumn accessor")
         Data::FrameBuilder tfb := CREATE Data::FrameBuilder()
@@ -1322,7 +1738,7 @@ CLASS Main IMPLEMENTS TaskStarter {
             }
             IF tcBack->readText() THEN {
                 String tcWritten := $RETURNED
-                r->expectString("derived temporal writes ISO-8601", tcWritten, "when\n1970-01-01\n2024-01-01\n\n")
+                r->expectString("derived temporal writes ISO-8601", tcWritten, "when\n1970-01-01\n2024-01-01\n\"\"\n")
             }
             ELSE {
                 r->fail("temporal canon readback", "could not read the written file")
@@ -1456,24 +1872,7 @@ CLASS Main IMPLEMENTS TaskStarter {
             Data::DataFrame r4df := $RETURNED
             r->expectInt("six-kind frame columnCount", r4df->columnCount(), 6)
             Data::DataFrame r4With := r4df->withColumn("summary", LAMBDA (row) {
-                DynamicString d := CREATE DynamicString(row->text("name"))
-                IF row->bool("active") THEN {
-                    $? = d->append("+")
-                }
-                ELSE {
-                    $? = d->append("-")
-                }
-                decimal128 p = row->decimal("price")
-                decimal128 doubled = p + p
-                $? = d->append(doubled INTO String)
-                $? = d->append("@")
-                DateTime w := row->dateTime("when")
-                $? = d->append(w.day INTO String)
-                $? = d->append("/")
-                $? = d->append(row->text("stamp"))
-                $? = d->append("/")
-                $? = d->append(row->text("active"))
-                RETURN (d->clone())     // HACK(gh #291): LAMBDA return copies an owned local
+                RETURN (rowSummary(row))    // HACK(gh #291): see rowSummary
             })
             REFERENCE Data::TextColumn summaryC =@ r4With->textColumn("summary")
             r->expectString("row lambda reads bool/decimal/date/text", summaryC->get(0), "alice+39.98@1/2024-01-01T01:02:03Z/true")
@@ -2387,10 +2786,10 @@ CLASS Main IMPLEMENTS TaskStarter {
         }
 
         // NULLS ARE SKIPPED, and the divisor is PRESENT cells, not length. Same
-        // eight values with two blanks interleaved must give the same answer —
+        // eight values with two nulls interleaved must give the same answer —
         // if the nulls counted, the divisor would be 9 and the mean would move.
         String sdNPath := "/tmp/envzn_datatest_std_null.csv"
-        IF NOT writeFile(sdNPath, "v\n2\n4\n\n4\n4\n5\n5\n\n7\n9\n") THEN {
+        IF NOT writeFile(sdNPath, "v\n2\n4\nNA\n4\n4\n5\n5\nNA\n7\n9\n") THEN {
             RETURN (FAILURE("std: write nulls"))
         }
         Data::CsvSource sdNSrc := CREATE Data::CsvSource(sdNPath)
@@ -2516,10 +2915,16 @@ CLASS Main IMPLEMENTS TaskStarter {
             r->expectInt("whereIn keeps the three loss codes", defaulted->rowCount(), 3)
             String[] noCodes
             r->expectInt("whereIn with no values keeps nothing", lg->whereIn("code", noCodes)->rowCount(), 0)
-            Data::DataFrame renamedFrame := lg->renamed("state", "st")
-            r->expectBool("renamed: new name present", renamedFrame->hasColumn("st"), TRUE)
-            r->expectBool("renamed: old name gone", renamedFrame->hasColumn("state"), FALSE)
-            r->expectInt("renamed: same width", renamedFrame->columnCount(), 7)
+            IF lg->renamed("state", "st") THEN {
+                Data::DataFrame renamedFrame := $RETURNED
+                r->expectBool("renamed: new name present", renamedFrame->hasColumn("st"), TRUE)
+                r->expectBool("renamed: old name gone", renamedFrame->hasColumn("state"), FALSE)
+                r->expectInt("renamed: same width", renamedFrame->columnCount(), 7)
+            }
+            ELSE {
+                String renamedMsg := $ERR_MESSAGE
+                r->fail("renamed to a free name", renamedMsg)
+            }
             Data::DataFrame deduped := lg->dropDuplicates(byLoan)
             r->expectInt("dropDuplicates keeps one row per loan", deduped->rowCount(), 4)
             REFERENCE Data::NumberColumn dedupPeriod =@ deduped->numberColumn("period")
@@ -2597,6 +3002,361 @@ CLASS Main IMPLEMENTS TaskStarter {
         }
         ELSE {
             r->fail("lgd read", "CsvSource could not read the fixture")
+        }
+
+        // ── CsvSource: blank lines, row width and quote placement ─────────
+        // A blank line is not a row. Every other row must have the header's
+        // width, and a quote may only open a field; each refusal names the
+        // physical line, counting line breaks inside quoted fields.
+        r->beginSection("CsvSource row width and quoting")
+        String rwPath := "/tmp/envzn_datatest_rowwidth.csv"
+        Data::CsvOptions comma = dialect(0x2C, 0x22, TRUE)
+        Data::CsvOptions headless = dialect(0x2C, 0x22, FALSE)
+        Data::CsvOptions semi = dialect(0x3B, 0x27, TRUE)
+        IF readCsvText(rwPath, "a,b\n1,2\n\n", comma) THEN {
+            Data::DataFrame rwBlank := $RETURNED
+            r->expectInt("a trailing blank line is not a row", rwBlank->rowCount(), 1)
+            r->expectInt("the row keeps its second cell", rwBlank->numberColumn("b")->int64At(0), 2)
+        }
+        ELSE {
+            String rwBlankMsg := $ERR_MESSAGE
+            r->fail("trailing blank line read", rwBlankMsg)
+        }
+        IF readCsvText(rwPath, "a,b\n\n1,2\n\n\n3,4", comma) THEN {
+            Data::DataFrame rwInner := $RETURNED
+            r->expectInt("blank lines between rows are skipped", rwInner->rowCount(), 2)
+        }
+        ELSE {
+            String rwInnerMsg := $ERR_MESSAGE
+            r->fail("inner blank lines read", rwInnerMsg)
+        }
+        IF readCsvText(rwPath, "a,b\r\n1,2\r\n", comma) THEN {
+            Data::DataFrame rwCrlf := $RETURNED
+            r->expectInt("a final CRLF ends the row, it does not add one", rwCrlf->rowCount(), 1)
+        }
+        ELSE {
+            String rwCrlfMsg := $ERR_MESSAGE
+            r->fail("CRLF read", rwCrlfMsg)
+        }
+        IF readCsvText(rwPath, "a,b\r1,2\r\r", comma) THEN {
+            Data::DataFrame rwCr := $RETURNED
+            r->expectInt("a blank CR line is skipped", rwCr->rowCount(), 1)
+        }
+        ELSE {
+            String rwCrMsg := $ERR_MESSAGE
+            r->fail("CR read", rwCrMsg)
+        }
+        IF readCsvText(rwPath, "a,b\n,\n", comma) THEN {
+            Data::DataFrame rwEmpty := $RETURNED
+            r->expectInt("a delimiter-only line is a row", rwEmpty->rowCount(), 1)
+            r->expectBool("its first cell is null", rwEmpty->textColumn("a")->isNull(0), TRUE)
+            r->expectBool("its second cell is null", rwEmpty->textColumn("b")->isNull(0), TRUE)
+        }
+        ELSE {
+            String rwEmptyMsg := $ERR_MESSAGE
+            r->fail("delimiter-only line read", rwEmptyMsg)
+        }
+        IF readCsvText(rwPath, "a,b\n\"x\ny\",2\n", comma) THEN {
+            Data::DataFrame rwNl := $RETURNED
+            r->expectInt("a quoted line break stays inside its row", rwNl->rowCount(), 1)
+            r->expectString("the quoted cell keeps its line break", rwNl->textColumn("a")->get(0), "x\ny")
+        }
+        ELSE {
+            String rwNlMsg := $ERR_MESSAGE
+            r->fail("quoted line break read", rwNlMsg)
+        }
+        IF readCsvText(rwPath, "a,b\n\"x\"\"y\",\"\"\n", comma) THEN {
+            Data::DataFrame rwDq := $RETURNED
+            r->expectString("a doubled quote is one literal quote", rwDq->textColumn("a")->get(0), "x\"y")
+        }
+        ELSE {
+            String rwDqMsg := $ERR_MESSAGE
+            r->fail("doubled quote read", rwDqMsg)
+        }
+        r->expectString("a short row names its line", csvRefusal(rwPath, "a,b\n1\n2,3\n", comma), "CsvSource: line 2 has 1 field; the header has 2")
+        r->expectString("a long row names its line", csvRefusal(rwPath, "a,b\n1,2,3\n", comma), "CsvSource: line 2 has 3 fields; the header has 2")
+        r->expectString("a short last row with no line end fails", csvRefusal(rwPath, "a,b\n1,2\n3", comma), "CsvSource: line 3 has 1 field; the header has 2")
+        r->expectString("lines count through a quoted line break", csvRefusal(rwPath, "a,b\n\"x\ny\",2\n3\n", comma), "CsvSource: line 4 has 1 field; the header has 2")
+        r->expectString("a whitespace line is a one-field row", csvRefusal(rwPath, "a,b\n1,2\n \n", comma), "CsvSource: line 3 has 1 field; the header has 2")
+        r->expectString("a quote inside an unquoted field fails", csvRefusal(rwPath, "a,b\nab\"c,d\n", comma), "CsvSource: line 2: a quote inside an unquoted field; a quote may only open a field")
+        r->expectString("an unclosed quote fails", csvRefusal(rwPath, "a,b\n\"x,2\n", comma), "CsvSource: line 2: a quoted field is never closed")
+        r->expectString("text after a closing quote fails", csvRefusal(rwPath, "a,b\n\"x\"y,2\n", comma), "CsvSource: line 2: text follows a closing quote; a quoted field ends at a delimiter or a line end")
+        r->expectString("headerless: a short second row fails", csvRefusal(rwPath, "1,2\n3\n", headless), "CsvSource: line 2 has 1 field; the first row has 2")
+        IF readCsvText(rwPath, "a;b\n'x;y';2\n\n", semi) THEN {
+            Data::DataFrame rwSemi := $RETURNED
+            r->expectInt("the dialect's delimiter and quote are honoured", rwSemi->rowCount(), 1)
+            r->expectString("a quoted delimiter stays in its cell", rwSemi->textColumn("a")->get(0), "x;y")
+        }
+        ELSE {
+            String rwSemiMsg := $ERR_MESSAGE
+            r->fail("semicolon dialect read", rwSemiMsg)
+        }
+        r->expectString("the dialect's delimiter sets the width", csvRefusal(rwPath, "a;b\n1;2;3\n", semi), "CsvSource: line 2 has 3 fields; the header has 2")
+        r->expectString("the dialect's quote may only open a field", csvRefusal(rwPath, "a;b\nx'y;2\n", semi), "CsvSource: line 2: a quote inside an unquoted field; a quote may only open a field")
+
+        // ── CsvSink: a one-column frame keeps its null rows ───────────────
+        // An empty field alone on its line would be a blank line, which the
+        // reader skips; the sink writes it as "" so the row survives. Null and
+        // "" both read back as null (an empty field is null).
+        r->beginSection("CsvSink one-column round-trip")
+        String ocInPath := "/tmp/envzn_datatest_onecol_in.csv"
+        String ocOutPath := "/tmp/envzn_datatest_onecol_out.csv"
+        IF readCsvText(ocInPath, "v\nx\nNA\ny\n", comma) THEN {
+            Data::DataFrame ocFrame := $RETURNED
+            Data::CsvSink ocSink := CREATE Data::CsvSink(ocOutPath)
+            r->expectStatusSuccess("one-column frame writes", ocSink->write(ocFrame))
+            Data::CsvSource ocBack := CREATE Data::CsvSource(ocOutPath)
+            IF ocBack->read() THEN {
+                Data::DataFrame ocRead := $RETURNED
+                r->expectInt("the null row survives the round-trip", ocRead->rowCount(), 3)
+                r->expectBool("and reads back null", ocRead->textColumn("v")->isNull(1), TRUE)
+                r->expectString("the row after it is not shifted", ocRead->textColumn("v")->get(2), "y")
+            }
+            ELSE {
+                String ocBackMsg := $ERR_MESSAGE
+                r->fail("one-column read back", ocBackMsg)
+            }
+        }
+        ELSE {
+            String ocMsg := $ERR_MESSAGE
+            r->fail("one-column read", ocMsg)
+        }
+        IF readCsvText(ocInPath, "\"\"\na\n", comma) THEN {
+            Data::DataFrame ocNameless := $RETURNED
+            Data::CsvSink ocNamelessSink := CREATE Data::CsvSink(ocOutPath)
+            r->expectStatusSuccess("an empty-named column writes", ocNamelessSink->write(ocNameless))
+            Data::CsvSource ocNamelessBack := CREATE Data::CsvSource(ocOutPath)
+            IF ocNamelessBack->read() THEN {
+                Data::DataFrame ocNamelessRead := $RETURNED
+                r->expectInt("an empty header name stays the header", ocNamelessRead->rowCount(), 1)
+            }
+            ELSE {
+                String ocNamelessBackMsg := $ERR_MESSAGE
+                r->fail("empty-named read back", ocNamelessBackMsg)
+            }
+        }
+        ELSE {
+            String ocNamelessMsg := $ERR_MESSAGE
+            r->fail("empty-named read", ocNamelessMsg)
+        }
+
+        // ── CsvSource: a declared NUMBER column is a contract ─────────────
+        // Every present cell must parse as a number, or the read fails naming
+        // the column and the cell. The backing is INTEGER while every present
+        // cell is an int64, FLOAT once any is fractional or past int64.
+        r->beginSection("CsvSource declared NUMBER")
+        String dnPath := "/tmp/envzn_datatest_declared_number.csv"
+        IF readDeclaredNumber(dnPath, "x\n1.5\nabc\n", comma) THEN {
+            Data::DataFrame dnBad := $RETURNED
+            r->fail("declared NUMBER over a non-number cell fails the read", ("read succeeded with $1 rows")->format(dnBad->rowCount()))
+        }
+        ELSE {
+            String dnBadMsg := $ERR_MESSAGE
+            r->expectBool("declared NUMBER failure names the column", dnBadMsg->contains("\"x\""), TRUE)
+            r->expectBool("declared NUMBER failure names the cell", dnBadMsg->contains("abc"), TRUE)
+            r->expectBool("declared NUMBER failure names the row", dnBadMsg->contains("row 2"), TRUE)
+        }
+        IF readDeclaredNumber(dnPath, "x\n1\n2\n3\n", comma) THEN {
+            Data::DataFrame dnInt := $RETURNED
+            REFERENCE Data::NumberColumn dnIntC =@ dnInt->numberColumn("x")
+            r->expectBool("declared NUMBER over whole cells is INTEGER", dnIntC->kind() == NumberKind.INTEGER, TRUE)
+            r->expectInt("declared NUMBER INTEGER[0]", dnIntC->int64At(0), 1)
+            r->expectInt("declared NUMBER INTEGER[2]", dnIntC->int64At(2), 3)
+        }
+        ELSE {
+            String dnIntMsg := $ERR_MESSAGE
+            r->fail("declared NUMBER integer read", dnIntMsg)
+        }
+        IF readDeclaredNumber(dnPath, "x\n1\n2.5\n", comma) THEN {
+            Data::DataFrame dnFloat := $RETURNED
+            REFERENCE Data::NumberColumn dnFloatC =@ dnFloat->numberColumn("x")
+            r->expectBool("declared NUMBER with a fraction is FLOAT", dnFloatC->kind() == NumberKind.FLOAT, TRUE)
+            r->expectFloat("declared NUMBER FLOAT[0]", dnFloatC->float64At(0), 1.0, 0.0)
+            r->expectFloat("declared NUMBER FLOAT[1]", dnFloatC->float64At(1), 2.5, 0.0)
+        }
+        ELSE {
+            String dnFloatMsg := $ERR_MESSAGE
+            r->fail("declared NUMBER float read", dnFloatMsg)
+        }
+        IF readDeclaredNumber(dnPath, "x\n1\nNA\n3\n", comma) THEN {
+            Data::DataFrame dnNull := $RETURNED
+            REFERENCE Data::NumberColumn dnNullC =@ dnNull->numberColumn("x")
+            r->expectBool("declared NUMBER with a null is INTEGER", dnNullC->kind() == NumberKind.INTEGER, TRUE)
+            r->expectBool("the sentinel cell is null", dnNullC->isNull(1), TRUE)
+            r->expectInt("the cell after the null", dnNullC->int64At(2), 3)
+        }
+        ELSE {
+            String dnNullMsg := $ERR_MESSAGE
+            r->fail("declared NUMBER null read", dnNullMsg)
+        }
+        IF readDeclaredNumber(dnPath, "x\n1\n99999999999999999999\n", comma) THEN {
+            Data::DataFrame dnBig := $RETURNED
+            REFERENCE Data::NumberColumn dnBigC =@ dnBig->numberColumn("x")
+            r->expectBool("declared NUMBER past int64 is FLOAT", dnBigC->kind() == NumberKind.FLOAT, TRUE)
+            r->expectFloat("declared NUMBER past int64 value", dnBigC->float64At(1), 1.0e20, 1.0e5)
+        }
+        ELSE {
+            String dnBigMsg := $ERR_MESSAGE
+            r->fail("declared NUMBER overflow read", dnBigMsg)
+        }
+
+        // ── unique column names: CSV headers, renamed, join, FrameBuilder, CsvSink ──
+        r->beginSection("unique column names")
+        String unPath := "/tmp/envzn_datatest_unique.csv"
+        Data::CsvOptions unOpts := dialect(0x2C, 0x22, TRUE)
+        IF readCsvText(unPath, "a,a\n1,2\n", unOpts) THEN {
+            Data::DataFrame unDup := $RETURNED
+            String[] unNames := unDup->columnNames()
+            r->expectInt("a repeated header still gives two columns", unNames.length, 2)
+            r->expectString("the first keeps its name", unNames[0], "a")
+            r->expectString("the second gains _2", unNames[1], "a_2")
+            REFERENCE Data::NumberColumn unSecond =@ unDup->numberColumn("a_2")
+            r->expectInt("a_2 holds the second column's cells", unSecond->int64At(0), 2)
+        }
+        ELSE {
+            String unDupMsg := $ERR_MESSAGE
+            r->fail("duplicate header read", unDupMsg)
+        }
+        IF readCsvText(unPath, "a,a_2,a,a\n1,2,3,4\n", unOpts) THEN {
+            Data::DataFrame unSkip := $RETURNED
+            String[] skipNames := unSkip->columnNames()
+            r->expectString("a suffix skips a real header", skipNames[2], "a_3")
+            r->expectString("the next suffix follows", skipNames[3], "a_4")
+            r->expectString("the real a_2 keeps its name", skipNames[1], "a_2")
+        }
+        ELSE {
+            String unSkipMsg := $ERR_MESSAGE
+            r->fail("suffix-skip read", unSkipMsg)
+        }
+        Data::CsvOptions strictNames := dialect(0x2C, 0x22, TRUE)
+        strictNames.autoSuffixDuplicateNames = FALSE
+        r->expectString("autoSuffix off refuses a repeated header", csvRefusal(unPath, "x,a,a\n0,1,2\n", strictNames), "CsvSource: duplicate header \"a\" in columns 2 and 3")
+        Data::CsvOptions trimNames := dialect(0x2C, 0x22, TRUE)
+        trimNames.trimHeaderNames = TRUE
+        IF readCsvText(unPath, " a ,b\n1,2\n", trimNames) THEN {
+            Data::DataFrame unTrim := $RETURNED
+            r->expectBool("trimHeaderNames trims a header", unTrim->hasColumn("a"), TRUE)
+        }
+        ELSE {
+            String unTrimMsg := $ERR_MESSAGE
+            r->fail("trimmed header read", unTrimMsg)
+        }
+        IF readCsvText(unPath, " a ,b\n1,2\n", unOpts) THEN {
+            Data::DataFrame unKeep := $RETURNED
+            r->expectBool("without trimHeaderNames the spaces stay", unKeep->hasColumn(" a "), TRUE)
+        }
+        ELSE {
+            String unKeepMsg := $ERR_MESSAGE
+            r->fail("untrimmed header read", unKeepMsg)
+        }
+
+        IF readCsvText(unPath, "k,x,y\n1,2,3\n", unOpts) THEN {
+            Data::DataFrame unFrame := $RETURNED
+            IF unFrame->renamed("x", "y") THEN {
+                Data::DataFrame unClash := $RETURNED
+                r->fail("renamed onto a taken name", ("it succeeded with $1 columns")->format(unClash->columnCount()))
+            }
+            ELSE {
+                String clashMsg := $ERR_MESSAGE
+                r->expectString("renamed onto a taken name is a FAILURE", clashMsg, "renamed: a column named \"y\" already exists")
+            }
+            IF unFrame->renamed("x", "x") THEN {
+                Data::DataFrame unSame := $RETURNED
+                r->expectInt("renamed to its own name is allowed", unSame->columnCount(), 3)
+            }
+            ELSE {
+                String sameMsg := $ERR_MESSAGE
+                r->fail("renamed to its own name", sameMsg)
+            }
+        }
+        ELSE {
+            String unFrameMsg := $ERR_MESSAGE
+            r->fail("rename fixture read", unFrameMsg)
+        }
+
+        IF readCsvText(unPath, "k,x,x_right\n1,10,11\n", unOpts) THEN {
+            Data::DataFrame jnLeft := $RETURNED
+            IF readCsvText("/tmp/envzn_datatest_unique_r.csv", "k,x,x_right\n1,20,21\n", unOpts) THEN {
+                Data::DataFrame jnRight := $RETURNED
+                String[] onK
+                onK[0] := "k"
+                Data::DataFrame joined := jnLeft->join(jnRight, onK, Data::JoinKind.INNER)
+                String[] jn := joined->columnNames()
+                r->expectInt("join keeps every column", jn.length, 5)
+                r->expectString("right x, with x_right taken, becomes x_right2", jn[3], "x_right2")
+                r->expectString("right x_right becomes x_right_right", jn[4], "x_right_right")
+                REFERENCE Data::NumberColumn jnX =@ joined->numberColumn("x_right2")
+                r->expectInt("x_right2 holds right x", jnX->int64At(0), 20)
+            }
+            ELSE {
+                String jnRightMsg := $ERR_MESSAGE
+                r->fail("join right read", jnRightMsg)
+            }
+        }
+        ELSE {
+            String jnLeftMsg := $ERR_MESSAGE
+            r->fail("join left read", jnLeftMsg)
+        }
+
+        String[] fbVals1
+        fbVals1[0] := "p"
+        mda::TextColumn fbStore1 := CREATE mda::TextColumn(fbVals1)
+        String fbName := "dup"
+        Data::TextColumn fbCol1 := CREATE Data::TextColumn(fbName, fbStore1)
+        String[] fbVals2
+        fbVals2[0] := "q"
+        mda::TextColumn fbStore2 := CREATE mda::TextColumn(fbVals2)
+        Data::TextColumn fbCol2 := CREATE Data::TextColumn(fbName, fbStore2)
+        Data::FrameBuilder dupFb := CREATE Data::FrameBuilder()
+        STATUS fbFirst = dupFb->addColumn(fbCol1)
+        r->expectStatusSuccess("FrameBuilder takes a new name", fbFirst)
+        STATUS fbSecond = dupFb->addColumn(fbCol2)
+        r->expectStatusFailure("FrameBuilder refuses a repeated name", fbSecond)
+        Data::DataFrame fbFrame := dupFb->build()
+        r->expectInt("the refused column is not in the frame", fbFrame->columnCount(), 1)
+
+        String sinkPath := "/tmp/envzn_datatest_unique_out.csv"
+        IF readCsvText(unPath, "a,a\n1,2\n", unOpts) THEN {
+            Data::DataFrame sinkFrame := $RETURNED
+            Data::CsvSink uniqueSink := CREATE Data::CsvSink(sinkPath)
+            STATUS usw = uniqueSink->write(sinkFrame)
+            r->expectStatusSuccess("CsvSink writes a suffixed frame", usw)
+            File sinkBack := CREATE File(sinkPath)
+            STATUS sbo = sinkBack->openRead()
+            r->expectStatusSuccess("the written file opens", sbo)
+            IF sinkBack->readText() THEN {
+                String sinkText := $RETURNED
+                r->expectString("CsvSink writes every column by position", sinkText, "a,a_2\n1,2\n")
+            }
+            ELSE {
+                r->fail("unique sink readback", "could not read the written file")
+            }
+        }
+        ELSE {
+            String sinkMsg := $ERR_MESSAGE
+            r->fail("unique sink read", sinkMsg)
+        }
+
+        IF readCsvText(unPath, "A,a\n1,2\n", unOpts) THEN {
+            Data::DataFrame twinRaw := $RETURNED
+            Data::DataFrame twins := twinRaw->normalizeHeaders()
+            Data::CsvSink twinSink := CREATE Data::CsvSink(sinkPath)
+            STATUS tsw = twinSink->write(twins)
+            r->expectStatusSuccess("CsvSink writes two columns of one name", tsw)
+            File twinBack := CREATE File(sinkPath)
+            STATUS tbo = twinBack->openRead()
+            r->expectStatusSuccess("the twin file opens", tbo)
+            IF twinBack->readText() THEN {
+                String twinText := $RETURNED
+                r->expectString("CsvSink writes each same-named column's own cells", twinText, "a,a\n1,2\n")
+            }
+            ELSE {
+                r->fail("twin sink readback", "could not read the written file")
+            }
+        }
+        ELSE {
+            String twinMsg := $ERR_MESSAGE
+            r->fail("twin sink read", twinMsg)
         }
 
         r->summary()

@@ -1,24 +1,30 @@
-// SecureServer.ev
+// SecureServer.ev — the abstract Server over TLS.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// A Server over TLS (design §5.1). It fills no protocol, so it stays
-// abstract. The transport is built inside SUPER(CREATE …): passing an owning
-// parameter on through SUPER(p) is gh #519.
-//
-// newProtocol is redeclared, though inherited: an ABSTRACT CLASS must itself
-// declare an ABSTRACT METHOD (E6073), and an inherited one does not count.
-//
-// Nothing in the module extends it yet: SecureHttpServer and
-// SecureWebSocketServer extend Server directly until gh #519 is fixed.
+/// A Server over TLS. It fills no protocol, so it stays abstract. The
+/// transport is built inside SUPER(CREATE …), because passing an owning
+/// parameter on through SUPER(p) copies the handle, which does not compile.
+///
+/// newProtocol is redeclared, though inherited: an ABSTRACT CLASS must itself
+/// declare an ABSTRACT METHOD (E6073), and an inherited one does not count.
+///
+/// Nothing in the module extends it yet: SecureHttpServer and
+/// SecureWebSocketServer extend Server directly, for the same reason — a
+/// subclass would have to pass its owning TlsContext on to this INIT.
 ABSTRACT CLASS SecureServer EXTENDS Server {
+    /// Creates a server whose transport is TLS over the server-role context tls.
+    ///
+    /// Fails:   never; nothing listens until run.
     INIT(TlsContext tls) { SUPER(CREATE TlsTransport(tls)) }
 
-    // Server's slot, left for the subclass: a fresh Protocol per connection,
-    // built on the accept thread.
+    /// Server's slot, left for the subclass: a fresh Protocol per connection.
+    ///
+    /// Built on the accept thread.
+    ///
+    /// Fails:   never by contract.
     PROTECTED ABSTRACT METHOD newProtocol() RETURNS Protocol
 }

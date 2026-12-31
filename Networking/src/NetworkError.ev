@@ -1,12 +1,16 @@
-// NetworkError.ev
+// NetworkError.ev — the Error class for networking failures.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
+/// An Error for networking failures. The module itself reports failures as a
+/// returned STATUS and raises none of these.
 CLASS NetworkError EXTENDS Error {
+    /// Creates the error with message msg.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String msg) {
         SUPER(msg)
     }

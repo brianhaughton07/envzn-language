@@ -1,38 +1,49 @@
-// Server.ev
+// Server.ev — the abstract server: listen, accept, hand off, stop.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The abstract server (design §5): listen, accept, hand off, stop. It is
-// handed a Transport (how bytes travel) and asks its subclass for a fresh
-// Protocol (what they mean) for every connection. run(control) blocks until
-// control->requestStop() from any thread: it closes the listener, drains the
-// connections in flight, and calls onStop.
-//
-// Why control is a run parameter, not a field: a job that borrows a server
-// field counts as borrowing the server, and then no MODIFY hook may run while
-// the pool holds jobs (E6087, F11). Why hooks run only on the accept thread:
-// a hook on a worker would need the server shared across threads.
-//
-// Capacity is the server's own rule, not the pool's: a connection is in
-// flight from admission until its job closes it, and once workers +
-// queueCapacity are in flight the next is turned away (onRejected). The
-// kernel's WorkerPool has no reject policy, so the check happens here.
+/// The abstract server: listen, accept, hand off, stop. It is handed a
+/// Transport (how bytes travel) and asks its subclass for a fresh Protocol
+/// (what they mean) for every connection. run(control) blocks until
+/// control->requestStop() from any thread: it closes the listener, drains the
+/// connections in flight, and calls onStop.
+///
+/// Why control is a run parameter, not a field: a job that borrows a server
+/// field counts as borrowing the server, and then no MODIFY hook may run while
+/// the pool holds jobs (E6087). Why hooks run only on the accept thread: a
+/// hook on a worker would need the server shared across threads.
+///
+/// Capacity is the server's own rule, not the pool's: a connection is in
+/// flight from admission until its job closes it, and once workers +
+/// queueCapacity are in flight the next is turned away (onRejected). The
+/// kernel's WorkerPool has no reject policy, so the check happens here.
 ABSTRACT CLASS Server {
+    // How bytes travel: turns each accepted socket into a Connection.
     PRIVATE Transport transport
+    // The address to listen on.
     PRIVATE String host
+    // The port to listen on; 0 lets the kernel choose.
     PRIVATE int32 port
+    // The worker pool's thread count.
     PRIVATE int32 workers
+    // How many admitted connections may wait for a worker.
     PRIVATE int32 queueCapacity
+    // The limit on each send and receive of an accepted connection; 0 = none.
     PRIVATE int32 ioMillis
+    // How long each accept waits before the loop checks for a stop.
     PRIVATE int32 acceptPollMillis
 
-    // Subclasses build the transport inside the call — SUPER(CREATE
-    // TlsTransport(tls)) — because passing an owning parameter on through
-    // SUPER(p) copies the handle (gh #519; design F9).
+    /// Creates a server over transport.
+    ///
+    /// The defaults are 127.0.0.1, port 0, 8 workers, a queue of 256, a 30 s
+    /// I/O timeout and a 100 ms accept poll. Subclasses build the transport inside the call — SUPER(CREATE
+    /// TlsTransport(tls)) — because passing an owning parameter on through
+    /// SUPER(p) copies the handle, which does not compile.
+    ///
+    /// Fails:   never; nothing listens until run.
     INIT(Transport transport) {
         .transport := transport
         .host = "127.0.0.1"
@@ -43,35 +54,56 @@ ABSTRACT CLASS Server {
         .acceptPollMillis = 100
     }
 
-    // Configuration, before run, in the module's setter style (as
-    // HttpClient.setTimeouts). The address and port to listen on; default
-    // "127.0.0.1" and 0, which lets the kernel choose — onStart and
-    // control->port() report the real one.
+    /// Sets the address and port to listen on.
+    ///
+    /// The module's setter style (as HttpClient.setTimeouts). Default
+    /// "127.0.0.1" and 0, which lets the kernel choose — onStart and
+    /// control->port() report the real one.
+    ///
+    /// Expects: called before run.
+    /// Fails:   never.
     MODIFY METHOD listenOn(REFERENCE String host, int32 port) {
         .host := DUPLICATE host
         .port = port
     }
 
-    // Before run: pool threads, and how many more admitted connections may
-    // wait for one; default 8 and 256. Their sum is the in-flight capacity.
+    /// Sets the pool threads, and how many more admitted connections may wait
+    /// for one.
+    ///
+    /// Default 8 and 256. Their sum is the in-flight capacity. The values are
+    /// not checked.
+    ///
+    /// Expects: called before run.
+    /// Fails:   never.
     MODIFY METHOD setWorkers(int32 workers, int32 queueCapacity) {
         .workers = workers
         .queueCapacity = queueCapacity
     }
 
-    // ioMillis bounds every send and receive on an accepted connection;
-    // acceptPollMillis is how long a stop request can wait to be seen.
-    // Default 30 000 and 100; an ioMillis of 0 leaves the descriptor unbounded.
+    /// Sets the timeouts, in milliseconds.
+    ///
+    /// ioMillis bounds every send and receive on an accepted connection;
+    /// acceptPollMillis is how long a stop
+    /// request can wait to be seen. Default 30 000 and 100; an ioMillis of 0
+    /// leaves the descriptor unbounded.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setTimeouts(int32 ioMillis, int32 acceptPollMillis) {
         .ioMillis = ioMillis
         .acceptPollMillis = acceptPollMillis
     }
 
-    // The loop, on the calling thread, which becomes the accept thread.
-    // Blocks until control->requestStop() from any thread (a SignalWatcher
-    // included), then closes the listener, drains, calls onStop and returns
-    // SUCCESS. FAILURE("cannot listen (<why>)") or onStart's FAILURE end it
-    // before any accept. Call it once per Server.
+    /// Runs the server on the calling thread, which becomes the accept thread.
+    ///
+    /// Blocks until control->requestStop() from any thread (a SignalWatcher
+    /// included), then closes the listener, drains, calls onStop and returns
+    /// SUCCESS. An accept failure other than a poll timeout goes to
+    /// onAcceptFailure and the loop pauses one poll.
+    ///
+    /// Expects: it is called once per Server.
+    /// Fails:   STATUS FAILURE("cannot listen (<why>)") when the listener
+    ///          cannot open; onStart's FAILURE, after closing the listener.
+    ///          Both end it before any accept.
     MODIFY METHOD run(MUTABLE REFERENCE ServerControl control) RETURNS STATUS {
         ListenSocket listener := CREATE ListenSocket(.host, .port, 128)
         IF listener->open() THEN { }
@@ -96,9 +128,15 @@ ABSTRACT CLASS Server {
                         // that ends inside this call (E3048).
                         Connection connection := $RETURNED
                         Protocol protocol := newProtocol()
+                        // Counted before the submit: a worker can run the job
+                        // and count it out before submit returns. A refused job
+                        // is dropped inside submit, closing its descriptor.
                         control->connectionAdmitted()
                         STATUS handed = pool->submit(CREATE ConnectionJob(connection, protocol, control))
-                        IF handed IS FAILURE THEN { onAcceptFailure("the worker pool refused a connection") }
+                        IF handed IS FAILURE THEN {
+                            control->connectionWithdrawn()
+                            onAcceptFailure("the worker pool refused a connection")
+                        }
                     }
                 }
                 ELSE {
@@ -121,9 +159,16 @@ ABSTRACT CLASS Server {
         RETURN (SUCCESS)
     }
 
-    // admit → capacity → prepare: the accepted socket as a Connection ready
-    // for a job, or a FAILURE when it is turned away. A refused socket is
-    // dropped here, and its CLEANUP closes it; it is never counted as opened.
+    /// The accepted socket as a Connection ready for a job: admit → capacity
+    /// → prepare.
+    ///
+    /// The I/O timeouts are set on it (a refusal is ignored). A refused
+    /// socket is dropped here, and its CLEANUP closes it; it is never
+    /// counted as opened.
+    ///
+    /// Fails:   STATUS FAILURE("not admitted") when admit says FALSE; STATUS
+    ///          FAILURE("the server is full") at capacity, after counting the
+    ///          rejection and calling onRejected.
     PRIVATE MODIFY METHOD handOff(Socket accepted, REFERENCE ServerControl control) RETURNS (Connection c | STATUS s) {
         Endpoint peer := accepted->peer()
         IF NOT admit(peer) THEN {
@@ -143,24 +188,51 @@ ABSTRACT CLASS Server {
         RETURN (c)
     }
 
-    // The one unfilled slot: a fresh protocol for each connection, built on the accept thread.
+    /// The one unfilled slot: a fresh protocol for each connection.
+    ///
+    /// Built on the accept thread.
+    ///
+    /// Fails:   never by contract.
     PROTECTED ABSTRACT METHOD newProtocol() RETURNS Protocol
 
     // The hooks — accept thread only; ServerHooks says when each is called.
-    // Once bound, before the first accept; a FAILURE ends run. Default SUCCESS.
+
+    /// Called once bound, before the first accept.
+    ///
+    /// Default SUCCESS.
+    ///
+    /// Fails:   STATUS FAILURE, in an override, ends run.
     PROTECTED MODIFY METHOD onStart(int32 boundPort) RETURNS STATUS {
         RETURN (SUCCESS)
     }
 
-    // Every accepted socket, before the capacity check; FALSE drops it
-    // uncounted. Default: admit everyone.
+    /// Called for every accepted socket, before the capacity check.
+    ///
+    /// FALSE drops it uncounted. Default: admit everyone.
+    ///
+    /// Fails:   never.
     PROTECTED METHOD admit(REFERENCE Endpoint peer) RETURNS boolean {
         RETURN (TRUE)
     }
 
-    PROTECTED MODIFY METHOD onRejected(REFERENCE Endpoint peer) { }            // turned away: the server is full
+    /// Called when a connection is turned away because the server is full.
+    ///
+    /// Default: nothing.
+    ///
+    /// Fails:   never.
+    PROTECTED MODIFY METHOD onRejected(REFERENCE Endpoint peer) { }
 
-    PROTECTED MODIFY METHOD onAcceptFailure(REFERENCE String reason) { }       // accept, or the pool, failed
+    /// Called when accept, or the pool, failed.
+    ///
+    /// Default: nothing.
+    ///
+    /// Fails:   never.
+    PROTECTED MODIFY METHOD onAcceptFailure(REFERENCE String reason) { }
 
-    PROTECTED MODIFY METHOD onStop() { }                                      // after the drain, last
+    /// Called last, after the drain.
+    ///
+    /// Default: nothing.
+    ///
+    /// Fails:   never.
+    PROTECTED MODIFY METHOD onStop() { }
 }

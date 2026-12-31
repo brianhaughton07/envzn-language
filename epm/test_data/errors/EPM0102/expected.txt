@@ -1,0 +1,10 @@
+exit: 2
+error [EPM0102] cli:clean-needs-target: epm clean needs a module, a workspace or --cache
+  at the command line: epm clean
+
+  Example:    epm clean
+  Corrected:
+    1. epm clean .  (this module)
+    2. epm clean envzn  (a workspace)
+    3. epm clean --cache
+  See: epm/README.md §Examples

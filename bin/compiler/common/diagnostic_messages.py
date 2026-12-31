@@ -1801,7 +1801,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         7030,
         "major",
         "method:lambda-uninferable",
-        "lambda signature cannot be inferred",
+        "the lambda's signature cannot be determined",
         "METHOD run(LAMBDA f) RETURNS int32 { RETURN (0) }",
         "METHOD run(LAMBDA f) RETURNS int32 { RETURN (f(0)) }",
         None,
@@ -2394,6 +2394,22 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.I",
     ),
+    # 3055 — `opaque` is move-only (I.D.v (c)): `clone()` is its only copy, so a
+    # DUPLICATE of one is refused rather than lowered as a bit copy that leaves two
+    # owners of one box (translate/REQUEST_duplicate_backed_clone, ruled 2026-12-23).
+    # FIRES in analyze/clone_diagnostics, beside E6058's DUPLICATE check. A DUPLICATE
+    # of a type parameter that may be `opaque` is E2178 at the template's definition.
+    3055: ErrorMessage(
+        3055,
+        "major",
+        "memory:duplicate-opaque",
+        "DUPLICATE of an opaque, which is move-only",
+        "opaque o := opaque[int32]->wrap(n)\nopaque copy := DUPLICATE o",
+        "opaque o := opaque[int32]->wrap(n)\n"
+        "opaque copy := o->clone()   // use ->clone(), the only copy of an opaque",
+        None,
+        "I.D.v",
+    ),
     # 3054 — the Cloneable.clone() contract (I.K, I.I(b)): a clone carries only the
     # REFERENCEs SELF's REFERENCE fields hold, never one into SELF or what SELF owns.
     # FIRES at the implementation, in verify/ref_lifecycle (the reference walk).
@@ -2852,6 +2868,21 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "INIT(Widget src) { .w := src }",
         None,
         "I.I",
+    ),
+    # #733 (Brian's ruling): a SHARED MUTABLE REFERENCE field is bound only by its own
+    # class's INIT, `.sf =@ <param>`. Any other `=@` into one — `x.sf =@ y` in any body,
+    # `.sf =@ y` in a METHOD or CLEANUP — had no proof (E3048 checks construction sites)
+    # and no lowering (a raw pointer into `_ev_shared<T>`, which clang refused, E9028).
+    1125: ErrorMessage(
+        1125,
+        "major",
+        "reference:shared-bind-outside-init",
+        "SHARED MUTABLE REFERENCE field bound outside its INIT",
+        "METHOD share(MUTABLE REFERENCE SW w, MUTABLE REFERENCE S s) { w.sf =@ s }",
+        "CLASS SW { SHARED MUTABLE REFERENCE S sf  INIT(MUTABLE REFERENCE S s) { .sf =@ s } }"
+        "   // pass the shared object at construction: CREATE SW(s)",
+        None,
+        "I.I.vi",
     ),
     1123: ErrorMessage(
         1123,
@@ -4266,6 +4297,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "METHOD log() RETURNS VOID {\n    RETURN              // bare RETURN exits a VOID method\n}",
         None,
         "I.G",
+        # A PARALLEL body is a VOID body too (I.L.ii(d), design §4.8, gh #746): a value
+        # returned there goes nowhere, and a task fails only by PANIC.
+        situations={"task": "a task body is VOID; it fails only by PANIC"},
     ),
     2056: ErrorMessage(
         2056,
@@ -4392,6 +4426,26 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "char32 c = 'A'   // or 0x41",
         None,
         "I.D.i",
+    ),
+    2184: ErrorMessage(
+        2184,
+        "major",
+        "foreign:struct-return-by-value",
+        "a FOREIGN BIND returns a struct by value",
+        "FOREIGN BIND to_fields(int64 ms) RETURNS DateTimeFields",
+        "FOREIGN BIND to_fields(int64 ms, MUTABLE REFERENCE DateTimeFields out)",
+        None,
+        "I.N",
+    ),
+    2202: ErrorMessage(
+        2202,
+        "major",
+        "foreign:dictionary-return-not-bound",
+        "a FOREIGN Dictionary call is not a whole initializer",
+        "int64 n := FOREIGN::env_pairs()->size()",
+        "Dictionary[String, String, DefaultHasher[String]] pairs := FOREIGN::env_pairs()",
+        None,
+        "I.N",
     ),
     2181: ErrorMessage(
         2181,
@@ -5799,11 +5853,16 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         4100,
         "major",
         "concurrency:scope-capture-non-owning",
-        "CONCURRENT body cannot borrow an outer variable",
+        # Design §4.3 (2026-12-22): the rule is about change, not only borrows; the
+        # borrow case is the `borrow` situation.
+        "a task uses a name that changes while it runs",
         "int32 counter = 0\nCONCURRENT { counter = counter + 1 }    // captures `counter`",
         "Channel[int32] inbox := CREATE Channel[int32](1, BackpressurePolicy.BLOCK)\nCONCURRENT {\n    inbox->send(1)\n}\nIF inbox->receive() THEN { int32 counter = $= }",
         None,
         "I.L",
+        situations={
+            "borrow": "a task may borrow only a type that synchronizes itself",
+        },
     ),
     4101: ErrorMessage(
         4101,
@@ -5858,6 +5917,25 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "CONCURRENT {\n    PARALLEL { fetchData() }\n}",
         None,
         "I.L",
+        # gh #750: a PARALLEL directly in a task body (or in an IF / loop there) has a
+        # CONCURRENT around it, but that scope is another task's; the task opened none.
+        situations={"nested_task": "the nearest CONCURRENT belongs to an enclosing task"},
+    ),
+    # Design §4.2 / §5 (Brian's ruling D1(a), 2026-12-12): a task joins the INNERMOST
+    # CONCURRENT, so a name of a block inside it ends while the task runs. The design's
+    # second ref, I.L.vii(a), does not fit the single-address field.
+    4116: ErrorMessage(
+        4116,
+        "major",
+        "concurrency:task-outlives-capture",
+        "this task uses a name that ends before the task joins",
+        "CONCURRENT {\n    FOR (int32 i = 1; i <= 3; i++) {\n"
+        "        PARALLEL { SYNCHRONIZED m { m.data := m.data + i } }   // `i` ends first\n"
+        "    }\n}",
+        "FOR (int32 i = 1; i <= 3; i++) {\n    int32 mine = i\n    CONCURRENT {   // joins before `i` moves on\n"
+        "        PARALLEL { SYNCHRONIZED m { m.data := m.data + mine } }\n    }\n}",
+        None,
+        "I.L.ii.b",
     ),
     4115: ErrorMessage(
         4115,
@@ -6599,6 +6677,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         situations={
             # `DUPLICATE x` deep-copies through ->clone() too.
             "duplicate": "DUPLICATE copies a class that does not implement Cloneable",
+            # `RETURN (.field)` by value copies the field, a deep copy too.
+            "field-return": "returning this field copies a class with no clone()",
         },
     ),
     # 6069 — RETIRED. It fired on
@@ -6857,9 +6937,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         6055,
         "major",
         "reference:call-arg-aliasing",
-        "one place passed to two MUTABLE REFERENCE parameters",
-        "swap(box, box)   // box reaches two MUTABLE REFERENCE params",
-        "swap(box, other) // distinct places",
+        "overlapping places passed where one is written",
+        "poke(h, h.child)   // h.child lies inside h, and poke writes through one",
+        "poke(h, other.child) // disjoint places; two REFERENCE params may alias",
         None,
         "I.I",
     ),
@@ -6928,11 +7008,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         7032,
         "major",
         "method:lambda-result-type",
-        "the lambda produces a type the receiver cannot accept",
-        "Array[int32] xs\nxs->map(LAMBDA (int32 v) { RETURN (v * 1.5) })   // yields float64",
-        "xs->map(LAMBDA (int32 v) { RETURN (v * 2) })     // yields int32",
+        "lambda result is not the owed type",
+        "Array[int32] xs\nxs->map(LAMBDA x: x INTO int64)   // map owes int32; this yields int64",
+        "xs->map(LAMBDA x: x * 2)   // yields int32, exactly what map owes",
         None,
-        "I.J",
+        "I.F",
     ),
     7029: ErrorMessage(
         7029,
@@ -7240,6 +7320,19 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "// RouteMatch.ev: STRUCT RouteMatch { int32 index }\n"
         "// Router.ev:     METHOD lookup(String path) RETURNS RouteMatch",
         "// Move STRUCT RouteMatch to structs.ev (an ENUM to enums.ev)",
+        None,
+        "I.N",
+    ),
+    # I.N (c.v): the generated `given(name)` on an options class answers for a
+    # declared option only, so its argument is a string literal naming one
+    # (analyze/entry_options_diagnostics.diagnose_given_calls).
+    9075: ErrorMessage(
+        9075,
+        "major",
+        "module:entry-option-given-name",
+        "given() takes a declared option's name as a literal",
+        '// IF options->given(word) THEN { ... }      // or given("pth")',
+        '// IF options->given("path") THEN { ... }',
         None,
         "I.N",
     ),

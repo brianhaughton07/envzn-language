@@ -1,0 +1,21 @@
+// diagnostics / core / src/CoreDerived.ev — extends CoreBase, passes its INIT
+// argument up with SUPER(...), and overrides greet() using SUPER->greet().
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreDerived EXTENDS CoreBase {
+    int32 bonus
+
+    INIT(int32 s, int32 b) {
+        SUPER(s)
+        .bonus = b
+    }
+
+    OVERRIDE METHOD greet() RETURNS int32 {
+        RETURN (SUPER->greet() + .bonus)
+    }
+}

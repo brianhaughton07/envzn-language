@@ -1,34 +1,48 @@
-// UrlCodec.ev
+// UrlCodec.ev — RFC 3986 percent-encoding and decoding.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// RFC 3986 percent-encoding, as a NAMESPACE of free functions in the shape of
-// the kernel codecs (`UrlCodec.encode(s)`, like `HexCodec.toHex(bb)`).
-//
-// encode     — a URL component. Only the unreserved set survives
-//              (`A-Z a-z 0-9 - . _ ~`); every other byte of the UTF-8 form
-//              becomes %XX with UPPERCASE hex. This is the exact encoding a
-//              SigV4 canonical request is signed over, so the output is a
-//              contract, not a convenience: `+` for space and lowercase hex
-//              are both signature mismatches. (S3's rule that a path is not
-//              double-encoded belongs to the Aws module, not here.)
-// encodePath — the same, keeping `/` as a segment separator.
-// decode     — the inverse. Fails on a `%` not followed by two hex digits and
-//              on bytes that do not reassemble into valid UTF-8; a `+` is a
-//              literal plus, because this is RFC 3986, not form encoding.
+/// RFC 3986 percent-encoding, as a NAMESPACE of free functions in the shape of
+/// the kernel codecs (`UrlCodec.encode(s)`, like `HexCodec.toHex(bb)`).
+///
+/// encode     — a URL component. Only the unreserved set survives
+///              (`A-Z a-z 0-9 - . _ ~`); every other byte of the UTF-8 form
+///              becomes %XX with UPPERCASE hex. This is the exact encoding a
+///              SigV4 canonical request is signed over, so the output is a
+///              contract, not a convenience: `+` for space and lowercase hex
+///              are both signature mismatches. (S3's rule that a path is not
+///              double-encoded belongs to the Aws module, not here.)
+/// encodePath — the same, keeping `/` as a segment separator.
+/// decode     — the inverse. Fails on a `%` not followed by two hex digits and
+///              on bytes that do not reassemble into valid UTF-8; a `+` is a
+///              literal plus, because this is RFC 3986, not form encoding.
 NAMESPACE UrlCodec {
+    /// Percent-encodes text as a URL component.
+    ///
+    /// Every byte of its UTF-8 form outside the unreserved set becomes %XX,
+    /// upper-case hex.
+    ///
+    /// Cost:    O(n), n = the UTF-8 length of text.
+    /// Fails:   never.
     METHOD encode(REFERENCE String text) RETURNS String {
         RETURN (encodeKeeping(text, FALSE))
     }
 
+    /// As encode, but `/` is kept as a segment separator.
+    ///
+    /// Cost:    O(n), n = the UTF-8 length of text.
+    /// Fails:   never.
     METHOD encodePath(REFERENCE String text) RETURNS String {
         RETURN (encodeKeeping(text, TRUE))
     }
 
+    /// The encoder behind encode and encodePath; keepSlash leaves `/` as is.
+    ///
+    /// Cost:    O(n), n = the UTF-8 length of text.
+    /// Fails:   never.
     PRIVATE METHOD encodeKeeping(REFERENCE String text, boolean keepSlash) RETURNS String {
         ByteBuffer bytes := text INTO ByteBuffer
         DynamicString out := CREATE()
@@ -47,7 +61,11 @@ NAMESPACE UrlCodec {
         RETURN (out->toString())
     }
 
-    // The RFC 3986 §2.3 unreserved set: ALPHA / DIGIT / "-" / "." / "_" / "~".
+    /// TRUE for a byte of the RFC 3986 §2.3 unreserved set.
+    ///
+    /// The set is ALPHA / DIGIT / "-" / "." / "_" / "~".
+    ///
+    /// Fails:   never.
     PRIVATE METHOD isUnreserved(binary b) RETURNS boolean {
         IF (b >= 0x41) AND (b <= 0x5A) THEN { RETURN (TRUE) }   // A-Z
         IF (b >= 0x61) AND (b <= 0x7A) THEN { RETURN (TRUE) }   // a-z
@@ -55,6 +73,16 @@ NAMESPACE UrlCodec {
         RETURN ((((b == 0x2D) OR (b == 0x2E)) OR (b == 0x5F)) OR (b == 0x7E))
     }
 
+    /// Decodes every %XX escape (either hex case) back to its byte, and reads
+    /// the result as UTF-8.
+    ///
+    /// Every other byte, `+` included, passes as is.
+    ///
+    /// Cost:    O(n), n = the UTF-8 length of text.
+    /// Fails:   STATUS FAILURE("percent-escape truncated") when a `%` has
+    ///          fewer than two bytes after it; STATUS FAILURE("percent-escape
+    ///          is not two hex digits"); STATUS FAILURE("decoded bytes are not
+    ///          valid UTF-8").
     METHOD decode(REFERENCE String text) RETURNS (String result | STATUS s) {
         ByteBuffer bytes := text INTO ByteBuffer
         DynamicByteBuffer out := CREATE()
@@ -91,13 +119,19 @@ NAMESPACE UrlCodec {
         RETURN (s)
     }
 
+    /// TRUE for an ASCII hex digit, either case.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD isHexDigit(binary b) RETURNS boolean {
         IF (b >= 0x30) AND (b <= 0x39) THEN { RETURN (TRUE) }
         IF (b >= 0x41) AND (b <= 0x46) THEN { RETURN (TRUE) }
         RETURN ((b >= 0x61) AND (b <= 0x66))
     }
 
-    // The nibble for an ASCII hex digit; callers have checked isHexDigit.
+    /// The nibble for an ASCII hex digit.
+    ///
+    /// Expects: isHexDigit(b); callers have checked it.
+    /// Fails:   never; a non-hex byte yields a meaningless value.
     PRIVATE METHOD hexValue(binary b) RETURNS binary {
         IF b <= 0x39 THEN { RETURN (b - 0x30) }
         IF b <= 0x46 THEN { RETURN ((b - 0x41) + 0x0A) }

@@ -8,6 +8,10 @@
 
 MODULE ENVZN
 
+// Whether a blocking call on this thread must raise ProgramStop: the program is stopping and
+// the thread is outside every CLEANUP (EV_stop.h).
+FOREIGN BIND ev_may_raise_stop() RETURNS boolean
+
 
 /// A bounded, typed channel that hands values from producer tasks to consumer tasks.
 /// Choose it for point-to-point handoff; MessageBroker fans one message out to many subscribers.
@@ -88,7 +92,14 @@ SHARED CLASS Channel[T] IMPLEMENTS Shareable {
     ///
     /// Fails:   STATUS FAILURE when the channel is closed, or closes while a BLOCK send waits,
     ///          or the buffer refuses value; no receiver is woken then.
+    /// Panics:  ProgramStop when the program is stopping, on the call or after a BLOCK wait,
+    ///          and value is not sent.
     MODIFY METHOD send(T value) RETURNS STATUS {
+        // A blocking call checks for stopping when it is called.
+        boolean mustStop = FOREIGN::ev_may_raise_stop()
+        IF mustStop THEN {
+            PANIC ProgramStop("the program is stopping")
+        }
         STATUS s = SUCCESS
         SYNCHRONIZED .bufferLock {
             IF .closed THEN {
@@ -102,6 +113,11 @@ SHARED CLASS Channel[T] IMPLEMENTS Shareable {
                 IF .policy == BackpressurePolicy.BLOCK THEN {
                     WHILE (.buffer->size() >= .capacity) AND (NOT .closed) DO {
                         .notFull->wait()
+                    }
+                    // And on the way out of its wait, before anything is taken or given.
+                    boolean stopNow = FOREIGN::ev_may_raise_stop()
+                    IF stopNow THEN {
+                        PANIC ProgramStop("the program is stopping")
                     }
                     IF .closed THEN {
                         RETURN (FAILURE("send on closed channel"))
@@ -139,10 +155,22 @@ SHARED CLASS Channel[T] IMPLEMENTS Shareable {
     /// drains it and then ends.
     ///
     /// Fails:   STATUS FAILURE when the channel is closed and empty.
+    /// Panics:  ProgramStop when the program is stopping, on the call or after the wait, and
+    ///          nothing is taken.
     MODIFY METHOD receive() RETURNS (T value | STATUS status) {
+        // A blocking call checks for stopping when it is called.
+        boolean mustStop = FOREIGN::ev_may_raise_stop()
+        IF mustStop THEN {
+            PANIC ProgramStop("the program is stopping")
+        }
         SYNCHRONIZED .bufferLock {
             WHILE (.buffer->size() == 0) AND (NOT .closed) DO {
                 .notEmpty->wait()
+            }
+            // And on the way out of its wait, before anything is taken or given.
+            boolean stopNow = FOREIGN::ev_may_raise_stop()
+            IF stopNow THEN {
+                PANIC ProgramStop("the program is stopping")
             }
             IF .buffer->size() == 0 THEN {
                 status = FAILURE("receive on closed empty channel")

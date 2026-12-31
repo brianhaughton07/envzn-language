@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0508] extern:no-libraries: the external library lists no libraries
+  in m0508/m0508.json, "external-dependencies"[0], "libraries"
+  'pcre2'
+
+  Example:    { "package": "pcre2", "link": "library", "form": "shared", "headers": ["pcre2.h"] }
+  Corrected:  add "libraries": ["pcre2-8"]
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

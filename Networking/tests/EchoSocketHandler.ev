@@ -11,7 +11,9 @@ ALIAS Networking::WebSocketSession
 ALIAS Networking::WebSocketMessage
 ALIAS Networking::HttpRequest
 
-// Sends every message straight back, and tells the SocketLog the close code
+// Sends every message straight back — except the text "close long", which
+// closes the session with 1000 and a 124-byte reason whose last character,
+// é, straddles the 123-byte limit — and tells the SocketLog the close code
 // its session ended with.
 CLASS EchoSocketHandler IMPLEMENTS WebSocketHandler {
     PRIVATE SHARED MUTABLE REFERENCE SocketLog log
@@ -27,6 +29,14 @@ CLASS EchoSocketHandler IMPLEMENTS WebSocketHandler {
 
     // Queues m back to the client unchanged.
     MODIFY METHOD onMessage(MUTABLE REFERENCE WebSocketSession s, REFERENCE WebSocketMessage m) RETURNS STATUS {
+        IF m->isText() THEN {
+            IF m->text()->equals("close long") THEN {
+                DynamicString reason := CREATE()
+                REPEAT 122 { reason->append("a") }
+                reason->append("é")
+                RETURN (s->close(1000, reason->toString()))
+            }
+        }
         RETURN (s->send(m->clone()))
     }
 

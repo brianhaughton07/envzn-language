@@ -1,0 +1,27 @@
+// InternalHolder.ev — a type the surf_I_N_internal_smoke case uses, ported from smokes/internal_smoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// InternalHolder.ev — declares INTERNAL field + method consumed by Reader (same module).
+// Bug #24 regression: same-module access of INTERNAL members must compile.
+
+MODULE surface
+
+CLASS InternalHolder {
+    int32 publicValue
+    INTERNAL int32 internalValue
+    INTERNAL uint8 internalFlag
+
+    INIT() {
+        .publicValue = 100
+        .internalValue = 42
+        .internalFlag = 1
+    }
+
+    INTERNAL METHOD internalDoubled() RETURNS (int32 r) {
+        r = .internalValue * 2
+        RETURN (r)
+    }
+}

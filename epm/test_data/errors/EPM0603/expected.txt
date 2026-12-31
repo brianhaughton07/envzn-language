@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0603] toolchain:setup-unreadable: toolchain set-up printed something unreadable
+  in tc/epm/tools/evbuild.py
+  'python3 <case>/tc/epm/tools/evbuild.py config --json': Json parse error at line 1, col 1: unexpected character (in evbuild config)
+
+  Example:    epm build  (evbuild.py prints a warning before its JSON)
+  Corrected:  make the toolchain set-up command print exactly one JSON object
+  See: epm/CLAUDE.md §`tools/` — Python helpers other parts of the tree call

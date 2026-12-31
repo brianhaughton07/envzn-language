@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0315] deps:offline: can't reach the git host
+  at the command line: epm add https://github.com/sindresorhus/slugify@v2.2.1
+  https://api.github.com/repos/sindresorhus/slugify/tags?per_page=100 did not answer: Connection Failed: connect: Operation not permitted
+
+  Example:    epm install  (no network)
+  Corrected:  check the network, then retry: curl -sI https://api.github.com && epm install
+  See: epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)

@@ -32,7 +32,7 @@ from compiler.common.ast_nodes import *  # noqa: F401,F403  (AST node types)
 
 from compiler.common import template_names
 from compiler.analyze.support import (
-    _iter_type_refs,
+    _iter_type_refs_located,
     _iter_vardecls,
     _iter_method_calls,
     _iter_class_name_refs,
@@ -396,6 +396,13 @@ def _validate_namespaces(
         + [(e.name, "ENUM", e) for e in program.enums]
         + [(i.name, "INTERFACE", i) for i in program.interfaces]
         + [(g.name, "GROUP", g) for g in program.groups]
+        # A FOREIGN_TYPE BIND is a module type too: named like a kernel type, it resolved to
+        # the kernel's and reached the sidecar as a kernel declaration, an E9039 at 0:0
+        # (translate/REQUEST_foreign_type_name_collision.md).
+        + [
+            (t.name, "FOREIGN_TYPE", t)
+            for t in (getattr(program, "foreign_type_binds", None) or [])
+        ]
     )
 
     # 4B.1 Reserved ENVZN names
@@ -1213,7 +1220,11 @@ def _validate_namespaces(
 
     # 4B.2 + 4B.3 — TypeRef walk (field types, params, returns, generic args,
     # VarDecl types, struct fields, interface method sigs — everything).
-    for tr in _iter_type_refs(program):
+    # `at` is where each report points: the TypeRef itself, or, for one the compiler
+    # wrote with no position (an exported lambda signature's `T`), the nearest node
+    # around it that has one. Never `:0:0`.
+    for tr, at in _iter_type_refs_located(program):
+        at = at if at is not None else tr
         # UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR primitives. Recognised
         # when `runtime_adjectives` includes "UNSAFE" and the bare name is one
         # of the UNSAFE primitive type names. These are kernel-internal
@@ -1230,8 +1241,8 @@ def _validate_namespaces(
             if ces._ces:
                 ces._ces.report_fatal(
                     2142,
-                    getattr(tr, "source_file", "") or "",
-                    getattr(tr, "line", 0) or 0,
+                    file_of(at) or getattr(program, "source_file", "") or "",
+                    span_of(at)[0],
                     0,
                     detail=f"UNSAFE.{tr.name}; valid: "
                     f"{', '.join(sorted(UNSAFE_PRIMITIVE_TYPES.keys()))}",
@@ -1241,7 +1252,7 @@ def _validate_namespaces(
                 f"Valid names: {', '.join(sorted(UNSAFE_PRIMITIVE_TYPES.keys()))}."
             )
         if tr.namespace:
-            _validate_qualified(tr.namespace, tr.name, f"type '{tr.namespace}::{tr.name}'", at=tr)
+            _validate_qualified(tr.namespace, tr.name, f"type '{tr.namespace}::{tr.name}'", at=at)
         else:
             if not _is_legal_bare(tr.name, tr):
                 # Focused diagnostic for C/C++ `<primitive>_t` type names —
@@ -1253,8 +1264,8 @@ def _validate_namespaces(
                 # span, never `("", 0, 0)` (rendered `at :0:0`); the sibling E2142 arm
                 # above does the same. `file_of`/`span_of` are the single readers and `at=tr`
                 # supplies the caret range.
-                _f = file_of(tr) or getattr(program, "source_file", "") or ""
-                _ln, _col = span_of(tr)[:2]
+                _f = file_of(at) or getattr(program, "source_file", "") or ""
+                _ln, _col = span_of(at)[:2]
                 envzn_form = _C_TYPE_SUFFIX_MAP.get(tr.name)
                 if envzn_form is not None:
                     detail = (
@@ -1263,7 +1274,7 @@ def _validate_namespaces(
                         f"`<primitive>_t` names do not resolve here."
                     )
                     if ces._ces:
-                        ces._ces.report_fatal(2103, _f, _ln, _col, detail=detail, at=tr)
+                        ces._ces.report_fatal(2103, _f, _ln, _col, detail=detail, at=at)
                     raise SyntaxError(f"{detail} (E2103)")
                 # ONE ERROR, ONE MESSAGE. `undefined_type_diagnostics` is the
                 # AUTHORITATIVE "type not found" check (its own docstring says
@@ -1281,7 +1292,7 @@ def _validate_namespaces(
                     f"'modulename::{tr.name}', or check for a typo."
                 )
                 if ces._ces:
-                    ces._ces.report_fatal(2103, _f, _ln, _col, detail=detail, at=tr)
+                    ces._ces.report_fatal(2103, _f, _ln, _col, detail=detail, at=at)
                 raise SyntaxError(f"{detail} (E2103)")
 
     # 5.2 — CREATE RHS qualification on interface/abstract LHS.

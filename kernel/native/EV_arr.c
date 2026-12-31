@@ -203,6 +203,28 @@ int ev_arr_append_range_bytes(EvArr* dst, const EvArr* src, size_t esz, size_t e
 }
 
 /* The contract is in EV_arr.h. */
+int ev_arr_append_window_bytes(EvArr* dst, const EvArr* src, int64_t off, int64_t n,
+                               size_t esz, size_t ealign) {
+    if (dst == NULL || src == NULL) { return -1; }
+    if (off < 0 || n < 0 || off > src->length || n > src->length - off) { return -1; }
+    if (n == 0) { return 0; }
+    int64_t need;
+    if (ev_ck_add_i64(dst->length, n, &need)) { return -1; }
+    /* Grow first: when dst is src, growth moves the block, and the copy below reads
+       src->data afresh. The window lies below the old length, so the two ranges
+       never overlap. */
+    int r = ev_arr_grow_to_fit(dst, need, esz, ealign);
+    if (r < 0) { return -1; }
+    size_t at, from, bytes;
+    if (ev_ck_bytes(dst->length, esz, &at))  { return -1; }
+    if (ev_ck_bytes(off, esz, &from))        { return -1; }
+    if (ev_ck_bytes(n, esz, &bytes))         { return -1; }
+    memcpy((char*)dst->data + at, (const char*)src->data + from, bytes);
+    dst->length = need;
+    return r;
+}
+
+/* The contract is in EV_arr.h. */
 void* ev_arr_at(const EvArr* a, int64_t i, size_t esz, size_t ealign) {
     (void)ealign;
     return (char*)a->data + (size_t)i * esz;

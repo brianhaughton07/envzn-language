@@ -515,6 +515,26 @@ def run_verify(evir: "EvIR") -> "EvIR":
                 at=node,
             )
 
+    # E6087, rule A (I.I.vi(e), gh #737 / gh #735): a reference field bound into a
+    # place reached through SELF's own owning fields locks that place and every place
+    # above it against replacement, a move out and a MUTABLE REFERENCE hand-off, in
+    # every member of the class and of its subclasses (an INIT before the bind
+    # excepted). A class property, not a flow fact, so it is decided per class here
+    # rather than in the loan walk. Never a second report where the loan walk already
+    # refused the statement.
+    from .sibling_lock import check_module as _check_sibling_locks, detail_of as _sl_detail
+
+    _lf_6087 = {(n.span.file, n.span.line, n.span.col) for _c, _m, n, _k, _h in _retained}
+    for _s in _check_sibling_locks(evir.root, _retaining, evir):
+        span = _s.node.span
+        if (span.file, span.line, span.col) in _lf_6087:
+            continue
+        _lf_6087.add((span.file, span.line, span.col))
+        if ces._ces is not None:
+            ces._ces.report_error(
+                6087, span.file, span.line, span.col, detail=_sl_detail(_s), at=_s.node
+            )
+
     # Flow-sensitive concrete-type recovery (the "identity" model). The analyze
     # straight-line fast-path fires the locally-provable-wrong recovery (E2126); this
     # decides the residue it deferred — a control-flow join, a reassignment, an opaque

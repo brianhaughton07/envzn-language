@@ -1,0 +1,16 @@
+// DiagnosticsOptions.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+/// The one argument a diagnostics level takes: a Constitution clause, to run only
+/// the checks in it and the clauses inside it (`I.D` runs I.D.iv; `I.D.iv` runs
+/// I.D.iv alone). Without it, every check runs.
+CLASS DiagnosticsOptions IMPLEMENTS TaskStarterOptions {
+    String clause
+
+    INIT() { }
+}

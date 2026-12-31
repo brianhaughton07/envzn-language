@@ -4,7 +4,7 @@
  * Designed and Authored by Brian Haughton
  * SPDX-License-Identifier: MIT
  *
- * THE CONTRACT, as the code reads (EV_strfind_native.c / .hpp):
+ * THE CONTRACT, as the code reads (EV_strfind_native.c / .h):
  *   ev_str_find{8,32}(src, start, hlen, needle, nlen) searches the VIEW
  *   src[start .. start+hlen) — `start` is the view's offset into the backing array,
  *   `hlen` the view's LENGTH (not an end index). The return value is the index of
@@ -24,7 +24,7 @@
  * view or the needle is a report, not a lucky pass.
  */
 #include "ev_oracle.h"
-#include "EV_strfind_native.hpp"
+#include "EV_strfind_native.h"
 
 #include <stdint.h>
 #include <stdlib.h>

@@ -1,37 +1,50 @@
-// ConnectionJob.ev
+// ConnectionJob.ev — the pool job that opens, serves and shuts down one accepted connection.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// One pool job per connection (design §6, R7). The accept thread hands it a
-// prepared Connection (no I/O yet) and a fresh Protocol; the worker opens the
-// connection (the TLS handshake), serves it, and shuts it down. start() is
-// non-MODIFY, so nothing here changes a field (F15); the SSL and the
-// descriptor are released by CLEANUP when the pool drops the job.
-//
-// connectionClosed runs on every path, a failed handshake included: run()
-// counted the connection in flight when it admitted it, and only this job
-// can count it out again.
-//
-// It owns the Connection and the Protocol; the ServerControl is the caller's,
-// shared with every job.
+/// One pool job per connection. The accept thread hands it a prepared
+/// Connection (no I/O yet) and a fresh Protocol; the worker opens the
+/// connection (the TLS handshake), serves it, and shuts it down. start() is
+/// non-MODIFY, so nothing here changes a field; the SSL and the descriptor
+/// are released by CLEANUP when the pool drops the job.
+///
+/// connectionClosed runs on every path, a failed handshake included: run()
+/// counted the connection in flight when it admitted it, and only this job
+/// can count it out again.
+///
+/// It owns the Connection and the Protocol; the ServerControl is the caller's,
+/// shared with every job.
 CLASS ConnectionJob IMPLEMENTS TaskStarter {
+    // The prepared connection this job opens, serves and shuts down; owned.
     PRIVATE Connection connection
+    // The protocol that serves the connection; owned.
     PRIVATE Protocol protocol
+    // The server's control, shared with every job.
     PRIVATE SHARED MUTABLE REFERENCE ServerControl control
 
+    /// Creates the job for connection c served by protocol p.
+    ///
+    /// Takes ownership of both; k is the server's shared control.
+    ///
+    /// Fails:   never.
     INIT(Connection c, Protocol p, MUTABLE REFERENCE ServerControl k) {
         .connection := c
         .protocol := p
         .control =@ k
     }
 
-    // On a pool worker: open (handshake), serve, shut down, count the
-    // connection out. The result is the protocol's, or "handshake failed: <why>";
-    // the pool records it and nobody waits on it.
+    /// Opens the connection (the handshake), serves it, shuts it down, and
+    /// counts it out.
+    ///
+    /// Runs on a pool worker. The pool records the result and nobody waits
+    /// on it.
+    ///
+    /// Returns: the protocol's result when the handshake succeeded.
+    /// Fails:   STATUS FAILURE("handshake failed: <why>") when open() fails;
+    ///          STATUS FAILURE when the protocol's serve() fails.
     METHOD start() RETURNS STATUS {
         .control->connectionOpened()
         STATUS result = SUCCESS

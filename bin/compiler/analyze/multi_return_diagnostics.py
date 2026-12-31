@@ -68,7 +68,14 @@ from compiler.analyze.support import (
     _is_class_typed,
     _iter_method_stmts_in_order,
 )
-from compiler.common.ast_nodes import MultiAssignStmt, MethodCallExpr, VarDecl, VarRef
+from compiler.common.ast_nodes import (
+    IndexExpr,
+    MethodCallExpr,
+    MultiAssignStmt,
+    PipeResultExpr,
+    VarDecl,
+    VarRef,
+)
 from compiler.common import primitives
 from compiler.analyze.type_hierarchy import build_type_hierarchy
 from compiler.analyze.control_flow_scope import executable_bodies, index_for, member_name
@@ -281,6 +288,21 @@ def _returned_slot_types(m_decl):
     return slots
 
 
+def _is_one_success_slot(expr) -> bool:
+    """Does:    tests whether an expression reads one pipe success slot: `$RETURNED` or
+             `$RETURNED[i]`.
+    When:    _validate_multi_assign_operator, for a multi-name destructure's right side.
+    Expects: expr: an expression, or None.
+    Returns: True for a `$=` slot token, bare or indexed; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if isinstance(expr, IndexExpr):
+        expr = expr.obj
+    return isinstance(expr, PipeResultExpr) and expr.kind == "slot"
+
+
 def _check_destructure_shape(
     stmt, m_decl, expr_types, src, owner_decl=None, _hier=None, program=None
 ) -> bool:
@@ -425,7 +447,8 @@ def _validate_multi_assign_operator(
     Fails:   a call whose callee cannot be found, by receiver type or FOREIGN BIND name, gets
              no shape check; its operator is judged by name alone. A VarDecl gets the shape
              check only.
-    Errors:  E2073 and refused conversions through _check_destructure_shape; E3030 for `=@`
+    Errors:  E2073 and refused conversions through _check_destructure_shape, and E2073 for
+             several names bound to one `$RETURNED` slot; E3030 for `=@`
              over a callee with no REFERENCE position; E3031 for `:=` over one with a
              REFERENCE position. All fatal, so the build fails, in the class's own file. With
              no CES engine, a ValueError for E3030 / E3031.
@@ -470,6 +493,19 @@ def _validate_multi_assign_operator(
                 rhs = getattr(stmt, "init", None)
             else:
                 continue
+            if isinstance(stmt, MultiAssignStmt) and _is_one_success_slot(rhs):
+                # `$RETURNED` is `$RETURNED[0]` (I.M.i(c)) and `$RETURNED[i]` is slot i: ONE
+                # value either way, so several names cannot be its shape. It reached clang
+                # as `_EvGet` of a scalar (gh #709); each slot is read by its index.
+                if ces._ces:
+                    ces._ces.report_fatal(
+                        2073,
+                        csrc,
+                        getattr(stmt, "line", 0) or 0,
+                        getattr(stmt, "col", 0) or 0,
+                        at=stmt,
+                    )
+                raise ValueError("E2073: a multi-assign binds several names to one $RETURNED slot")
             if not isinstance(rhs, MethodCallExpr):
                 continue
             method_name = rhs.method

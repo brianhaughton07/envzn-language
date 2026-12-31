@@ -1,0 +1,17 @@
+// diagnostics / core / src/LnHolder.ev — a field narrowed at `:=` from a wider
+// parameter (LENS_LOWERING_DESIGN.md §14 L2c).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS LnHolder {
+    LnD held
+
+    // A field narrowed from a parameter: checked at run time (Q15).
+    INIT(LnA a) {
+        .held := a
+    }
+}

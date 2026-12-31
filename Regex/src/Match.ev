@@ -1,4 +1,4 @@
-// Match.ev
+// Match.ev — one match of a Regex in an input String.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -15,14 +15,22 @@ MODULE Regex
 /// A Match is plain data: it owns copies of its texts, positions and group
 /// names, so it stays valid after its `Regex` is closed or its input is gone.
 CLASS Match IMPLEMENTS Cloneable {
+    // Slot g: where group g starts, or -1 when it did not take part.
     PRIVATE int64[] starts
+    // Slot g: where group g ends (exclusive), or -1 when it did not take part.
     PRIVATE int64[] ends
+    // Slot g: group g's text, "" when it did not take part.
     PRIVATE String[] texts
+    // Slot g: group g's name, "" when unnamed.
     PRIVATE String[] names
+    // The number of capture groups, not counting group 0.
     PRIVATE int32 groups
 
-    /// The empty match at position 0, with no capture groups. An iterator's
-    /// slots start here before the first real match fills them.
+    /// Creates the empty match at position 0, with no capture groups.
+    ///
+    /// An iterator's slots start here before the first real match fills them.
+    ///
+    /// Fails:   never.
     INIT() {
         .starts[.starts.length] = 0
         .ends[.ends.length] = 0
@@ -31,8 +39,13 @@ CLASS Match IMPLEMENTS Cloneable {
         .groups = 0
     }
 
+    /// Creates a match from its per-group slots, taking ownership of the arrays.
+    ///
     /// Built by `MatchIterator` alone. Slot `g` of each array describes group
     /// `g`; a group that did not take part in the match has start -1.
+    ///
+    /// Expects: each array has groupCount + 1 slots.
+    /// Fails:   never.
     INIT(int64[] groupStarts, int64[] groupEnds, String[] groupTexts, String[] groupNames, int32 groupCount) {
         .starts := groupStarts
         .ends := groupEnds
@@ -41,31 +54,46 @@ CLASS Match IMPLEMENTS Cloneable {
         .groups = groupCount
     }
 
+    /// Where the whole match (group 0) starts, as a character index.
+    ///
+    /// Fails:   never.
     METHOD start() RETURNS (int64 index) {
         index = .starts[0]
         RETURN (index)
     }
 
+    /// Where the whole match (group 0) ends, as an exclusive character index.
+    ///
+    /// Fails:   never.
     METHOD end() RETURNS (int64 index) {
         index = .ends[0]
         RETURN (index)
     }
 
-    /// The whole matched text (group 0).
+    /// The whole matched text (group 0), as a copy.
+    ///
+    /// Cost:    O(length of the match).
+    /// Fails:   never.
     METHOD text() RETURNS (String matched) {
         matched := .texts[0]->clone()
         RETURN (matched)
     }
 
     /// The number of capture groups in the pattern, not counting group 0.
+    ///
+    /// Fails:   never.
     METHOD groupCount() RETURNS (int32 count) {
         count = .groups
         RETURN (count)
     }
 
-    /// The text of group `n`. FAILURE when `n` is out of range or the group did
-    /// not take part in this match. A group that matched the empty string is
-    /// SUCCESS with "".
+    /// The text of group `n`, as a copy.
+    ///
+    /// FAILURE when `n` is out of range or the group did not take part in this
+    /// match. A group that matched the empty string is SUCCESS with "".
+    ///
+    /// Fails:   STATUS FAILURE when n is outside 0 ... groupCount() or group n
+    ///          did not take part.
     METHOD group(int32 n) RETURNS (String g | STATUS s) {
         IF (n < 0) OR (n > .groups) THEN {
             s = FAILURE(("group $1 is out of range (the pattern has $2)")->format(n, .groups))
@@ -79,8 +107,14 @@ CLASS Match IMPLEMENTS Cloneable {
         RETURN (g)
     }
 
-    /// The text of the group named `name`. FAILURE when no group has that name
-    /// or it did not take part in this match.
+    /// The text of the group named `name`, as a copy.
+    ///
+    /// FAILURE when no group has that name or it did not take part in this
+    /// match.
+    ///
+    /// Cost:    O(groupCount()) name comparisons.
+    /// Fails:   STATUS FAILURE when no group is named name, or it did not take
+    ///          part.
     METHOD group(REFERENCE String name) RETURNS (String g | STATUS s) {
         IF groupNumber(name) THEN {
             int32 n = $=
@@ -95,7 +129,12 @@ CLASS Match IMPLEMENTS Cloneable {
         RETURN (s)
     }
 
-    /// Where group `n` starts. Same FAILURE rule as `group(n)`.
+    /// Where group `n` starts, as a character index.
+    ///
+    /// Same FAILURE rule as `group(n)`.
+    ///
+    /// Fails:   STATUS FAILURE when n is outside 0 ... groupCount() or group n
+    ///          did not take part.
     METHOD groupStart(int32 n) RETURNS (int64 index | STATUS s) {
         IF (n < 0) OR (n > .groups) THEN {
             s = FAILURE(("group $1 is out of range (the pattern has $2)")->format(n, .groups))
@@ -109,7 +148,12 @@ CLASS Match IMPLEMENTS Cloneable {
         RETURN (index)
     }
 
-    /// Where group `n` ends (exclusive). Same FAILURE rule as `group(n)`.
+    /// Where group `n` ends, as an exclusive character index.
+    ///
+    /// Same FAILURE rule as `group(n)`.
+    ///
+    /// Fails:   STATUS FAILURE when n is outside 0 ... groupCount() or group n
+    ///          did not take part.
     METHOD groupEnd(int32 n) RETURNS (int64 index | STATUS s) {
         IF (n < 0) OR (n > .groups) THEN {
             s = FAILURE(("group $1 is out of range (the pattern has $2)")->format(n, .groups))
@@ -124,6 +168,9 @@ CLASS Match IMPLEMENTS Cloneable {
     }
 
     /// An independent copy.
+    ///
+    /// Cost:    O(total length of the group texts and names).
+    /// Fails:   never.
     METHOD clone() RETURNS Match {
         int64[] copyStarts = CREATE(.groups + 1)
         int64[] copyEnds = CREATE(.groups + 1)
@@ -139,7 +186,18 @@ CLASS Match IMPLEMENTS Cloneable {
         RETURN (copy)
     }
 
+    /// The number of the first group (1 and up) named name.
+    ///
+    /// An unnamed group's name is stored as "", so the empty name is refused
+    /// first: no group is named "", and `${}` in a replacement inserts nothing.
+    ///
+    /// Cost:    O(groupCount()) name comparisons.
+    /// Fails:   STATUS FAILURE when name is empty or no group is named name.
     PRIVATE METHOD groupNumber(REFERENCE String name) RETURNS (int32 n | STATUS s) {
+        IF name->length() == 0 THEN {
+            s = FAILURE("no such group")
+            RETURN (s)
+        }
         FOR (int32 i = 1; i <= .groups; i++) {
             IF .names[i]->equals(name) THEN {
                 n = i

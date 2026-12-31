@@ -1,0 +1,126 @@
+// diagnostics / core / src/I_E_declarations.ev — Section I.E, declarations and
+// bindings: locals, fields, constants, parameters.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIE {
+    INIT() { }
+
+    METHOD sum3(int32 a, int32 b, int32 c) RETURNS int32 {
+        RETURN (a * 100 + b * 10 + c)
+    }
+
+    METHOD minMax(int32 a, int32 b) RETURNS (int32 lo, int32 hi) {
+        IF a < b THEN {
+            lo = a
+            hi = b
+        }
+        ELSE {
+            lo = b
+            hi = a
+        }
+        RETURN (lo, hi)
+    }
+
+    // I.E(b) — a local is initialized where it is declared, by the operator
+    // that says what the binding is: a value, an owned object, a reference.
+    METHOD core_I_E_localsAtDeclaration(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E(b) a local is initialized where it is declared")
+        int32 n = 41
+        n = n + 1
+        r->expectInt("a value local (=)", n, 42)
+        CoreItem owned := CREATE CoreItem(7)
+        r->expectInt("an owning local (:=)", owned->value(), 7)
+        REFERENCE CoreItem seen =@ owned
+        r->expectInt("a reference local (=@) reads the same object", seen->value(), 7)
+    }
+
+    // I.E(e.i) — primitive and String fields are auto-initialized to their
+    // defaults before INIT runs; an unassigned String reads as "".
+    METHOD core_I_E_fieldDefaults(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E(e.i) unassigned fields read their defaults")
+        CoreDefaults d := CREATE CoreDefaults()
+        r->expectInt("an int32 field starts at 0", d.count, 0)
+        r->expectFloat("a float64 field starts at 0.0", d.ratio, 0.0, 0.0)
+        r->expectBool("a boolean field starts FALSE", d.flag, FALSE)
+        r->expectBool("a String field starts as \"\"", d.label->isEmpty(), TRUE)
+    }
+
+    // I.E(f) — a CONSTANT is set at its declaration and read like a field.
+    METHOD core_I_E_constants(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E(f) a CONSTANT holds its declared value")
+        CoreDefaults d := CREATE CoreDefaults()
+        r->expectInt("an int32 CONSTANT", d.LIMIT, 100)
+        // PARKED on gh #446: any read of a CONSTANT String reaches clang (E9028).
+        // Restore this line when it closes:
+        //     r->expectString("a String CONSTANT", d.NAME, "core")
+    }
+
+    // I.E(g) — parameters are positional and every argument is supplied.
+    METHOD core_I_E_positionalParameters(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E(g) arguments bind to parameters by position")
+        r->expectInt("sum3(1, 2, 3) binds a, b, c in order", sum3(1, 2, 3), 123)
+        r->expectInt("sum3(3, 2, 1) is a different call", sum3(3, 2, 1), 321)
+    }
+
+    // gh #485 — Envzn keywords are upper-case, so a lower-case C++ keyword is an
+    // ordinary name: as a local, a parameter, a loop variable and a named return.
+    METHOD core_I_E_cxxKeywordNames(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E a C++ keyword is an ordinary Envzn name")
+        STATUS explicit = SUCCESS
+        r->expectBool("a local named explicit", explicit IS SUCCESS, TRUE)
+        int32 virtual = doubled(21)
+        r->expectInt("a parameter named register", virtual, 42)
+        int64 friend = 0
+        FOR new = 1 TO 3 {
+            friend = friend + new
+        }
+        r->expectInt("a loop variable named new", friend, 6)
+        r->expectInt("a named return called typename", namedReturn(), 42)
+    }
+
+    METHOD doubled(int32 register) RETURNS int32 {
+        RETURN (register * 2)
+    }
+
+    METHOD namedReturn() RETURNS (int32 typename) {
+        typename = 41
+        typename = typename + 1
+        RETURN (typename)
+    }
+
+    // I.E(c) — one new variable per assignment line; the other receivers of a
+    // comma return are declared first.
+    METHOD core_I_E_oneNewNamePerLine(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E(c) extra receivers are declared before the line")
+        int32 hi
+        int32 lo, hi = minMax(9, 4)
+        r->expectInt("the first slot", lo, 4)
+        r->expectInt("the second slot", hi, 9)
+    }
+
+    // Ported from smokes_archived/constantSmoke (I.E).
+    METHOD core_I_E_constantSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E constantSmoke: CONSTANT fields read in and out of the class")
+        Constants c := CREATE Constants()
+        int32 a = c->answer()
+        int32 d = c->doubled()
+        int32 ext = Constants.ANSWER
+        boolean enabled = Constants.ENABLED
+        r->expectInt("a CONSTANT read inside its class", a, 42)
+        r->expectInt("a CONSTANT in an expression", d, 84)
+        r->expectInt("Constants.ANSWER from outside", ext, 42)
+        r->expectBool("Constants.ENABLED from outside", enabled, TRUE)
+    }
+
+    // Ported from smokes_archived/fixedConstSmoke (I.E).
+    METHOD core_I_E_fixedConstSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.E fixedConstSmoke: fixed-size CONSTANT arrays of octets, enums and structs")
+        Holder h := CREATE Holder()
+        r->expectBool("every fixed-size CONSTANT reads back", h->selfTest(), TRUE)
+    }
+}

@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0505] extern:bad-form: "form" must be shared, static or source
+  in m0505/m0505.json, "external-dependencies"[0], "form"
+  'dynamic'
+
+  Example:    "form": "dynamic"
+  Corrected:  "form": "shared"
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

@@ -1,0 +1,24 @@
+// ModeFlipHolder.ev — a type the surf_I_I_vi_modeFlipSmoke case uses, ported from smokes/modeFlipSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// modeFlipSmoke / ModeFlipHolder.ev — owns a ModeFlipCounter so we have something to
+// take a REFERENCE-source from for the mode flip.
+
+MODULE surface
+
+CLASS ModeFlipHolder {
+    INTERNAL ModeFlipCounter stored
+
+    INIT() {
+        .stored := CREATE ModeFlipCounter()
+    }
+
+    // Returns a non-owning mutable handle anchored on SELF (Bug #33
+    // condition 1). MUTABLE so the caller can drive bump() through it.
+    METHOD storedRef() RETURNS MUTABLE REFERENCE ModeFlipCounter {
+        RETURN (.stored)
+    }
+}

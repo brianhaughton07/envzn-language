@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0206] manifest:cannot-read: epm can't read a file
+  in unread/unread.json
+  File.read: cannot open 'unread/unread.json': Permission denied
+
+  Example:    chmod 000 hello.json && epm build
+  Corrected:  chmod u+r <the file named above>
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)

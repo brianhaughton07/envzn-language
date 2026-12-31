@@ -1,0 +1,42 @@
+// Widget.ev — a type the surf_I_E_e_fieldAutoInit case uses, ported from smokes/a1_I_E_e_fieldAutoInit.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// The example, VERBATIM from Constitution I.E(e.i) — plus readers so Main.ev can
+// observe the auto-initialised values. The four field declarations and the INIT
+// body are exactly as the constitution prints them.
+MODULE surface
+
+CLASS Widget {
+    int32 count                    // auto-initialized to 0 before INIT
+    String name                    // auto-initialized to "" before INIT
+    ByteBuffer blob                // auto-initialized to empty before INIT
+    Buffer buf                     // class-typed — NOT auto-initialized
+
+    INIT() {
+        .buf := CREATE Buffer(64)  // must be assigned on every path, or compile error
+    }
+
+    METHOD countOf() RETURNS int64 { RETURN (.count) }
+    // The String field is observed BOTH ways: in place, and copied out through
+    // an accessor that RETURNS it. The second one segfaulted until gh #183 was
+    // fixed (2026-08-12) — the return path spelled the field access textually
+    // and so skipped the lazy materialisation every other read goes through, so
+    // `*this->name` dereferenced a null handle. It is the more important of the
+    // two: an accessor is the most ordinary thing a developer writes next.
+    METHOD nameOf() RETURNS String { RETURN (.name) }
+    METHOD nameLength() RETURNS int64 { RETURN (.name->length()) }
+    METHOD nameIsEmpty() RETURNS boolean { RETURN (.name->isEmpty()) }
+    // The ByteBuffer half of the SAME rule — I.E(e.i) names both containers, and
+    // the analyzer only implemented the String one: `ByteBuffer blob` was rejected
+    // by E2079 (needs an INIT assignment) and E2080 (may be EMPTY), the second of
+    // which prescribed a remedy — `IS VALID` — that is itself E6068 on an
+    // always-present type. So the two diagnostics contradicted each other and the
+    // only way out was the INIT assignment I.E(e.ii) exists to avoid. gh #209.
+    // Read both ways, like the String field, for the same gh #183 reason.
+    METHOD blobOf() RETURNS ByteBuffer { RETURN (.blob) }
+    METHOD blobSize() RETURNS int64 { RETURN (.blob->size()) }
+    METHOD bufCapacity() RETURNS int32 { RETURN (.buf->capacity()) }
+}

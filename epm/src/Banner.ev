@@ -1,0 +1,46 @@
+// Banner.ev — the `[tool]` line, printed only once a step is.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A build, plan or package used to print its `[tool]` banner first, so a run
+// that failed before doing anything still opened with a line of versions above
+// the one line that mattered. No banner on an error (design R5): the banner
+// waits until the first progress line, prints just before it, and never prints
+// at all for a run that stops before any step.
+
+MODULE epm
+
+/// The `[tool]` banner of one build, plan or package, printed lazily.
+///
+/// Passed as `MUTABLE REFERENCE Banner` (as BuildLedger is), because the
+/// dispatch chain under `Main.start()` is non-`MODIFY`.
+FINAL CLASS Banner {
+    // The banner line, or "" under --quiet.
+    PRIVATE String text
+    // Whether the banner has had its chance to print.
+    PRIVATE boolean printed
+
+    /// Creates a banner that has not printed yet.
+    ///
+    /// text is the `[tool]` line, or "" when there is none to print (--quiet).
+    ///
+    /// Fails:   never.
+    INIT(REFERENCE String text) {
+        .text := DUPLICATE text
+        .printed = FALSE
+    }
+
+    /// Prints one progress line on stdout, with the banner first if it has
+    /// not printed yet.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD print(REFERENCE String stepLine) {
+        IF NOT .printed THEN {
+            .printed = TRUE
+            IF .text->length() > 0 THEN { Stdio->printline(.text) }
+        }
+        Stdio->printline(stepLine)
+    }
+}

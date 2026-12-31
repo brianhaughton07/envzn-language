@@ -1,0 +1,27 @@
+// diagnostics / surface / src/I_N_alias_function.ev — Section I.N(d.iv), ALIAS Namespace.function: one namespace function, bare-callable in this file.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// ALIAS is file-scoped (I.N(d.iv)): this file, and only this file, calls cubeRoot bare.
+ALIAS Math.cubeRoot
+
+CLASS SurfINAliasFunction {
+    INIT() { }
+
+    // aliasFuncSmoke — #48 ALIAS namespace-function form.
+    // `ALIAS Math.cubeRoot` binds the bare name `cubeRoot` to the kernel namespace
+    // function `Math.cubeRoot` for this file — after the alias the `Math.` qualifier
+    // is no longer required.
+    //
+    // Ported from smokes/aliasFuncSmoke.
+    METHOD surf_I_N_aliasFuncSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("aliasFuncSmoke: #48 ALIAS — namespace-function form")
+        float64 root = cubeRoot(27.0)
+        boolean near3 = (root > 2.99 AND root < 3.01)
+        r->expectBool("aliased namespace fn cubeRoot(27)=3", near3, TRUE)
+    }
+}

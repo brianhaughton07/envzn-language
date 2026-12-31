@@ -1,0 +1,50 @@
+{
+  "name": "surface",
+  "version": "2.11.0+1a",
+  "target": "executable",
+  "entrypoint": {
+    "start": "surface::Main::start",
+    "options": {
+      "clause": {
+        "type": "String",
+        "positional": true,
+        "help": "run only this Constitution clause and the clauses inside it, e.g. I.D"
+      }
+    }
+  },
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "stdint.h",
+      "EV_strfind_native.h",
+      "errno.h",
+      "fcntl.h",
+      "pthread.h",
+      "signal.h",
+      "stdio.h",
+      "stdlib.h",
+      "sys/stat.h",
+      "string.h",
+      "strings.h",
+      "sys/random.h",
+      "sys/socket.h",
+      "unistd.h",
+      "native.h",
+      "typed_arrays.h"
+    ]
+  },
+  "nativeSources": [
+    "native/native.c",
+    "native/typed_arrays.c"
+  ],
+  "dependencies": [
+    {
+      "name": "evTest",
+      "path": "../../evTest"
+    },
+    {
+      "name": "linkpeer",
+      "path": "linkpeer"
+    }
+  ]
+}

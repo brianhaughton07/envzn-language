@@ -814,11 +814,14 @@ class TypeInferenceMixin(_MixinBase):
             )
         # Declared more than once, and no record of which: choosing here would be a
         # guess, the one the legacy matcher below made. The analyzer must record it.
-        raise CompilerInvariantError(
+        refusal = CompilerInvariantError(
             f"build_ir: a call to {owner.name}.{name}, which is overloaded "
             f"({len(cands)} declarations), has no recorded resolution; the analyzer "
             f"records the overload every call takes (program.call_resolutions)"
         )
+        # The call, so the stage guard's E9039 names its line rather than `:0:0`.
+        refusal.node = call
+        raise refusal
 
     def _instance_copy(self, owner, name, decl):
         """Does:    finds `decl` as `owner` declares it: a template instance's substituted

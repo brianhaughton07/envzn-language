@@ -7,6 +7,10 @@
 */
 MODULE ENVZN
 
+// Whether a blocking call on this thread must raise ProgramStop: the program is stopping and
+// the thread is outside every CLEANUP (EV_stop.h).
+FOREIGN BIND ev_may_raise_stop() RETURNS boolean
+
 /// The thread-safe queue and counters behind a WorkerPool: submitters hand jobs in while the
 /// worker threads take them out. WorkerPool owns it and every worker's loop co-owns it.
 ///
@@ -113,6 +117,8 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     ///
     /// Cost:    O(queue length).
     /// Fails:   STATUS FAILURE when the pool is shut down, or shuts down while a BLOCK submit waits.
+    /// Panics:  ProgramStop when the program is stopping and the submit is a BLOCK one, on
+    ///          entry to or on the way out of its wait; job is not queued.
     MODIFY METHOD submit(TaskStarter job) RETURNS STATUS {
         SYNCHRONIZED .queueLock {
             IF .shutdownFlag THEN {
@@ -126,8 +132,18 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
             }
             ELSE {
                 IF .policy == BackpressurePolicy.BLOCK THEN {
+                    // A blocking call checks for stopping when it is called.
+                    boolean mustStop = FOREIGN::ev_may_raise_stop()
+                    IF mustStop THEN {
+                        PANIC ProgramStop("the program is stopping")
+                    }
                     WHILE (.count >= .capacity) AND (NOT .shutdownFlag) DO {
                         .notFull->wait()
+                    }
+                    // And on the way out of its wait, before anything is taken or given.
+                    boolean stopNow = FOREIGN::ev_may_raise_stop()
+                    IF stopNow THEN {
+                        PANIC ProgramStop("the program is stopping")
                     }
                     IF .shutdownFlag THEN {
                         RETURN (FAILURE("submit on shut-down pool"))
@@ -167,8 +183,11 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     /// Waits for a job, runs it, and reports whether the worker should call again.
     ///
     /// Returns: TRUE after running a job; FALSE once the pool is shut down and the queue is empty.
-    /// Fails:   never; a job's own STATUS is discarded, and a PANIC it does not recover ends
-    ///          the program.
+    /// Fails:   never; a job's own STATUS is discarded.
+    /// Panics:  a PANIC the job does not recover, which leaves through the worker and stops
+    ///          the program (main reports it); the job is counted out of the running jobs
+    ///          first, so awaitIdle is released. ProgramStop from the wait for a job, once the
+    ///          program is stopping.
     MODIFY METHOD processNext() RETURNS boolean {
         // Take a job under the lock, run it with the lock released so other workers and
         // submitters are not held up, then account for it under the lock again.
@@ -192,16 +211,22 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
             .active = .active + 1
             .notFull->notifyOne()
         }
-        // taken owns the job and drops it at method end.
-        IF taken IS VALID THEN {
-            IF taken.job IS VALID THEN {
-                $? := taken.job->start()
+        // taken owns the job and drops it at method end. The job is counted out of .active on
+        // every exit, a PANIC that escapes it included, so awaitIdle never waits on a job that
+        // has already failed.
+        TRY {
+            IF taken IS VALID THEN {
+                IF taken.job IS VALID THEN {
+                    $? := taken.job->start()
+                }
             }
         }
-        SYNCHRONIZED .queueLock {
-            .active = .active - 1
-            IF (.count == 0) AND (.active == 0) THEN {
-                .idleCond->notifyAll()
+        FINALLY {
+            SYNCHRONIZED .queueLock {
+                .active = .active - 1
+                IF (.count == 0) AND (.active == 0) THEN {
+                    .idleCond->notifyAll()
+                }
             }
         }
         RETURN (TRUE)
@@ -221,13 +246,15 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     }
 
 
-    /// Waits until every worker has left its loop, so none touches the core afterward.
+    /// Waits until every worker has left its loop, so none touches the core afterward. It
+    /// waits through a stop (waitThrough): the pool's CLEANUP must not return while a worker
+    /// can still reach the core, and each worker leaves its loop once stopping begins.
     ///
     /// Fails:   never.
     MODIFY METHOD awaitWorkersExit() {
         SYNCHRONIZED .queueLock {
             WHILE .liveWorkers > 0 DO {
-                .exitCond->wait()
+                .exitCond->waitThrough()
             }
         }
     }
@@ -236,11 +263,23 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     /// Waits until nothing is queued or running; the workers keep running.
     ///
     /// Fails:   never.
+    /// Panics:  ProgramStop when the program is stopping, on the call or after the wait.
     MODIFY METHOD awaitIdle() {
+        // A blocking call checks for stopping when it is called.
+        boolean mustStop = FOREIGN::ev_may_raise_stop()
+        IF mustStop THEN {
+            PANIC ProgramStop("the program is stopping")
+        }
         SYNCHRONIZED .queueLock {
             WHILE (.count > 0) OR (.active > 0) DO {
                 .idleCond->wait()
             }
+            // And on the way out of its wait, so a stop is not mistaken for idle.
+            boolean stopNow = FOREIGN::ev_may_raise_stop()
+            IF stopNow THEN {
+                PANIC ProgramStop("the program is stopping")
+            }
+
         }
     }
 

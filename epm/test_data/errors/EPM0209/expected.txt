@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0209] manifest:include-outside: a package.include path leaves the module
+  in incout/incout.json, "package", "include"
+  '../LICENSE'
+
+  Example:    "package": { "include": ["../LICENSE"] }
+  Corrected:  cp ../LICENSE .  then "include": ["LICENSE"]
+  See: docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block

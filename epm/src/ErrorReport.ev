@@ -1,0 +1,132 @@
+// ErrorReport.ev — the one renderer for epm's errors.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// An EpmError says which entry, where, and the facts of this occurrence; the
+// catalog holds the entry's text. This namespace puts the two together in the
+// compiler's resource-diagnostic form (CES, design §3 and R9 — no excerpt, no
+// caret):
+//
+//     error [EPM0202] manifest:no-module: no module in that folder
+//       at the command line: epm build Netwrking
+//       'Netwrking' holds no <name>.json manifest
+//       did you mean: Networking?
+//
+//       Example:    epm build Netwrking
+//       Corrected:  epm build Networking
+//       See: epm/README.md §Examples
+//
+// newError is the only way code outside ErrorCatalog.ev names a code, and
+// report is called by Main alone: helpers return an EpmError, never print.
+
+MODULE epm
+
+/// Builds, renders and reports epm's errors.
+NAMESPACE ErrorReport {
+
+    /// One error that happened, ready to report.
+    ///
+    /// The code is a catalog key, written here as a literal and nowhere else
+    /// outside the catalog, so `epm selftest catalog` can find every code epm emits.
+    ///
+    /// Fails:   never.
+    METHOD newError(REFERENCE String code, REFERENCE String location, REFERENCE String detail,
+                    REFERENCE String suggestion) RETURNS EpmError {
+        EpmError e = CREATE EpmError(DUPLICATE code, DUPLICATE location, DUPLICATE detail, DUPLICATE suggestion)
+        RETURN (e)
+    }
+
+    /// The error's text, its lines joined by "\n", with no trailing newline.
+    ///
+    /// A line with nothing to say (no detail, no suggestion, no example) is left
+    /// out. A code the catalog lacks still renders, as `epm:unknown-code`, with
+    /// its location and detail — reporting an error never crashes.
+    ///
+    /// Cost:    O(n) in the text's length.
+    /// Fails:   never.
+    METHOD render(REFERENCE ErrorCatalog catalog, REFERENCE EpmError e) RETURNS String {
+        DynamicString out := CREATE DynamicString()
+        IF NOT catalog->has(e.code) THEN {
+            $? := out->append(("error [$1] epm:unknown-code: epm reported an error it has no text for")->format(e.code))
+            appendWhere(out, e)
+            RETURN (out->toString())
+        }
+        ErrorEntry entry := catalog->entry(e.code)
+        $? := out->append(("error [$1] $2$: $3")->format(e.code, entry.category, entry.message))
+        appendWhere(out, e)
+        IF e.suggestion->length() > 0 THEN { $? := out->append(("\n  did you mean$: $1?")->format(e.suggestion)) }
+        $? := out->append("\n")
+        IF entry.example->length() > 0 THEN { $? := out->append(("\n  Example$:    $1")->format(entry.example)) }
+        // Exactly one of the two holds a fix (D5): the one, or a numbered list.
+        IF entry.corrected->length() > 0 THEN { $? := out->append(("\n  Corrected$:  $1")->format(entry.corrected)) }
+        ELSE {
+            $? := out->append("\n  Corrected:")
+            FOR i = 0 UNTIL entry.options.length {
+                $? := out->append(("\n    $1. $2")->format(i + 1, entry.options[i]))
+            }
+        }
+        $? := out->append(("\n  See$: $1")->format(entry.see))
+        RETURN (out->toString())
+    }
+
+    /// The exit code an error leaves with (D3): 2 for the command-line block
+    /// (EPM01xx, "called wrong"), 1 for every other.
+    ///
+    /// Fails:   never.
+    METHOD exitCodeOf(REFERENCE String code) RETURNS int32 {
+        IF code->startsWith("EPM01") THEN { RETURN (2) }
+        RETURN (1)
+    }
+
+    /// Writes the error to stderr and returns the code epm should exit with.
+    ///
+    /// Main alone calls this; every helper hands its EpmError back instead.
+    ///
+    /// Fails:   never.
+    METHOD report(REFERENCE ErrorCatalog catalog, REFERENCE EpmError e) RETURNS int32 {
+        Stdio->printlineErr(render(catalog, e))
+        RETURN (exitCodeOf(e.code))
+    }
+
+    /// A file's path as an error names it: relative to the current folder when the file is
+    /// under it (`dep/../mid/mid.json` is `mid/mid.json`, `./epm.lock` is `epm.lock`),
+    /// otherwise as given.
+    ///
+    /// A path that exists is resolved first, so its `..` and `.` steps are gone; one that
+    /// does not keep them, less a leading `./`.
+    ///
+    /// Fails:   never; a current folder that cannot be resolved leaves the path as given.
+    METHOD shownPath(REFERENCE String path) RETURNS String {
+        String full := DUPLICATE path
+        Path given := CREATE Path(path)
+        IF given->resolve() THEN {
+            Path real := $RETURNED
+            full := real->toString()
+        }
+        Path here := CREATE Path(".")
+        IF full->startsWith("/") AND here->exists() THEN {
+            IF here->resolve() THEN {
+                Path abs := $RETURNED
+                String prefix := ("$1/")->format(abs->toString())
+                IF full->startsWith(prefix) THEN {
+                    RETURN (full->substring(prefix->length(), full->length() - prefix->length()))
+                }
+                IF full->equals(abs->toString()) THEN { RETURN (".") }
+            }
+        }
+        IF path->startsWith("./") AND (path->length() > 2) THEN {
+            RETURN (path->substring(2, path->length() - 2))
+        }
+        RETURN (DUPLICATE path)
+    }
+
+    /// Appends the location line, and the detail line when there is one.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD appendWhere(MUTABLE REFERENCE DynamicString out, REFERENCE EpmError e) {
+        $? := out->append(("\n  $1")->format(e.location))
+        IF e.detail->length() > 0 THEN { $? := out->append(("\n  $1")->format(e.detail)) }
+    }
+}

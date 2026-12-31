@@ -21,6 +21,7 @@ CLASS ServerControlTest {
         testSetPortIsRead(r)
         testOpenedAndClosedTrackActiveAndServed(r)
         testConnectionRejectedCounts(r)
+        testAWithdrawnAdmissionLeavesNothingInFlight(r)
     }
 
     METHOD testANewControlIsIdle(MUTABLE REFERENCE evTest::TestRunner r) {
@@ -68,5 +69,19 @@ CLASS ServerControlTest {
         control->connectionRejected()
         r->expectInt("two rejections count two", control->rejectedCount(), 2)
         r->expectInt("and a rejection is never active", control->activeCount(), 0)
+    }
+
+    // An admission the pool refused is taken back: in flight returns to 0,
+    // and the connection was never active nor served.
+    METHOD testAWithdrawnAdmissionLeavesNothingInFlight(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        control->connectionAdmitted()
+        control->connectionAdmitted()
+        control->connectionWithdrawn()
+        r->expectInt("two admitted, one withdrawn: one in flight", control->inFlight() INTO int64, 1)
+        control->connectionWithdrawn()
+        r->expectInt("both withdrawn: none in flight", control->inFlight() INTO int64, 0)
+        r->expectInt("a withdrawn connection was never active", control->activeCount(), 0)
+        r->expectInt("nor served", control->servedCount(), 0)
     }
 }

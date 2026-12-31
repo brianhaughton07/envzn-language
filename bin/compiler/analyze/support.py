@@ -253,6 +253,41 @@ def _iter_type_refs(obj):
             yield from _iter_type_refs(getattr(obj, f.name))
 
 
+def _iter_type_refs_located(obj, where=None):
+    """Does:    yields every TypeRef `_iter_type_refs` yields, each paired with the node to
+             report it at: itself when it carries a line, else the nearest enclosing node
+             that does.
+    When:    cross_module_diagnostics._validate_namespaces, the bare/qualified type walk.
+    Expects: obj: any AST value. where: the nearest located node above `obj`, or None.
+    Returns: a generator of (TypeRef, node to report at); the node is None only when
+             nothing above the TypeRef carries a line.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A type the compiler writes after parsing (an exported lambda signature's `T`, copied
+    from the typer) has no position of its own; reported on itself, its diagnostic read
+    `at :0:0`. The construct it was written into is where the developer looks.
+    """
+    if getattr(obj, "line", 0):
+        where = obj
+    if isinstance(obj, TypeRef):
+        yield obj, (obj if getattr(obj, "line", 0) else where)
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_type_refs_located(item, where)
+    elif is_dataclass(obj):
+        skip_first_type = isinstance(obj, MultiAssignStmt) and getattr(
+            obj, "first_is_existing", False
+        )
+        for f in dc_fields(obj):
+            if skip_first_type and f.name == "first_type":
+                continue
+            yield from _iter_type_refs_located(getattr(obj, f.name), where)
+
+
 # The string type-name fields `apply_aliases` rewrites, each paired with the
 # field that holds its module qualifier apart.
 _ALIASABLE_NAME_FIELDS = (("class_name", "class_namespace"), ("type_name", "type_name_namespace"))
@@ -1826,6 +1861,41 @@ def slot_admits(got, want, hier=None, type_params=(), expr=None) -> bool:
     accepted the same would accept what nothing judged.
     """
     return slot_verdict(got, want, hier, type_params, expr) is SlotVerdict.ADMITTED
+
+
+def lambda_result_verdict(got, owed, hier=None, expr=None) -> SlotVerdict:
+    """Does:    judges a lambda's result against the type its receiving signature owes,
+             EXACTLY (I.F.v): `slot_verdict`'s rule, less every implicit conversion
+             between two primitives. A bare literal still takes the owed type.
+    When:    expr_typing._type_lambda_arg, for each result of a lambda literal (E7032).
+    Expects: got: the result's resolved type. owed: the owed resolved type. hier: the
+             TypeHierarchy, or None. expr: the result expression, for the literal rule.
+    Returns: REFUSED for two different primitives (an int16 where an int32 is owed),
+             unless the result is a literal that fits the owed type; otherwise whatever
+             `slot_verdict` answers.
+    Mutates: nothing.
+    Fails:   answers UNDECIDABLE wherever `slot_verdict` does.
+    Errors:  never.
+
+    Why exact: the signature is read from the receiving method, never guessed, so there
+    is exactly one type the lambda can owe. A lambda written as a function with a
+    declared return type must return that type; a widening here would be a conversion
+    no one wrote. An object result still meets its owed type through the hierarchy,
+    which converts nothing.
+    """
+    from compiler.common import primitives
+
+    verdict = slot_verdict(got, owed, hier, (), expr=expr)
+    if verdict is not SlotVerdict.ADMITTED:
+        return verdict
+    gname, wname = head_name(got), head_name(owed)
+    if gname == wname or _one_spelling(got, owed):
+        return verdict
+    if not (primitives.is_active(gname) and primitives.is_active(wname)):
+        return verdict
+    if expr is not None and (_is_literal(expr) or _literal_fits(expr, owed)):
+        return verdict  # a literal takes the owed type, as `int32 n := 0` does
+    return SlotVerdict.REFUSED
 
 
 def slot_verdict(got, want, hier=None, type_params=(), expr=None) -> SlotVerdict:

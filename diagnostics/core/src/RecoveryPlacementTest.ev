@@ -1,0 +1,69 @@
+// diagnostics / core / src/RecoveryPlacementTest.ev — ported from smokes_archived/recoveryPlacementSmoke/RecoveryPlacementTest.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS RecoveryPlacementTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("recovery inside a branch")
+        r->expectInt("inside an IF body", nestedInIf(1), 2)
+        r->expectInt("inside a MATCH arm", inMatchArm(Side.LEFT), 1)
+        r->expectInt("inside a TRY body", inTryBody(5), 4)
+        r->expectInt("inside a RECOVER body", inRecoverBody(0), 2)
+    }
+
+    METHOD nestedInIf(int32 n) RETURNS int32 {
+        int32 got = 0
+        Dog c := CREATE Mutt()
+        IF n > 0 THEN {
+            Mutt m := c
+            got = m->bark()
+        }
+        RETURN (got)
+    }
+
+    METHOD inMatchArm(Side s) RETURNS int32 {
+        int32 got = 0
+        Dog e := CREATE Retriever()
+        MATCH s {
+            WHEN LEFT: {
+                Retriever re := e
+                got = re->bark()
+            }
+            WHEN RIGHT: { got = 100 }
+        }
+        RETURN (got)
+    }
+
+    METHOD inTryBody(int32 z) RETURNS int32 {
+        int32 got = 0
+        Dog f := CREATE Mutt()
+        TRY {
+            int32 q = 10 / z
+            Mutt m := f
+            got = m->bark() + q
+        }
+        RECOVER (MathError e) {
+            got = 50
+        }
+        RETURN (got)
+    }
+
+    METHOD inRecoverBody(int32 z) RETURNS int32 {
+        int32 got = 0
+        Dog g := CREATE Mutt()
+        TRY {
+            got = 10 / z
+        }
+        RECOVER (MathError e) {
+            Mutt m := g
+            got = m->bark()
+        }
+        RETURN (got)
+    }
+}

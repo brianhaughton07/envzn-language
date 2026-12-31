@@ -1,0 +1,54 @@
+// Val.ev — a type the surf_I_K_iv_autoCloneFinalSmoke case uses, ported from smokes/autoCloneFinalSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// autoCloneFinalSmoke / Val.ev — Bug #148 regression.
+//
+// A FINAL CLASS IMPLEMENTS Cloneable with AUTO METHOD clone(). `FINAL` makes
+// clone() inline-eligible (Bug #27 family), but an AUTO method carries an
+// EMPTY AST body — its real deep-copy body is synthesized only at out-of-line
+// emit time. Before the fix, the inliner spliced the empty body, emitting a
+// degenerate `void` stmt-expr at every `v->clone()` call site (clang: "no
+// viable conversion from 'void'"). The fix excludes AUTO methods from
+// `is_inlinable_method`, so clone() stays a normal out-of-line virtual call.
+//
+// Every INIT initializes every field so the synthesized field-by-field deep
+// copy is well-defined (a String field left unset would null-deref in clone()).
+
+MODULE surface
+
+FINAL CLASS Val IMPLEMENTS Cloneable {
+    INTERNAL Kind   kind
+    INTERNAL int64  i
+    INTERNAL String s
+
+    INIT() {
+        .kind = Kind.K_EMPTY
+        .i = 0
+        .s := ""
+    }
+
+    INIT(String value) {
+        .kind = Kind.K_STR
+        .i = 0
+        .s := value
+    }
+
+    INIT(int64 value) {
+        .kind = Kind.K_INT
+        .i = value
+        .s := ""
+    }
+
+    AUTO METHOD clone() { }
+
+    METHOD getI() RETURNS int64 {
+        RETURN (.i)
+    }
+
+    METHOD getKind() RETURNS Kind {
+        RETURN (.kind)
+    }
+}

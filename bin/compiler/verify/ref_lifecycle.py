@@ -431,6 +431,10 @@ def _owner_of(arg):
     # A value MADE in this expression — a
     # CREATE, or a call that returns a new owned value rather than a borrow — is a
     # temporary with no name and no scope. It dies when the statement ends.
+    if isinstance(cur, ir.IrStaticValue) and isinstance(cur.value, ir.IrStringLit):
+        # A lent String literal is stored as a static (#706) but judged as the literal it
+        # was: the language does not promise it lives for the program (Option A).
+        return _owner_of(cur.value)
     if isinstance(cur, ir.IrStaticValue):
         return ("STATIC", cur.key)  # an IDENTITY static: lives for the program
     if isinstance(cur, (ir.IrCreate, ir.IrIdentityThroughLens)) or (

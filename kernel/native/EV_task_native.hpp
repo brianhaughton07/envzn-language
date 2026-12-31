@@ -62,6 +62,15 @@ struct _ev_task_scope {
     EvArr                _tasks{};         // slots of `_ev_thread`, [0, length) live
     std::mutex           _fail_mutex;
     std::exception_ptr   _first_failure;   // first escaping task exception; null if none
+    // This thread's recover-stack top when the CONCURRENT began (EV_handles.hpp). Every
+    // task's PARENT_LINK continues there: a task's failure is raised again at the join,
+    // outside any TRY the body opened after the scope was built, so only the RECOVERs
+    // enclosing the whole CONCURRENT can catch it.
+    const _ev_recover_frame* _parent_top = _ev_rf_top;
+    // Whether the CONCURRENT began inside a drop. A task spawned inside a drop runs as
+    // inside one, so its waits do not raise ProgramStop while the drop that is waiting
+    // for it cannot be unwound (graceful-exit design, P5).
+    bool _in_drop = ::ev_drop_depth() > 0;
 
     _ev_task_scope() = default;
     _ev_task_scope(const _ev_task_scope&)            = delete;
@@ -93,7 +102,9 @@ struct _ev_task_scope {
     // responsible for setting `_ev_current_task`, running the developer's
     // PARALLEL body, and clearing the pointer again.
     //
-    // Does:    starts a thread that runs `body`, and records it in the scope.
+    // Does:    starts a thread that runs `body`, and records it in the scope. The
+    //          thread first links its recover stack to the frames that enclose the
+    //          CONCURRENT, and enters a drop when the CONCURRENT began inside one.
     // When:    each PARALLEL block of the CONCURRENT block.
     // Expects: body: a callable taking no arguments.
     // Returns: nothing.
@@ -108,8 +119,20 @@ struct _ev_task_scope {
         if (ev_arr_reserve(&_tasks, _tasks.length + 1, sizeof(_ev_thread), alignof(_ev_thread)) < 0) {
             std::abort();
         }
+        // DEAD-CANDIDATE 2026-12-30 the body now runs under its recover link and drop state:
+        //     ::new (static_cast<void*>(static_cast<_ev_thread*>(_tasks.data) + _tasks.length))
+        //         _ev_thread(std::forward<Body>(body));
+        const _ev_recover_frame* parent_top = _parent_top;
         ::new (static_cast<void*>(static_cast<_ev_thread*>(_tasks.data) + _tasks.length))
-            _ev_thread(std::forward<Body>(body));
+            _ev_thread([parent_top, in_drop = _in_drop, b = std::forward<Body>(body)]() mutable {
+                _ev_parent_link_guard link(parent_top);
+                if (in_drop) {
+                    _ev_drop_guard drop;   // the spawner's drop, inherited
+                    b();
+                } else {
+                    b();
+                }
+            });
         _tasks.length += 1;
     }
 
@@ -135,6 +158,18 @@ struct _ev_task_scope {
     // Panics:  the first failure a PARALLEL body let escape, raised on this
     //          thread: it unwinds the enclosing frames, runs their CLEANUPs, and
     //          an enclosing RECOVER can catch it.
+    // Does:    joins every thread, raising nothing: a captured failure stays
+    //          captured, and the destructor drops it.
+    // When:    `_ev_scope_join_guard`'s destructor, while the CONCURRENT body
+    //          unwinds, so every task has ended before a local it can name drops.
+    // Expects: nothing.
+    // Returns: nothing.
+    // Frees:   nothing.
+    // Fails:   never. join_all joins only a thread that is still joinable, so a
+    //          second call (the later join_and_propagate, the destructor) is a no-op.
+    // Panics:  never.
+    void join_all_for_unwind() noexcept { join_all(); }
+
     void join_and_propagate() {
         join_all();
         if (_first_failure) {
@@ -158,6 +193,26 @@ private:
             if (t[i].joinable()) t[i].join();
         }
     }
+};
+
+// `_ev_scope_join_guard`: joins a CONCURRENT's tasks when the body's scope ends, at the
+// body's own block level (gh #753). The emitter declares one right after each top-level
+// statement of the body that spawns on the scope, so it is destroyed BEFORE every
+// local declared ahead of it, which the spawned tasks capture by reference. On the
+// normal path the tasks were already joined by `join_and_propagate()`, and the join is
+// a no-op; on an unwind (a PANIC in the body itself) it is the join that keeps a task
+// from reading a dropped local.
+//
+// Does:    joins every task of `s`, on destruction.
+// When:    the end of the CONCURRENT body's block, normally or by unwinding.
+// Expects: s: the enclosing scope, which outlives the guard.
+// Returns: nothing.
+// Frees:   nothing.
+// Fails:   never.
+// Panics:  never.
+struct _ev_scope_join_guard {
+    _ev_task_scope& s;
+    ~_ev_scope_join_guard() noexcept { s.join_all_for_unwind(); }
 };
 
 // The name of the current task, which every PANIC records at the point it is

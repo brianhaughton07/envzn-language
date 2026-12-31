@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_diagnostics.sh (DEV in compiler-development/, PROD in bin/ — promote payload since 2026-10-17)
+# run_diagnostics.sh
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
@@ -124,7 +124,7 @@ EPM="$ROOT/bin/epm"
 }
 
 # The compiler under test follows this script's own location, like run_smokes.sh:
-# compiler-development/ builds with the DEV compiler, bin/ with PROD. Before it
+# the development copy builds with the DEV compiler, bin/ with PROD. Before it
 # rode the promote payload this script lived only in bin/ and left the choice to
 # epm, which is PROD.
 case "$(cd "$(dirname "$0")" && pwd)" in
@@ -290,7 +290,6 @@ if [ "$LEVEL" -lt 1 ] || [ "$LEVEL" -gt 5 ]; then
     echo "run_diagnostics.sh: there is no level $LEVEL."
     echo "  Levels 1 (functional), 2 (core), 3 (surface), 4 (exhaustive) and"
     echo "  5 (robustness) are implemented."
-    echo "  The tier map is in docs/specifications-drafted/diagnostics-levels-2-3-design.md."
     exit 2
 fi
 # Every level runs the levels below it first, so the level asked for is the

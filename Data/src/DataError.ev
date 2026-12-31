@@ -1,12 +1,16 @@
-// DataError.ev
+// DataError.ev — the error Data PANICs with on a caller defect.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Data
 
+/// The error Data PANICs with on a caller defect, such as a column name the
+/// frame does not have.
 CLASS DataError EXTENDS Error {
+    /// Creates the error with message.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

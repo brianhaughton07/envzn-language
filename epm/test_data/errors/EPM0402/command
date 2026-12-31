@@ -1,0 +1,1 @@
+EV_COMPILER=$CASE/tc/bin/evc EV_EVBUILD=$CASE/tc/tools/evbuild.py REAL_EVBUILD=$ROOT/epm/tools/evbuild.py FAKE_CC=$CASE/tc/fakecc build app

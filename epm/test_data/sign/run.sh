@@ -53,7 +53,8 @@ chmod 0444 "$tree/bin/hello"; chmod 0555 "$tree/bin"
 out="$("$epm" selftest sign "$tree" 2>&1)"; code=$?
 chmod 0755 "$tree/bin" "$tree/bin/hello"
 check "exit 1" "$code" "1"
-check "names bin/hello" "$(printf '%s' "$out" | grep -c "Signer: codesign failed.*bin/hello")" "1"
+check "reports EPM0717" "$(printf '%s' "$out" | grep -c "^error \[EPM0717\]")" "1"
+check "names bin/hello" "$(printf '%s' "$out" | grep -c "^  in .*/bin/hello$")" "1"
 
 if [ "$failures" -ne 0 ]; then echo "sign: $failures check(s) FAILED"; exit 1; fi
 echo "sign: all checks passed"

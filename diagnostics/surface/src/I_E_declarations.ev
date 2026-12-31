@@ -1,0 +1,100 @@
+// diagnostics / surface / src/I_E_declarations.ev — Section I.E, declarations: fields, parameters and their defaults.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIE {
+    INIT() { }
+
+    // a1_I_E_e_fieldAutoInit — which fields are auto-initialised (I.E(e.i)).
+    //
+    // COVERS: I.E.e.i
+    //
+    // The example is in Widget.ev, verbatim. The rule draws a line the reader must
+    // not get wrong: PRIMITIVE and String fields are auto-initialised before INIT
+    // runs (0 and ""), while a CLASS-typed field is NOT — so it has to be assigned on
+    // every path through INIT or the class is rejected.
+    //
+    // The auto-initialised values are exactly what a smoke can check, and they are
+    // worth checking: "auto-initialized to 0" is a claim about observable state, not
+    // about syntax. If a field ever came through as garbage this is what would catch it.
+    //
+    // THE PART THAT WAS BROKEN, kept as the load-bearing case. Reading the field IN
+    // PLACE (length/isEmpty inside the class) always worked; an accessor that
+    // RETURNS the auto-initialised field used to segfault — gh #183, found by
+    // writing this smoke the obvious way first and fixed 2026-08-12. So the rule's
+    // claim is now pinned end to end: the field answers length 0 where it sits AND
+    // survives being copied out, which is what "auto-initialized to \"\"" has to
+    // mean if it means anything. Do not drop `nameOf()`; it is the regression.
+    //
+    // Ported from smokes/a1_I_E_e_fieldAutoInit.
+    METHOD surf_I_E_e_fieldAutoInit(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_E_e_fieldAutoInit")
+
+        Widget w := CREATE Widget()
+
+        // The two auto-initialised fields hold the values the rule promises,
+        // even though INIT never touched them.
+        r->expectBool("w->countOf() != 0", w->countOf() != 0, FALSE)
+        // gh #183 FIRST, and the ORDER IS LOAD-BEARING. The bug only bites while
+        // the field has never been read: the in-place readers below materialise
+        // it, so calling either of them first makes this check pass on a compiler
+        // that still has the defect. Written the other way round this smoke was
+        // green against the broken emitter. Do not reorder.
+        String n := w->nameOf()
+        r->expectBool("n->length() != 0", n->length() != 0, FALSE)
+        r->expectBool("n->isEmpty()", n->isEmpty(), TRUE)
+        // The same field read IN PLACE — the path that always worked.
+        r->expectBool("w->nameLength() != 0", w->nameLength() != 0, FALSE)
+        r->expectBool("w->nameIsEmpty()", w->nameIsEmpty(), TRUE)
+        // The ByteBuffer half of I.E(e.i), gh #209. Until it was fixed this class
+        // did not COMPILE at all — the rule names both containers and the analyzer
+        // exempted only `String`, so the declaration above was rejected before any
+        // of these assertions could run. Returned-then-in-place for the same
+        // ordering reason as the String field.
+        ByteBuffer b := w->blobOf()
+        r->expectBool("b->size() != 0", b->size() != 0, FALSE)
+        r->expectBool("w->blobSize() != 0", w->blobSize() != 0, FALSE)
+        // The class-typed field was assigned by INIT, as the rule requires.
+        r->expectBool("w->bufCapacity() != 64", w->bufCapacity() != 64, FALSE)
+    }
+
+    // a1_I_E_g_positionalParams — parameters are positional (I.E(g)).
+    //
+    // COVERS: I.E.g
+    //
+    // I.E(g) used to say a parameter "may carry a default value" and that a call
+    // could use "named-argument style". Neither parses:
+    //
+    //   METHOD greet(String name, int32 times = 1)   -> expected IDENT but got ASSIGN
+    //   obj->greet(name = "Ada")                     -> E1009 parse:expression
+    //   CREATE Point(x = 3, y = 4)                   -> E1009  (STRUCT construction)
+    //   INIT(int32 px, int32 py, int32 scale = 1)    -> expected IDENT but got ASSIGN
+    //
+    // Defaults are not intended for V1 (Brian, 2026-08-06), so the rule and its
+    // examples were corrected across I.E(g), I.J.iv(a) (STRUCT) and I.K.i(a) (INIT).
+    // This smoke pins what the rule NOW says, so the claim and the compiler cannot
+    // drift apart again: every call is positional and supplies every argument, and
+    // an omitted argument is spelled as a second OVERLOAD.
+    //
+    // Ported from smokes/a1_I_E_g_positionalParams.
+    METHOD surf_I_E_g_positionalParams(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_E_g_positionalParams")
+
+        Greeter obj := CREATE Greeter()
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        // METHOD greet(String name, int32 times) RETURNS STATUS { ... }   // type before name, as a local
+        // obj->greet("Ada", 3)               // positional — every argument supplied
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        r->expectBool("obj->greet(\"Ada\", 3) != 3", obj->greet("Ada", 3) != 3, FALSE)
+
+        // The overload is what replaces a default: same name, fewer parameters,
+        // resolved by argument count.
+        r->expectBool("obj->greet(\"Ada\") != 1", obj->greet("Ada") != 1, FALSE)
+    }
+}

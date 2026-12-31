@@ -1,0 +1,7 @@
+exit: 2
+error [EPM0108] cli:git-url-no-name: can't tell the package name from the git URL
+  at the command line: epm add @1.0.0
+
+  Example:    epm add @1.0.0
+  Corrected:  epm add https://github.com/owner/repo@1.0.0
+  See: epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)

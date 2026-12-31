@@ -1,0 +1,38 @@
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A pull-reconstruct target read from a two-element JSON array, `[a, b]`: JsonGrammarTest
+// drives the whole-document Codec entries with it.
+MODULE JsonTest
+
+CLASS JsonIntPair IMPLEMENTS Reconstructable {
+    int64 first
+    int64 second
+
+    INIT() {
+        .first = 0
+        .second = 0
+    }
+
+    MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS {
+        $? = source->beginArray()
+        int64[] got := CREATE(2)
+        REPEAT {
+            boolean more = FALSE
+            IF source->nextElement() THEN { more = $= } ELSE { RETURN (FAILURE($!)) }
+            IF NOT more THEN { BREAK }
+            IF source->readInt64() THEN {
+                int64 v = $=
+                got[got.length] = v
+            }
+            ELSE { RETURN (FAILURE($!)) }
+        }
+        IF got.length != 2 THEN { RETURN (FAILURE("JsonIntPair: expected two elements")) }
+        .first = got[0]
+        .second = got[1]
+        RETURN (RESTORE())
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS { RETURN (SUCCESS) }
+}

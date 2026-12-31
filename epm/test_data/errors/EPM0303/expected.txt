@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0303] deps:cycle: dependencies form a cycle
+  in C2/C2.json, "dependencies"
+  'C1' depends on itself through 'C2'
+
+  Example:    A.json lists { "name": "B", … } and B.json lists { "name": "A", … }
+  Corrected:  in B, epm remove A
+  See: epm/docs/DESIGN.md §§5 — Resolution model (V1)

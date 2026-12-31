@@ -1,0 +1,16 @@
+// VaultGrandchild.ev — a type the surf_I_K_iii_b_accessModifiers case uses, ported from smokes/a1_I_K_iii_b_accessModifiers.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS VaultGrandchild EXTENDS VaultChild {
+
+    INIT(int64 s, int32 tag) { SUPER(s, tag) }
+
+    METHOD grandchildReadsLevel() RETURNS int32 { RETURN (.level) }
+
+    METHOD grandchildCallsProtected() RETURNS int32 { RETURN (levelTimes(4)) }
+}

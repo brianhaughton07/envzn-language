@@ -1,0 +1,458 @@
+// ErrorCatalog.ev — every epm error code and its text, in one file.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// The single place an epm error's text lives (design R8): one entry per code, in
+// code order, each call beginning with its code, so a search for the quoted code
+// finds it here and nowhere else. Code outside this file names a code only as the
+// first argument of ErrorReport.newError; `epm selftest catalog` enforces both.
+//
+// Compiled in (design D1): epm is one binary that must be able to report a broken
+// install, so its messages cannot depend on a data file found next to it.
+//
+// The text is Appendix B of docs/specifications-drafted/epm-error-messages-design.md.
+// A See reference keeps its heading verbatim, backticks included, because the
+// validator compares it to the heading line exactly. Codes retired by the Phase 1
+// rulings (B.4) are never reused.
+
+MODULE epm
+
+/// Every epm error code and its entry, built once and read-only after.
+CLASS ErrorCatalog {
+    // Code → entry.
+    PRIVATE Dictionary[String, ErrorEntry, DefaultHasher[String]] entries
+    // The codes in code order, which a Dictionary does not keep.
+    PRIVATE String[] order
+
+    /// Builds the catalog: every code, in code order.
+    ///
+    /// Cost:    O(n) in the number of codes.
+    /// Fails:   never.
+    INIT() {
+        .entries := CREATE ChainedHashDictionary[String, ErrorEntry, DefaultHasher[String]]()
+        // The fix list of an entry that has one `corrected` instead.
+        String[] none
+
+        // ── EPM01xx — the command line (exit 2) ──
+        add("EPM0101", "cli:add-form", "epm add needs a git URL and a version",
+            "epm add foo",
+            "", ["epm add https://github.com/owner/foo@^1.2.0", "epm add foo --path ../foo"],
+            "epm/README.md §Examples", FALSE)
+        add("EPM0102", "cli:clean-needs-target", "epm clean needs a module, a workspace or --cache",
+            "epm clean",
+            "", ["epm clean .  (this module)", "epm clean envzn  (a workspace)", "epm clean --cache"],
+            "epm/README.md §Examples", FALSE)
+        add("EPM0103", "cli:bad-module-name", "not a valid module name",
+            "epm new my-app",
+            "epm new my_app", none,
+            "epm/README.md §Creating a module", FALSE)
+        add("EPM0104", "cli:folder-exists", "a folder by that name already exists",
+            "epm new hello  (./hello already exists)",
+            "", ["cd hello && epm init", "epm new hello2"],
+            "epm/README.md §Creating a module", FALSE)
+        add("EPM0105", "cli:not-a-dependency", "not a dependency of this module",
+            "epm remove Netwrking",
+            "epm remove Networking", none,
+            "epm/README.md §Examples", TRUE)
+        add("EPM0106", "cli:one-profile", "choose one of --dev, --prod or --optimized",
+            "epm build --dev --prod",
+            "epm build --prod", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0107", "cli:ambiguous-target", "names both a folder and a workspace",
+            "epm build envzn  (a folder ./envzn is here too)",
+            "", ["name the folder as a path: ./envzn", "rename the folder, so the word names only the workspace: mv envzn envzn-src"],
+            "docs/specifications-drafted/epm-package-publish-design.md §20.2 Resolving a word", FALSE)
+        add("EPM0108", "cli:git-url-no-name", "can't tell the package name from the git URL",
+            "epm add @1.0.0",
+            "epm add https://github.com/owner/repo@1.0.0", none,
+            "epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)", FALSE)
+        add("EPM0109", "cli:path-needs-folder", "--path needs a folder",
+            "epm add foo --path \"\"",
+            "epm add foo --path ../foo", none,
+            "epm/README.md §Examples", FALSE)
+        add("EPM0110", "cli:format-not-built", "that package format isn't available yet",
+            "epm package --format oci",
+            "epm package --format tarball", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §14. Phases — each one ships something usable", FALSE)
+        add("EPM0112", "cli:selftest-no-check", "epm selftest needs the name of a check",
+            "epm selftest",
+            "epm selftest semver", none,
+            "epm/CLAUDE.md §Hidden test harness in `Main.ev`", FALSE)
+        add("EPM0113", "cli:selftest-unknown", "no selftest check by that name",
+            "epm selftest semvr",
+            "epm selftest semver", none,
+            "epm/CLAUDE.md §Hidden test harness in `Main.ev`", TRUE)
+        add("EPM0114", "cli:selftest-words", "that selftest check takes a different number of words",
+            "epm selftest json",
+            "epm selftest json epm/epm.json", none,
+            "epm/CLAUDE.md §Hidden test harness in `Main.ev`", FALSE)
+        add("EPM0115", "cli:bad-source-date-epoch", "SOURCE_DATE_EPOCH is not a whole number of seconds",
+            "SOURCE_DATE_EPOCH=yesterday epm selftest tar stage out.tar.gz",
+            "SOURCE_DATE_EPOCH=$(date +%s) epm selftest tar stage out.tar.gz", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)", FALSE)
+        add("EPM0116", "cli:bad-folder-name", "this folder's name is not a valid module name",
+            "cd my-app && epm init",
+            "", ["rename the folder: cd .. && mv my-app my_app && cd my_app && epm init", "scaffold a new folder: epm init my_app"],
+            "epm/CLAUDE.md §Arguments, exit codes and the scaffold", FALSE)
+
+        // ── EPM02xx — the manifest ──
+        add("EPM0201", "manifest:bad-json", "the file is not valid JSON",
+            "{ \"name\": \"hello\",  in hello.json",
+            "{ \"name\": \"hello\", \"version\": \"0.0.0\", \"target\": \"executable\" }", none,
+            "epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)", FALSE)
+        add("EPM0202", "manifest:no-module", "no module in that folder",
+            "epm build Netwrking",
+            "epm build Networking", none,
+            "epm/README.md §Examples", TRUE)
+        add("EPM0203", "manifest:missing-field", "the manifest needs a name and a version",
+            "{ \"name\": \"hello\", \"target\": \"executable\" }",
+            "{ \"name\": \"hello\", \"version\": \"0.1.0\", \"target\": \"executable\" }", none,
+            "epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)", FALSE)
+        add("EPM0204", "manifest:already-exists", "this folder already has a manifest",
+            "epm init  (hello.json is already here)",
+            "epm build", none,
+            "epm/README.md §Creating a module", FALSE)
+        add("EPM0205", "manifest:bad-lock", "epm.lock is not valid JSON",
+            "epm install  (epm.lock was cut off mid-write)",
+            "rm epm.lock && epm install", none,
+            "epm/docs/DESIGN.md §§6 — Lockfile (`epm.lock`)", FALSE)
+        add("EPM0206", "manifest:cannot-read", "epm can't read a file",
+            "chmod 000 hello.json && epm build",
+            "chmod u+r <the file named above>", none,
+            "epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)", FALSE)
+        add("EPM0207", "manifest:cannot-write", "epm can't write a file or folder",
+            "chmod a-w hello.json && epm remove Json",
+            "chmod u+w <the file or folder named above>", none,
+            "epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)", FALSE)
+        add("EPM0208", "manifest:include-missing", "a package.include file does not exist",
+            "\"package\": { \"include\": [\"READEM.md\"] }",
+            "\"package\": { \"include\": [\"README.md\"] }", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block", TRUE)
+        add("EPM0209", "manifest:include-outside", "a package.include path leaves the module",
+            "\"package\": { \"include\": [\"../LICENSE\"] }",
+            "cp ../LICENSE .  then \"include\": [\"LICENSE\"]", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block", FALSE)
+        add("EPM0210", "manifest:include-symlink", "a package.include path is a symbolic link",
+            "\"package\": { \"include\": [\"docs/guide.md\"] }  (guide.md is a link)",
+            "cp docs/guide.md docs/guide.tmp && mv docs/guide.tmp docs/guide.md", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block", FALSE)
+        add("EPM0211", "manifest:include-folder", "a package.include path is a folder",
+            "\"package\": { \"include\": [\"docs\"] }",
+            "\"package\": { \"include\": [\"docs/guide.md\"] }", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block", FALSE)
+
+        // ── EPM03xx — dependencies ──
+        add("EPM0301", "deps:not-found", "dependency not found",
+            "\"dependencies\": [{ \"name\": \"Nope\", \"version\": \"1.0.0\" }], then epm build",
+            "", ["give it a folder: { \"name\": \"Nope\", \"version\": \"1.0.0\", \"path\": \"../Nope\" }", "epm add https://github.com/owner/Nope@1.0.0"],
+            "epm/docs/DESIGN.md §§5 — Resolution model (V1)", TRUE)
+        add("EPM0302", "deps:version-conflict", "two modules need different versions",
+            "app.json wants { \"name\": \"Json\", \"version\": \"^1.0.0\" }, Data.json wants \"^2.0.0\"",
+            "one range both accept, in Data.json: { \"name\": \"Json\", \"version\": \"^1.0.0\", \"path\": \"../Json\" }", none,
+            "epm/docs/DESIGN.md §§5 — Resolution model (V1)", FALSE)
+        add("EPM0303", "deps:cycle", "dependencies form a cycle",
+            "A.json lists { \"name\": \"B\", … } and B.json lists { \"name\": \"A\", … }",
+            "in B, epm remove A", none,
+            "epm/docs/DESIGN.md §§5 — Resolution model (V1)", FALSE)
+        add("EPM0304", "deps:no-matching-version", "no release matches that version",
+            "epm add https://github.com/owner/repo@9.9.9",
+            "epm add https://github.com/owner/repo@^1.2.0", none,
+            "epm/docs/DESIGN.md §§4 — Versioning & semver (V1)", TRUE)
+        add("EPM0305", "deps:repo-not-found", "no repository at that URL",
+            "epm add https://github.com/owner/no-such-repo@1.0.0",
+            "epm add https://github.com/<owner>/<repo>@1.0.0  (the URL as it appears on GitHub)", none,
+            "epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)", FALSE)
+        add("EPM0306", "deps:name-mismatch", "that folder holds a module with another name",
+            "epm add json --path ../Json",
+            "epm add Json --path ../Json", none,
+            "epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)", TRUE)
+        add("EPM0307", "deps:already-added", "already a dependency",
+            "epm add https://github.com/owner/Json@^2.0.0  (Json is already listed)",
+            "epm remove Json && epm add https://github.com/owner/Json@^2.0.0", none,
+            "epm/README.md §Examples", FALSE)
+        add("EPM0308", "deps:not-github", "the git URL is not a GitHub repository",
+            "epm add https://gitlab.com/owner/repo@1.0.0",
+            "", ["epm add https://github.com/owner/repo@1.0.0", "clone it and use \"path\": \"../repo\""],
+            "epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)", FALSE)
+        add("EPM0309", "deps:unreadable-reply", "GitHub's reply could not be read",
+            "epm install  (GitHub answered with an error page)",
+            "retry later: epm install", none,
+            "epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)", FALSE)
+        add("EPM0310", "deps:too-many-tags", "the repository has too many tags to read",
+            "epm add https://github.com/owner/huge@^1.0.0",
+            "git clone https://github.com/owner/huge ../huge && epm add huge --path ../huge", none,
+            "epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)", FALSE)
+        add("EPM0312", "deps:unpack-failed", "can't unpack the downloaded package",
+            "epm install  (the download was cut off)",
+            "rm .epm/packages/repo@1.0.0.tar.gz && epm install", none,
+            "epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)", FALSE)
+        add("EPM0313", "deps:install-incomplete", "some dependencies could not be installed",
+            "epm install  (one dependency names a tag that does not exist)",
+            "fix the errors above, then epm install", none,
+            "epm/docs/DESIGN.md §§6 — Lockfile (`epm.lock`)", FALSE)
+        add("EPM0315", "deps:offline", "can't reach the git host",
+            "epm install  (no network)",
+            "check the network, then retry: curl -sI https://api.github.com && epm install", none,
+            "epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)", FALSE)
+
+        // ── EPM04xx — building ──
+        add("EPM0401", "build:compile-failed", "module did not compile",
+            "epm build  (src/Main.ev has a type error)",
+            "fix the first error in evc's report, then epm build", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0402", "build:toolchain-not-built", "the toolchain is not built",
+            "epm build in a fresh checkout, before any gmake",
+            "", ["gmake bootstrap  (the kernel and every toolchain module)", "gmake install  (the kernel only)"],
+            "epm/README.md §The toolchain is make's", FALSE)
+        add("EPM0403", "build:toolchain-stale", "a toolchain module changed since it was built",
+            "epm build test after editing Networking/src",
+            "gmake bootstrap", none,
+            "epm/README.md §The toolchain is make's", FALSE)
+        add("EPM0404", "build:emitter-mismatch", "lib/ was built with another emitter",
+            "epm build --emit=llvm  (lib/ was built for cxx)",
+            "", ["gmake bootstrap EMIT=llvm", "epm build --emit=cxx"],
+            "docs/BUILD.md §Choosing the emitter (`EMIT=cxx|llvm`, `--emit=cxx|llvm`)", FALSE)
+        add("EPM0405", "build:no-workspace", "no workspace by that name",
+            "epm build envzm",
+            "", ["epm build envzn  (the workspace that exists)", "create envzm-workspace.json: { \"members\": [\"Json\"] }"],
+            "epm/README.md §Examples", TRUE)
+        add("EPM0406", "build:empty-workspace", "the workspace lists no members",
+            "{ \"members\": [] } in demo-workspace.json",
+            "{ \"members\": [\"Json\", \"Data\"] }", none,
+            "epm/README.md §Examples", FALSE)
+        add("EPM0407", "build:toolchain-target", "make builds the toolchain, not epm",
+            "epm build Networking",
+            "gmake bootstrap", none,
+            "epm/README.md §The toolchain is make's", FALSE)
+        add("EPM0408", "build:toolchain-clean", "make cleans the toolchain, not epm",
+            "epm clean Networking",
+            "gmake clean Networking", none,
+            "epm/README.md §The toolchain is make's", FALSE)
+        add("EPM0409", "build:not-built-yet", "the module has not been built yet",
+            "epm plan in a module never built",
+            "epm build && epm plan", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0410", "build:plan-damaged", "the build plan is not valid JSON",
+            "epm build  (build/module_plan.json was cut off)",
+            "epm build --force", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0411", "build:no-plan-written", "evc finished but wrote no build plan",
+            "epm build  (evc exited 0 without writing build/module_plan.json)",
+            "epm build --force --verbose", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0412", "build:output-missing", "the build did not produce a file it promised",
+            "epm build  (the library it stages was never written)",
+            "epm build --force", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0413", "build:silent-failure", "the C++ compiler failed without a message",
+            "epm build  (clang was killed mid-compile)",
+            "epm build --verbose", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0414", "build:step-failed", "a build step failed",
+            "epm plan --execute  (a compile step fails)",
+            "fix what the output above reports, then epm plan --execute", none,
+            "epm/docs/DESIGN.md §§9 — Build integration & profiles", FALSE)
+        add("EPM0415", "build:cannot-remove", "epm can't remove a build file",
+            "epm clean hello  (hello/build is read-only)",
+            "chmod -R u+w hello/build && epm clean hello", none,
+            "epm/README.md §Examples", FALSE)
+
+        // ── EPM05xx — external C/C++ dependencies ──
+        add("EPM0501", "extern:not-found", "external C/C++ library not found",
+            "\"external-dependencies\": [{ \"package\": \"pcre2\", \"link\": \"library\", \"form\": \"shared\", \"libraries\": [\"pcre2-8\"], \"headers\": [\"pcre2.h\"] }]  (pcre2 not installed)",
+            "", ["install the library with the platform's package manager (the detail names the command)", "export EV_EXTERNAL_<PACKAGE>_PREFIX=<folder holding include/ and lib/>"],
+            "docs/specifications-implemented/external-dependencies-design.md §5.1 The ladder — `resolvePrefix`", FALSE)
+        add("EPM0502", "extern:modules-disagree", "two modules declare one library differently",
+            "app.json: \"form\": \"shared\", Data.json: \"form\": \"static\" for pcre2",
+            "\"form\": \"shared\" in both", none,
+            "docs/specifications-implemented/external-dependencies-design.md §5.4 Several modules, one package — `agree`", FALSE)
+        add("EPM0503", "extern:absorbed-twice", "two modules each build in a copy",
+            "app.json and Data.json both declare pcre2 with \"form\": \"static\"",
+            "\"form\": \"shared\" in one of them", none,
+            "docs/specifications-implemented/external-dependencies-design.md §5.4 Several modules, one package — `agree`", FALSE)
+        add("EPM0504", "extern:bad-link", "\"link\" must be library, framework or system",
+            "\"link\": \"libary\"",
+            "\"link\": \"library\"", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", TRUE)
+        add("EPM0505", "extern:bad-form", "\"form\" must be shared, static or source",
+            "\"form\": \"dynamic\"",
+            "\"form\": \"shared\"", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", TRUE)
+        add("EPM0506", "extern:bad-package-name", "package name must be lowercase letters, digits and -",
+            "\"package\": \"PCRE2\"",
+            "\"package\": \"pcre2\"", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", FALSE)
+        add("EPM0507", "extern:no-headers", "the external library lists no headers",
+            "{ \"package\": \"pcre2\", \"link\": \"library\", \"form\": \"shared\", \"libraries\": [\"pcre2-8\"] }",
+            "add \"headers\": [\"pcre2.h\"]", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", FALSE)
+        add("EPM0508", "extern:no-libraries", "the external library lists no libraries",
+            "{ \"package\": \"pcre2\", \"link\": \"library\", \"form\": \"shared\", \"headers\": [\"pcre2.h\"] }",
+            "add \"libraries\": [\"pcre2-8\"]", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", FALSE)
+        add("EPM0509", "extern:system-no-libraries", "a system link names no libraries",
+            "{ \"package\": \"zlib\", \"link\": \"system\", \"headers\": [\"zlib.h\"] }",
+            "add \"libraries\": [\"z\"]", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", FALSE)
+        add("EPM0510", "extern:framework-unnamed", "a framework link names no framework",
+            "{ \"package\": \"accelerate\", \"link\": \"framework\", \"headers\": [\"Accelerate/Accelerate.h\"] }",
+            "add \"framework\": \"Accelerate\"", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", FALSE)
+        add("EPM0511", "extern:framework-path", "the framework name contains a path",
+            "\"framework\": \"/System/Library/Frameworks/Accelerate.framework\"",
+            "\"framework\": \"Accelerate\"", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key", FALSE)
+        add("EPM0512", "extern:linked-library-gone", "a library the program links to is missing",
+            "epm externals --verify after brew uninstall pcre2",
+            "", ["brew install pcre2", "epm build --force  (link what is installed now)"],
+            "docs/specifications-implemented/external-dependencies-design.md §9. The use cases and the method that implements each", FALSE)
+        add("EPM0515", "extern:bad-library-list", "the known-libraries list is not valid JSON",
+            "epm build  (build-config.json has a trailing comma)",
+            "git checkout epm/build-config.json", none,
+            "docs/specifications-implemented/external-dependencies-design.md §3. Where this lives — epm owns it, evc consumes it", FALSE)
+
+        // ── EPM06xx — the toolchain ──
+        add("EPM0601", "toolchain:tools-missing", "epm can't find its tools folder",
+            "/tmp/epm build  (a copy of epm outside the checkout)",
+            "", ["$ENVZN_ROOT/bin/epm build", "export EV_EVBUILD=$ENVZN_ROOT/epm/tools/evbuild.py"],
+            "epm/CLAUDE.md §`tools/` — Python helpers other parts of the tree call", FALSE)
+        add("EPM0602", "toolchain:setup-failed", "toolchain set-up failed",
+            "epm build  (build-config.json names a clang that is not installed)",
+            "fix what the detail names, then run epm build again", none,
+            "epm/CLAUDE.md §`tools/` — Python helpers other parts of the tree call", FALSE)
+        add("EPM0603", "toolchain:setup-unreadable", "toolchain set-up printed something unreadable",
+            "epm build  (evbuild.py prints a warning before its JSON)",
+            "make the toolchain set-up command print exactly one JSON object", none,
+            "epm/CLAUDE.md §`tools/` — Python helpers other parts of the tree call", FALSE)
+        add("EPM0604", "toolchain:no-compiler", "can't find the Envzn compiler",
+            "env -u EV_COMPILER /tmp/epm build",
+            "export EV_COMPILER=$ENVZN_ROOT/bin/evc", none,
+            "epm/README.md §Finding the compiler", FALSE)
+        add("EPM0605", "toolchain:no-cxx", "the C++ compiler is not installed",
+            "epm build  (the configured clang++ was uninstalled)",
+            "install clang, or point build-config.json at one", none,
+            "epm/docs/DESIGN.md §§14 — Dependencies & environmental prerequisites", FALSE)
+
+        // ── EPM07xx — package, signing, the receipt ──
+        add("EPM0701", "package:library", "a library is not packaged",
+            "epm package in a module with \"target\": \"shared_library\"",
+            "build it instead: epm build --prod  (libraries will publish with epm publish --tag)", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §7.1 Library publish — source, by tag (R6)", FALSE)
+        add("EPM0702", "package:dependency-not-built", "a dependency has not been built",
+            "epm clean Json && epm package",
+            "epm build ../Json && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.4 Steps", FALSE)
+        add("EPM0703", "package:library-not-shipped", "the program needs a library the package doesn't ship",
+            "epm package  (bin/hello links @rpath/libFoo.dylib; Foo is not a dependency)",
+            "add Foo to \"dependencies\": epm add Foo --path ../Foo && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)", FALSE)
+        add("EPM0704", "package:unknown-library", "the program links a library other machines lack",
+            "epm package  (bin/hello links /opt/local/lib/libfoo.dylib)",
+            "", ["link it from $(brew --prefix)/opt and declare it", "link it statically: \"form\": \"static\""],
+            "docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)", FALSE)
+        add("EPM0705", "package:undeclared-formula", "a Homebrew package is not declared as a runtime need",
+            "epm package  (links /opt/homebrew/opt/pcre2/lib/libpcre2-8.dylib)",
+            "in \"nativeDeps\" → \"<name>\": \"runtimePackages\": { \"brew\": [\"<formula>\"] }", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)", FALSE)
+        add("EPM0706", "package:cellar-path", "the program links a versioned Homebrew path",
+            "epm package  (links /opt/homebrew/Cellar/pcre2/10.42/lib/libpcre2-8.dylib)",
+            "export EV_EXTERNAL_PCRE2_PREFIX=$(brew --prefix)/opt/pcre2 && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)", FALSE)
+        add("EPM0708", "package:foreign-homebrew", "the program links another machine's Homebrew",
+            "epm package  (links /usr/local/opt/pcre2 on an Apple-silicon Mac)",
+            "export EV_EXTERNAL_PCRE2_PREFIX=$(brew --prefix)/opt/pcre2 && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)", FALSE)
+        add("EPM0709", "package:not-a-file", "the package holds something that is not a file",
+            "epm package  (a staged lib/ entry is a link to a folder)",
+            "rm -rf dist/ && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)", FALSE)
+        add("EPM0711", "package:path-too-long", "a path is too long for the package",
+            "\"package\": { \"include\": [\"docs/<a 200-character file name>.md\"] }",
+            "shorten the name in \"include\", then epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)", FALSE)
+        add("EPM0712", "package:file-too-large", "a file is larger than 8 GiB",
+            "\"package\": { \"include\": [\"data/huge.bin\"] }  (9 GiB)",
+            "drop it from \"include\", then epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)", FALSE)
+        add("EPM0715", "package:relink-failed", "relinking the program for the package failed",
+            "epm package  (the linker cannot find a library)",
+            "epm package --verbose and fix what the linker reports", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.4 Steps", FALSE)
+        add("EPM0716", "package:copy-failed", "epm can't copy a file into the package",
+            "epm package  (dist/ is on a full disk)",
+            "df -h . && epm package after freeing space", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.4 Steps", FALSE)
+        add("EPM0717", "package:tool-failed", "a macOS developer tool failed",
+            "epm package  (the developer tools are missing)",
+            "xcode-select --install && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.4 Steps", FALSE)
+        add("EPM0721", "package:gzip-failed", "compressing the package failed",
+            "epm package  (gzip is missing from PATH)",
+            "brew install gzip && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)", FALSE)
+        add("EPM0723", "package:source-date-before-1970", "SOURCE_DATE_EPOCH is before 1970",
+            "SOURCE_DATE_EPOCH=-1 epm package",
+            "unset SOURCE_DATE_EPOCH && epm package", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)", FALSE)
+        add("EPM0725", "package:bad-receipt", "the receipt is incomplete or damaged",
+            "epm selftest receipt broken.receipt.json out.json",
+            "epm package  (writes a fresh receipt)", none,
+            "docs/specifications-drafted/epm-package-publish-design.md §4. The shape — three commands, one receipt", FALSE)
+
+        // ── EPM09xx — epm itself ──
+        add("EPM0900", "epm:bug", "epm hit a bug and stopped",
+            "",
+            "report it, with the command you ran and this message", none,
+            "docs/specifications-drafted/epm-error-messages-design.md §4.4 epm never crashes in front of a user", FALSE)
+        add("EPM0901", "epm:self-path", "epm can't find where it is installed",
+            "epm build  (launched in a way the OS cannot report a path for)",
+            "$ENVZN_ROOT/bin/epm build", none,
+            "epm/README.md §The toolchain is make's", FALSE)
+        add("EPM0902", "epm:selftest-failed", "a selftest check failed",
+            "epm selftest semver",
+            "report it, with the output of epm selftest semver", none,
+            "epm/CLAUDE.md §Hidden test harness in `Main.ev`", FALSE)
+    }
+
+    /// Whether code is in the catalog.
+    ///
+    /// Fails:   never.
+    METHOD has(REFERENCE String code) RETURNS boolean {
+        RETURN (.entries->contains(code))
+    }
+
+    /// A copy of code's entry.
+    ///
+    /// Expects: has(code) — a code the catalog lacks is a programmer error.
+    /// Fails:   never; a missing code halts.
+    METHOD entry(REFERENCE String code) RETURNS ErrorEntry {
+        IF .entries->lookup(code) THEN {
+            REFERENCE ErrorEntry found =@ $=
+            ErrorEntry copy := found->clone()
+            RETURN (copy)
+        }
+        UNREACHABLE! => "ErrorCatalog.entry: a code the catalog lacks; check has() first"
+    }
+
+    /// Every code, in code order.
+    ///
+    /// Cost:    O(n) in the number of codes.
+    /// Fails:   never.
+    METHOD codes() RETURNS String[] {
+        String[] all := DUPLICATE .order
+        RETURN (all)
+    }
+
+    /// Records one entry under code, and code at the end of the order.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD add(REFERENCE String code, REFERENCE String category, REFERENCE String message,
+                              REFERENCE String example, REFERENCE String corrected, REFERENCE String[] options,
+                              REFERENCE String see, boolean suggests) {
+        ErrorEntry e := CREATE(category, message, example, corrected, options, see, suggests)
+        $? = .entries->insert(DUPLICATE code, e)
+        .order[.order.length] := DUPLICATE code
+    }
+}

@@ -1,14 +1,13 @@
-// enums.ev
+// enums.ev — the module's enums: HTTP methods, WebSocket roles and WebSocket event kinds.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The HTTP request methods a client may issue (RFC 7231 §4 plus PATCH,
-// RFC 5789). A closed set, so a MATCH over it is exhaustive and a typo
-// cannot reach the wire.
+/// The HTTP request methods a client may issue (RFC 7231 §4 plus PATCH,
+/// RFC 5789). A closed set, so a MATCH over it is exhaustive and a typo
+/// cannot reach the wire.
 ENUM HttpMethod {
     GET,
     HEAD,
@@ -19,16 +18,16 @@ ENUM HttpMethod {
     OPTIONS
 }
 
-// Which end of a WebSocket a frame reader or writer serves (RFC 6455 §5.1):
-// a client masks every frame it sends and a server never does, so each side
-// refuses the other side's kind.
+/// Which end of a WebSocket a frame reader or writer serves (RFC 6455 §5.1):
+/// a client masks every frame it sends and a server never does, so each side
+/// refuses the other side's kind.
 ENUM WebSocketRole {
     CLIENT,
     SERVER
 }
 
-// What a WebSocketFrameReader delivers: a whole data message (its fragments
-// reassembled), or one of the three control frames.
+/// What a WebSocketFrameReader delivers: a whole data message (its fragments
+/// reassembled), or one of the three control frames.
 ENUM WebSocketEventKind {
     MESSAGE,
     PING,

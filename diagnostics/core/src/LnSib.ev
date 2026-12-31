@@ -1,0 +1,11 @@
+// diagnostics / core / src/LnSib.ev — lens fixture (LENS_LOWERING_DESIGN.md §14 F-A: a sibling of LnB, for the false answer).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS LnSib EXTENDS LnA {
+    INIT() { SUPER() }
+}

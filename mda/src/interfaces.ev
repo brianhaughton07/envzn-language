@@ -13,9 +13,18 @@ MODULE mda
 /// frame needs to report shape and count nulls without knowing the cell type.
 INTERFACE IColumn {
     /// The number of cells (rows) in the column.
+    ///
+    /// Fails:   never.
     METHOD length() RETURNS int64
     /// Whether the cell at `i` is null (reads the validity mask, never the cell).
+    ///
+    /// Expects: i in 0 ..< length().
+    /// Fails:   ASSERT! aborts when i is outside 0 ..< length() (Column and
+    ///          TextColumn both check).
     METHOD isNull(int64 i) RETURNS boolean
     /// The number of null cells.
+    ///
+    /// Cost:    O(n), n = length(), in both implementations.
+    /// Fails:   never.
     METHOD nullCount() RETURNS int64
 }

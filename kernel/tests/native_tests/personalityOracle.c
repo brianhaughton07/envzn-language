@@ -16,8 +16,7 @@
  *
  * WRITTEN BEFORE `EV_personality.c` EXISTS, deliberately: this file IS the
  * contract for the surface of `../../native/EV_personality.h`, and it fails to
- * compile until that header exists. Design: `docs/specifications-drafted/
- * try-panic-recover-design.md` §5.2-§5.5a.
+ * compile until that header exists.
  *
  * WHAT IT PINS, and why each one is here rather than assumed:
  *   1. identity is by CONTENT, never by address (§5.2) — the whole reason the

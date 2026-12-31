@@ -1,0 +1,23 @@
+// enums.ev — the Json module's enums: the kinds of token JsonTokenizer hands out, and the layouts JsonWriter writes.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Json
+
+/// What `JsonTokenizer.next()` found. Commas and colons are not tokens: the tokenizer checks
+/// them and steps over them. A KEY is an object member's name; the colon after it has already
+/// been read. END_OF_INPUT comes once the whole document has been read and only whitespace
+/// remains.
+ENUM JsonToken {
+    BEGIN_OBJECT, END_OBJECT, BEGIN_ARRAY, END_ARRAY, KEY, STRING, NUMBER,
+    TRUE_LITERAL, FALSE_LITERAL, NULL_LITERAL, END_OF_INPUT
+}
+
+/// How JsonWriter lays out its text. COMPACT writes no whitespace at all. PRETTY puts each
+/// member and element on its own line, indented two spaces a level, with a space after each
+/// colon; an empty container stays `[]` or `{}`. Layout is not content: a reader sees the same
+/// document either way.
+ENUM JsonLayout {
+    COMPACT, PRETTY
+}

@@ -1,0 +1,18 @@
+// diagnostics / core / src/LnPC.ev — lens fixture (LENS_LOWERING_DESIGN.md §14 F-C).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS LnPC EXTENDS LnPB IMPLEMENTS LnI2 {
+    INIT() { SUPER() }
+
+    METHOD two() RETURNS int32 { RETURN (2) }
+
+    // LnI2.shared() is already supplied by LnPA through LnI1; the C++ emitter does
+    // not see that yet (logged 2026-11-09, lens Phase 1 special cases), so it is
+    // restated here.
+    OVERRIDE METHOD shared() RETURNS int32 { RETURN (SUPER->shared()) }
+}

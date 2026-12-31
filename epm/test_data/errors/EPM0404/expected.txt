@@ -1,0 +1,10 @@
+exit: 1
+error [EPM0404] build:emitter-mismatch: lib/ was built with another emitter
+  at the command line: epm build --emit=llvm
+  lib/ is --emit=cxx; this build asks for --emit=llvm
+
+  Example:    epm build --emit=llvm  (lib/ was built for cxx)
+  Corrected:
+    1. gmake bootstrap EMIT=llvm
+    2. epm build --emit=cxx
+  See: docs/BUILD.md §Choosing the emitter (`EMIT=cxx|llvm`, `--emit=cxx|llvm`)

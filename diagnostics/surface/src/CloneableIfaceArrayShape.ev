@@ -1,0 +1,14 @@
+// CloneableIfaceArrayShape.ev — a type the surf_I_K_iv_cloneableIfaceArraySmoke case uses, ported from smokes/cloneableIfaceArraySmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+/// Bug #308 — an interface EXTENDS Cloneable. Its implementers must be
+/// transitively Cloneable (no forced `IMPLEMENTS Cloneable` diamond), and the
+/// emitted interface gains a covariant `CloneableIfaceArrayShape* clone()` so Array[CloneableIfaceArrayShape]->clone()
+/// resolves the kernel `_ev_adopt_clone<_ev_unique<CloneableIfaceArrayShape>>` correctly.
+INTERFACE CloneableIfaceArrayShape EXTENDS Cloneable {
+    METHOD sides() RETURNS int32
+}

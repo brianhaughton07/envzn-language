@@ -1,0 +1,32 @@
+exit: 2
+error [EPM0112] cli:selftest-no-check: epm selftest needs the name of a check
+  at the command line: epm selftest
+  the checks, and the words each takes, are listed below
+
+  Example:    epm selftest
+  Corrected:  epm selftest semver
+  See: epm/CLAUDE.md §Hidden test harness in `Main.ev`
+  epm selftest semver
+  epm selftest link-header
+  epm selftest update-check
+  epm selftest linked-libraries
+  epm selftest build-words <dir> <word>...
+  epm selftest json <file.json>
+  epm selftest manifest <deps.json> [<out>]
+  epm selftest lockfile <epm.lock> [<out>]
+  epm selftest config <.epmrc> [<out>]
+  epm selftest fetcher <gitUrl> <version>   (live: reaches GitHub)
+  epm selftest download <gitUrl> <range> <cacheDir>   (live: reaches GitHub)
+  epm selftest resolver <deps.json> <baseDir> <cacheDir>
+  epm selftest graph <root-manifest> <baseDir> <cacheDir> [<out.lock>]
+  epm selftest external-deps <manifest> [darwin|linux]
+  epm selftest tar <dir> <out.tar.gz>
+  epm selftest package-toolchain
+  epm selftest toolchain-load
+  epm selftest link-command <folder> [relocatable]
+  epm selftest runtime-check <otool-output-file> <shipped,...>
+  epm selftest sign <staging-dir>
+  epm selftest receipt <in.json> <out.json>
+  epm selftest sbom <epm.lock> <name> <version> <epm-version> <kernel-version> <package:formula:version,...> <out.cdx.json>
+  epm selftest package-block <module-folder>
+  epm selftest catalog <envzn-root>

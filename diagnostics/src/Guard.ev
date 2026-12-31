@@ -1,21 +1,32 @@
-// diagnostics / src/Guard.ev — records its id into a monitor when scope closes.
+// Guard.ev — records its id into a monitor when scope closes.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-//
 
 MODULE diagnostics
 
+/// Notes its id into a Counter when it is torn down, so a test can observe
+/// the order in which CLEANUP ran.
 CLASS Guard {
+    // The id noted on teardown.
     int32 id
+    // The monitor that receives the id.
     PRIVATE SHARED MUTABLE REFERENCE Counter sink
 
+    /// Creates a guard that will note identifier into c on teardown.
+    ///
+    /// Expects: c outlives the guard.
+    /// Fails:   never.
     INIT(int32 identifier, MUTABLE REFERENCE Counter c) {
         .id = identifier
         .sink =@ c
     }
 
+    /// Notes the guard's id into its counter.
+    ///
+    /// Fails:   PANIC MathError when the counter's log overflows int32 (see
+    ///          Counter.note).
     CLEANUP {
         .sink->note(.id)
     }

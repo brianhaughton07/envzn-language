@@ -1,0 +1,72 @@
+// TextColumns.ev — the checked way to adopt `Utf8` buffers built elsewhere.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// An INIT cannot fail with a STATUS, so the check lives here and hands the
+// buffers to `TextColumn`'s adopting INIT only once they meet its Expects.
+MODULE mda
+
+/// The validated way to adopt Arrow `Utf8` buffers built outside the module:
+/// the buffers are checked once, here, so every cell of the column it returns
+/// can be read with `get`.
+NAMESPACE TextColumns {
+    /// Adopts raw Arrow buffers as a TextColumn, checking them first.
+    ///
+    /// `offs` must hold N+1 entries starting at 0, never descending, and ending
+    /// at bs.length; `mask` must be exactly ceil(N/8) bytes; and every cell's
+    /// bytes, null cells included, must be UTF-8 that decodes to valid text
+    /// (the same test `ByteBuffer INTO String` applies). Each cell is checked
+    /// on its own, so a sequence split across two cells is refused even when
+    /// the whole buffer decodes. The buffers are copied.
+    ///
+    /// Cost:    O(N + bytes), one pass over the bytes.
+    /// Fails:   STATUS FAILURE naming the problem, and the cell for a UTF-8
+    ///          failure, when offs is empty, offs[0] is not 0, an offset
+    ///          descends, the last offset is not bs.length, mask.length is not
+    ///          ceil(N/8), or a cell is not valid UTF-8 text.
+    METHOD adopt(REFERENCE int64[] offs, REFERENCE binary[] bs, REFERENCE uint8[] mask) RETURNS (TextColumn column | STATUS s) {
+        int64 count = offs.length
+        IF count < 1 THEN {
+            s = FAILURE("TextColumns.adopt: offsets must have N+1 entries (at least 1)")
+            RETURN (s)
+        }
+        int64 n = count - 1
+        IF mask.length != ((n + 7) RSHIFT 3) THEN {
+            s = FAILURE(("TextColumns.adopt: validity mask has $1 bytes; $2 cells need $3")->format(mask.length, n, (n + 7) RSHIFT 3))
+            RETURN (s)
+        }
+        IF offs[0] != 0 THEN {
+            s = FAILURE(("TextColumns.adopt: offsets must start at 0, not $1")->format(offs[0]))
+            RETURN (s)
+        }
+        IF offs[n] != bs.length THEN {
+            s = FAILURE(("TextColumns.adopt: the last offset is $1 but there are $2 bytes")->format(offs[n], bs.length))
+            RETURN (s)
+        }
+        FOR i = 0 UNTIL n {
+            int64 start = offs[i]
+            int64 len = offs[i + 1] - start
+            IF len < 0 THEN {
+                s = FAILURE(("TextColumns.adopt: offsets descend at cell $1 ($2 then $3)")->format(i, start, offs[i + 1]))
+                RETURN (s)
+            }
+        }
+        FOR i = 0 UNTIL n {
+            int64 start = offs[i]
+            int64 len = offs[i + 1] - start
+            IF len > 0 THEN {
+                IF UTFCodec.decodeUTF8(bs, start, len) THEN {
+                    char32[] cps := $RETURNED
+                }
+                ELSE {
+                    s = FAILURE(("TextColumns.adopt: cell $1 is not valid UTF-8 text")->format(i))
+                    RETURN (s)
+                }
+            }
+        }
+        column := CREATE TextColumn(offs, bs, mask)
+        RETURN (column)
+    }
+}

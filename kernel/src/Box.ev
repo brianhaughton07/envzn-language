@@ -73,8 +73,16 @@ FINAL CLASS Box[T] IMPLEMENTS Cloneable {
     ///
     /// Fails:   never.
     METHOD valueClone() RETURNS T {
-        T copied := DUPLICATE .inner
-        RETURN (copied)
+        WHEN T IS Inoperative {
+            // An opaque payload is move-only; its own clone() is the one
+            // way to copy it.
+            T copied := .inner->clone()
+            RETURN (copied)
+        }
+        ELSE {
+            T copied := DUPLICATE .inner
+            RETURN (copied)
+        }
     }
 
 

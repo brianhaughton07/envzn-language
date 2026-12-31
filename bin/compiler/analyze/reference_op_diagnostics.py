@@ -16,9 +16,9 @@
 #   chained-LHS where the terminal segment is REFERENCE).
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Codes fired: E1111. The helper `_reject_rebind_on_non_reference`
-#   also reports a no-code ValueError for the inverse direction (`=@`
-#   targeting a non-REFERENCE field).
+#   Codes fired: E1111, E3021, E1122 (_reject_rebind_on_non_reference) and
+#   E1125 (_reject_shared_bind_outside_init). `_reject_rebind_on_non_reference`
+#   covers the inverse direction (`=@` targeting a non-REFERENCE field).
 #
 #   Per class, the pass collects the REFERENCE-field name set up front and
 #   tracks REFERENCE locals as they're declared (in source order). It
@@ -50,6 +50,7 @@
 #   _walk_stmt(s, c, ref_fields, ref_locals, src)      — per-stmt dispatch
 #   _fire(stmt, src, c)                                 — E1111 reporter
 #   _reject_rebind_on_non_reference(program)            — the inverse rule
+#   _reject_shared_bind_outside_init(program)           — E1125, SHARED field `=@` off INIT
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.reference_op_diagnostics — E1111 enforcement at every
 SelfAssignStmt / AssignStmt site where the LHS resolves to a REFERENCE.
@@ -76,12 +77,14 @@ from typing import TYPE_CHECKING
 from compiler.analyze.control_flow_scope import (
     executable_bodies,
     index_for,
+    iter_statements,
     member_name,
     statement_blocks,
 )
 from compiler.common import ces, primitives
 from compiler.common.ast_nodes import (
     AssignStmt,
+    InitDecl,
     SelfAssignStmt,
     VarDecl,
     CreateExpr,
@@ -703,3 +706,84 @@ def _reject_rebind_on_non_reference(program: "Program", index=None) -> None:
                     f"REFERENCE field. Use `=` for primitive/value "
                     f"assignment or `:=` for ownership transfer. See E1122."
                 )
+
+
+# ── a SHARED MUTABLE REFERENCE field is bound only in its class's INIT ──
+
+
+def _reject_shared_bind_outside_init(program: "Program", index=None) -> None:
+    """Does:    reports E1125 for an `=@` into a SHARED MUTABLE REFERENCE field anywhere but
+             its own class's INIT.
+    When:    the analyzer pipeline's `shared_bind_outside_init` pass (pipeline_definition);
+             tests/test_shared_bind_outside_init.py.
+    Expects: program: the analyzed Program, its `symbols` built (an AssignStmt's root is
+             found through `bound_assign_targets`). index: the pipeline's node index, or
+             None to build one.
+    Returns: nothing.
+    Mutates: the module-level `_PROGRAM`, for the chain lookups.
+    Fails:   a chain whose links do not resolve is not judged.
+    Errors:  E1125, fatal, so the build fails; with no CES engine, a SyntaxError naming
+             E1125.
+
+    Constitution I.I.vi(c): a SHARED MUTABLE REFERENCE field is bound at INIT from a
+    MUTABLE REFERENCE parameter, and the bind takes a strong count. The one legal form is
+    `.sf =@ <param>` inside the declaring class's own INIT (an extra INIT included); what
+    that form must prove is left to E3048 (verify/shared_ref_flow) and the reference-field
+    checks, untouched here. Every other `=@` into such a field is E1125 (gh #733):
+      - `x.sf =@ y` in any body, `x` a parameter or a local (an AssignStmt chain);
+      - `.a.sf =@ y`, a field of another object reached through SELF (a SelfAssignStmt
+        chain), in any body, INIT included;
+      - `.sf =@ y` in a METHOD, an operator or the CLEANUP of the declaring class.
+    Those binds had no proof (E3048 checks construction sites only) and no lowering (a raw
+    pointer stored into `_ev_shared<T>`, which clang refused, E9028). `=` and `:=` on such
+    a field are other rules'.
+    """
+    _PROGRAM[0] = program
+    index = index_for(program, index, getattr(program, "source_file", "") or "")
+    bound_targets = getattr(getattr(program, "symbols", None), "bound_assign_targets", None) or {}
+    for owner, c, body in executable_bodies(index):
+        in_init = isinstance(owner, InitDecl)
+        for s in iter_statements(body):
+            if getattr(s, "op", None) != "=@":
+                continue
+            if isinstance(s, SelfAssignStmt):
+                chain = getattr(s, "chain", None) or []
+                if chain:
+                    terminal = _terminal_field(_field_named(c, s.field), chain)
+                    where = "through another object, not SELF"
+                else:
+                    terminal = _field_named(c, s.field)
+                    if in_init:
+                        continue  # the legal form: SELF's own field, in its INIT
+                    where = f"in `{member_name(c, owner)}`, which is not an INIT"
+                shown = ".".join([f".{s.field}", *chain])
+            elif isinstance(s, AssignStmt) and s.chain:
+                bound = bound_targets.get(getattr(s, "nid", None))
+                if bound is None:
+                    continue
+                terminal = _terminal_field(
+                    _field_named(_class_of(getattr(bound, "type", bound)), s.chain[0]),
+                    s.chain[1:],
+                )
+                where = f"through `{s.name}`, not SELF"
+                shown = ".".join([s.name, *s.chain])
+            else:
+                continue
+            if terminal is None or not getattr(terminal, "is_mutable_reference", False):
+                continue
+            src = ces.file_of(s) or getattr(c, "source_file", "")
+            line = getattr(s, "line", 0) or 0
+            if ces._ces:
+                ces._ces.report_fatal(
+                    1125,
+                    src,
+                    line,
+                    getattr(s, "col", 0) or 0,
+                    at=s,
+                    detail=f"`{shown}` is a SHARED MUTABLE REFERENCE field, bound {where} — "
+                    f"bind it in its class's INIT and pass the shared object at construction",
+                )
+            raise SyntaxError(
+                f"Line {line}: `{shown} =@` binds a SHARED MUTABLE REFERENCE field outside "
+                f"its class's INIT. See E1125."
+            )

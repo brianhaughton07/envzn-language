@@ -1,0 +1,278 @@
+// CatalogCheck.ev — `epm selftest catalog`, the error catalog's validator.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// The counterpart of the compiler's bin/tests/test_diagnostic_catalog.py
+// (design §7). It reads the catalog and epm's own sources and fails on:
+//
+//   - an entry missing its category, message or See;
+//   - an entry with both or neither of corrected / options, or one option;
+//   - an entry with no example (EPM0900, which no command reaches, is exempt);
+//   - a headline over 12 words or ending in a period, or more than 10% of
+//     headlines at 11 words or more (R7);
+//   - a See reference that does not resolve to a real `#` heading;
+//   - a code literal in epm/src outside ErrorCatalog.ev that is not the first
+//     argument of ErrorReport.newError, or a code newError is given that the
+//     catalog lacks (R8);
+//   - a catalog code emitted nowhere in epm/src;
+//   - a code with no case: a folder epm/test_data/errors/<code>/ holding a
+//     `command`, or an `unreachable.md` saying why no command can reach it
+//     (EPM0900 exempt, as from "example").
+//
+// The last two were STAGED as counts (design §7, "Staged") until the end of
+// Phase 5 (2026-12-18). The report also counts the codes documented as
+// unreachable.
+//
+// The check returns its lines; Main prints them — helpers never print.
+
+MODULE epm
+
+/// Validates the error catalog against itself, its See documents and epm/src.
+CLASS CatalogCheck {
+    // The Envzn repo root; See references and epm/src are read relative to it.
+    PRIVATE String root
+
+    /// Creates a check of the tree rooted at root.
+    ///
+    /// Fails:   never.
+    INIT(REFERENCE String root) {
+        .root := DUPLICATE root
+    }
+
+    /// Runs every check over catalog.
+    ///
+    /// Returns: the report's lines — one `  FAIL …` line per failure, the
+    ///          count of codes documented as unreachable, then
+    ///          `catalog: <n> entries, <f> failures` — and the number of failures.
+    /// Cost:    reads every See document once per reference, and every .ev
+    ///          file in epm/src once.
+    /// Fails:   never; a failure is a line, not a STATUS.
+    METHOD run(REFERENCE ErrorCatalog catalog) RETURNS (String[] lines, int64 failures) {
+        String[] codes := catalog->codes()
+        int64 long = 0
+        FOR code IN codes {
+            ErrorEntry e := catalog->entry(code)
+            checkEntry(code, e, lines)
+            IF wordCount(e.message) >= 11 THEN { long = long + 1 }
+        }
+        // R7: 90% of headlines under 11 words.
+        IF long * 10 > codes.length THEN {
+            lines[lines.length] := ("  FAIL headlines: $1 of $2 have 11 or more words, over 10%")->format(long, codes.length)
+        }
+        String[] emitted
+        scanSources(catalog, lines, emitted)
+
+        // Every code is emitted somewhere and has a case (design §7; both were
+        // staged as counts until the end of Phase 5).
+        int64 unreachable = 0
+        FOR code IN codes {
+            IF NOT contains(emitted, code) THEN { lines[lines.length] := fail(code, "emitted nowhere in epm/src") }
+            // EPM0900 has no case for the reason it has no example: no command
+            // should reach it. Recognised by its category, as in checkEntry.
+            ErrorEntry e := catalog->entry(code)
+            IF e.category->equals("epm:bug") THEN { CONTINUE }
+            String caseDir := ("$1/epm/test_data/errors/$2")->format(.root, code)
+            Path command := CREATE Path(("$1/command")->format(caseDir))
+            Path why := CREATE Path(("$1/unreachable.md")->format(caseDir))
+            IF why->isFile() THEN { unreachable = unreachable + 1 }
+            ELSE IF NOT command->isFile() THEN { lines[lines.length] := fail(code, "no case in epm/test_data/errors/") }
+        }
+        failures = lines.length
+        lines[lines.length] := ("  unreachable: $1 of $2 codes")->format(unreachable, codes.length)
+        lines[lines.length] := ("catalog: $1 entries, $2 failures")->format(codes.length, failures)
+        RETURN (lines, failures)
+    }
+
+    /// Appends one FAIL line for each rule entry e breaks.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD checkEntry(REFERENCE String code, REFERENCE ErrorEntry e, MUTABLE REFERENCE String[] lines) {
+        IF e.category->isEmpty() THEN { lines[lines.length] := fail(code, "no category") }
+        IF e.message->isEmpty() THEN { lines[lines.length] := fail(code, "no message") }
+        IF e.see->isEmpty() THEN { lines[lines.length] := fail(code, "no See reference") }
+        // D5: exactly one remedy — the one fix, or two or more by intent.
+        boolean hasCorrected = NOT e.corrected->isEmpty()
+        boolean hasOptions = e.options.length > 0
+        IF hasCorrected AND hasOptions THEN { lines[lines.length] := fail(code, "both corrected and options") }
+        IF (NOT hasCorrected) AND (NOT hasOptions) THEN { lines[lines.length] := fail(code, "neither corrected nor options") }
+        IF e.options.length == 1 THEN { lines[lines.length] := fail(code, "options has fewer than two") }
+        // EPM0900 (epm hit a bug) is the one entry no command should reach. It is
+        // recognised by its category, epm:bug, because a code literal outside the
+        // catalog is exactly what this check refuses.
+        IF e.example->isEmpty() AND (NOT e.category->equals("epm:bug")) THEN { lines[lines.length] := fail(code, "no example") }
+        int64 words = wordCount(e.message)
+        IF words > 12 THEN {
+            lines[lines.length] := fail(code, ("headline has $1 words; 12 at most")->format(words))
+        }
+        IF e.message->endsWith(".") THEN { lines[lines.length] := fail(code, "headline ends with a period") }
+        IF NOT e.see->isEmpty() THEN {
+            String why := seeProblem(e.see)
+            IF NOT why->isEmpty() THEN { lines[lines.length] := fail(code, why) }
+        }
+    }
+
+    /// Why see does not resolve to a heading, or "" when it does.
+    ///
+    /// See is `<file> §<heading>`, split on the first " §". The file is read
+    /// relative to the root; a line counts as a heading only when it starts
+    /// with '#', and it matches when, stripped of its leading '#'s and the
+    /// whitespace around them, it equals the heading text exactly.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD seeProblem(REFERENCE String see) RETURNS (String why) {
+        why = ""
+        int64 at = 0
+        IF see->find(" §") THEN { at = $= }
+        ELSE {
+            why := ("See has no ' §' heading: $1")->format(see)
+            RETURN (why)
+        }
+        String file := see->substring(0, at)
+        String heading := see->substring(at + 2, see->length() - at - 2)
+        Path doc := CREATE Path(("$1/$2")->format(.root, file))
+        IF NOT doc->isFile() THEN {
+            why := ("See names a file that does not exist: $1")->format(file)
+            RETURN (why)
+        }
+        String[] docLines := doc->readText()->splitLines()
+        FOR line IN docLines {
+            IF NOT line->startsWith("#") THEN { CONTINUE }
+            IF line->find_first_not_of("#") THEN {
+                int64 textStart = $=
+                String text := line->substring(textStart, line->length() - textStart)->trim()
+                IF text->equals(heading) THEN { RETURN (why) }
+            }
+        }
+        why := ("See names no heading '$1' in $2")->format(heading, file)
+        RETURN (why)
+    }
+
+    /// Scans every .ev file in epm/src for code literals.
+    ///
+    /// A code literal (`"EPM` + four digits + `"`) outside ErrorCatalog.ev must be
+    /// the first argument of `ErrorReport.newError(`, and must be in the catalog;
+    /// each one that is goes in emitted.
+    ///
+    /// Fails:   never; an unreadable folder appends a FAIL line.
+    PRIVATE METHOD scanSources(REFERENCE ErrorCatalog catalog, MUTABLE REFERENCE String[] lines,
+                               MUTABLE REFERENCE String[] emitted) {
+        String[] files := sourceFiles()
+        IF files.length == 0 THEN {
+            lines[lines.length] := "  FAIL epm/src: no .ev files found under the root"
+            RETURN
+        }
+        FOR name IN files {
+            IF name->equals("ErrorCatalog.ev") THEN { CONTINUE }
+            String shown := ("epm/src/$1")->format(name)
+            Path source := CREATE Path(("$1/$2")->format(.root, shown))
+            String[] sourceLines := source->readText()->splitLines()
+            LOOP line IN sourceLines WITH INDEX i {
+                scanLine(catalog, shown, i + 1, line, lines, emitted)
+            }
+        }
+    }
+
+    /// Checks every code literal on one source line.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD scanLine(REFERENCE ErrorCatalog catalog, REFERENCE String shown, int64 lineNo, REFERENCE String line,
+                            MUTABLE REFERENCE String[] lines, MUTABLE REFERENCE String[] emitted) {
+        String opener = "ErrorReport.newError("
+        int64 from = 0
+        WHILE from < line->length() DO {
+            String rest := line->substring(from, line->length() - from)
+            int64 at = 0
+            IF rest->find("\"EPM") THEN {
+                int64 found = $=
+                at = from + found
+            }
+            ELSE { RETURN }
+            from = at + 1
+            IF NOT isCodeLiteral(line, at) THEN { CONTINUE }
+            String code := line->substring(at + 1, 7)
+            boolean asKey = FALSE
+            IF at >= opener->length() THEN {
+                asKey = line->substring(at - opener->length(), opener->length())->equals(opener)
+            }
+            IF NOT asKey THEN {
+                lines[lines.length] := ("  FAIL $1$:$2$: $3 written outside the catalog, not as the first argument of ErrorReport.newError")->format(shown, lineNo, code)
+                CONTINUE
+            }
+            IF NOT catalog->has(code) THEN {
+                lines[lines.length] := ("  FAIL $1$:$2$: $3 is not in the catalog")->format(shown, lineNo, code)
+                CONTINUE
+            }
+            IF NOT contains(emitted, code) THEN { emitted[emitted.length] := code->clone() }
+        }
+    }
+
+    /// Whether line holds a code literal — `"EPM` + four digits + `"` — starting at at.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD isCodeLiteral(REFERENCE String line, int64 at) RETURNS boolean {
+        IF at + 9 > line->length() THEN { RETURN (FALSE) }
+        IF NOT line->substring(at + 8, 1)->equals("\"") THEN { RETURN (FALSE) }
+        String digits := line->substring(at + 4, 4)
+        IF digits->find_first_not_of("0123456789") THEN { RETURN (FALSE) }
+        RETURN (TRUE)
+    }
+
+    /// The names of the .ev files in epm/src, sorted, or none when it cannot be read.
+    ///
+    /// Sorted so the report is the same on every file system.
+    ///
+    /// Cost:    O(n²) in the number of files.
+    /// Fails:   never.
+    PRIVATE METHOD sourceFiles() RETURNS String[] {
+        String[] names
+        Path src := CREATE Path(("$1/epm/src")->format(.root))
+        IF src->listFiles() THEN {
+            Array[Path] files := $=
+            FOR i = 0 UNTIL files->size() {
+                REFERENCE Path f =@ files[i]
+                IF f->extension()->equals(".ev") THEN { names[names.length] := f->basename() }
+            }
+        }
+        // Insertion sort: a few dozen names.
+        FOR i = 1 UNTIL names.length {
+            int64 j = i
+            WHILE (j > 0) AND (names[j]->compareTo(names[j - 1]) < 0) DO {
+                names->swap(j, j - 1)
+                j = j - 1
+            }
+        }
+        RETURN (names)
+    }
+
+    /// The number of words in text, split on spaces.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD wordCount(REFERENCE String text) RETURNS int64 {
+        int64 n = 0
+        String[] pieces := text->split(" ")
+        FOR piece IN pieces {
+            IF NOT piece->isEmpty() THEN { n = n + 1 }
+        }
+        RETURN (n)
+    }
+
+    /// Whether names holds name.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    PRIVATE METHOD contains(REFERENCE String[] names, REFERENCE String name) RETURNS boolean {
+        FOR one IN names {
+            IF one->equals(name) THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+
+    /// One `  FAIL <code>: <why>` line.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD fail(REFERENCE String code, REFERENCE String why) RETURNS String {
+        RETURN (("  FAIL $1$: $2")->format(code, why))
+    }
+}

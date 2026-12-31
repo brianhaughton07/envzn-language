@@ -15,6 +15,9 @@ FOREIGN BIND ev_cond_wait(UNSAFE.CONDVAR c, UNSAFE.MUTEX m)
 FOREIGN BIND ev_cond_wait_for(UNSAFE.CONDVAR c, UNSAFE.MUTEX m, int32 millis) RETURNS boolean
 FOREIGN BIND ev_cond_notify_one(UNSAFE.CONDVAR c)
 FOREIGN BIND ev_cond_notify_all(UNSAFE.CONDVAR c)
+// Whether a wait on this thread must raise ProgramStop: the program is stopping and the
+// thread is outside every CLEANUP (EV_stop.h).
+FOREIGN BIND ev_may_raise_stop() RETURNS boolean
 
 
 /// A condition variable for kernel code: a thread holding the partner Lock sleeps in wait()
@@ -23,7 +26,13 @@ FOREIGN BIND ev_cond_notify_all(UNSAFE.CONDVAR c)
 ///
 /// The partner Lock guards the waited-on state, so a signal cannot slip between the test and
 /// the sleep. Wait only while holding that lock, and re-test the state in a WHILE loop, never
-/// an IF: wakeups can be spurious. A signal with no waiter is lost, not queued.
+/// an IF: wakeups can be spurious, and wait() returns at least every 100 ms. A signal with no
+/// waiter is lost, not queued.
+///
+/// Once the program is stopping (a PANIC nothing recovers), wait() raises ProgramStop, so a
+/// thread blocked on a condition that will never come unwinds instead of hanging the exit;
+/// inside a CLEANUP it keeps waiting. waitThrough() never raises, for the kernel's own waits
+/// that must finish while stopping.
 INTERNAL CLASS ThreadCondition {
 
     // The system condition variable, created in INIT and destroyed at CLEANUP.
@@ -45,8 +54,24 @@ INTERNAL CLASS ThreadCondition {
     }
 
 
-    /// Releases the partner lock and sleeps until signaled, retaking the lock before it returns; call it holding the lock.
+    /// Releases the partner lock and sleeps until signaled or for at most 100 ms, retaking the
+    /// lock before it returns; call it holding the lock, inside a loop that re-tests the state.
+    /// Raises ProgramStop, before it sleeps, once the program is stopping, unless it is called
+    /// inside a CLEANUP; a stop that begins during the sleep is seen on the next call, at most
+    /// 100 ms later.
     MODIFY METHOD wait() {
+        boolean mustStop = FOREIGN::ev_may_raise_stop()
+        IF mustStop THEN {
+            PANIC ProgramStop("the program is stopping")
+        }
+        boolean signaled = FOREIGN::ev_cond_wait_for(.native, .partnerLock.native, 100)
+    }
+
+
+    /// As wait, but sleeps until signaled however long that takes, and never raises
+    /// ProgramStop; for a kernel wait that must finish while the program is stopping, such as
+    /// a pool's wait for its workers to exit.
+    MODIFY METHOD waitThrough() {
         FOREIGN::ev_cond_wait(.native, .partnerLock.native)
     }
 

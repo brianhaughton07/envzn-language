@@ -1,0 +1,28 @@
+// CoreVisVault.ev — the parent in the I.K.iii visibility case: one member of each
+// access level, and the public methods that use its private ones.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+CLASS CoreVisVault {
+    PRIVATE int64 secret
+    PROTECTED int64 shared
+
+    INIT(int64 s) {
+        .secret = s
+        .shared = s + 1
+    }
+
+    PRIVATE METHOD hidden() RETURNS int64 { RETURN (.secret * 3) }
+    PROTECTED METHOD family() RETURNS int64 { RETURN (.shared * 2) }
+
+    /// A public method reaching its own class's PRIVATE field and method: legal
+    /// through any lens, a subclass instance included.
+    METHOD reveal() RETURNS int64 { RETURN (.hidden() + .secret) }
+
+    /// PRIVATE is class-scoped, not instance-scoped: another CoreVisVault's
+    /// private field is readable here.
+    METHOD sameAs(REFERENCE CoreVisVault other) RETURNS boolean { RETURN (other.secret == .secret) }
+}

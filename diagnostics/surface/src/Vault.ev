@@ -1,0 +1,74 @@
+// Vault.ev — a type the surf_I_K_iii_b_accessModifiers case uses, ported from smokes/a1_I_K_iii_b_accessModifiers.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+// ACCESS MODIFIERS — the four widening audiences (Constitution I.K.iii(b)).
+//
+//   PRIVATE  — the declaring class only              (violation: E6009)
+//   INTERNAL — every class in the SAME MODULE,        (violation across a
+//              invisible outside it                    module boundary: E6034)
+//   PUBLIC   — anyone; the default for a method
+//
+// A data field is private + immutable by DEFAULT (I.E.e), so `secret` below
+// needs no modifier to be class-confined — the modifier is written anyway to
+// make the intent of this smoke legible.
+//
+// This file declares the target. `Auditor.ev` is the module-mate that reaches
+// in; the rejected directions live in `compiler-battery/` (see Main.ev header).
+CLASS Vault {
+
+    PRIVATE int64 secret          // Vault only — E6009 from anywhere else
+    INTERNAL int32 auditTag       // every class in this module, invisible outside
+    int32 plainTag                // NO modifier — see the divergence note below
+    PROTECTED int32 level         // Vault and its subclasses — E6095 from anywhere else
+
+    // TWO DIVERGENCES FROM I.E.e, both recorded in gh #215, neither asserted:
+    //
+    // 1. `plainTag` carries no modifier, so I.E.e (line 1171/1176) makes it
+    //    "private + immutable by default". It is in fact emitted `public:` and
+    //    a module-mate reads it with no diagnostic. The smoke therefore does
+    //    NOT read it from Auditor — that access compiles today, and asserting
+    //    it would bank the hole as correct.
+    //
+    // 2. `PUBLIC int32 openTag` — the spelling I.E.e (line 1177) gives for a
+    //    field "exposed for reading outside the class" — does NOT parse
+    //    (E1008). The parser's field-modifier set is PRIVATE/SHARED/PROTECTED/
+    //    INTERNAL/REFERENCE/MUTABLE/CONSTANT, with no PUBLIC anywhere.
+    //
+    // Together: if (1) is fixed to match I.E.e, then while (2) stands there is
+    // no way to declare a public data field at all.
+
+    INIT(int64 s, int32 tag) {
+        .secret = s
+        .auditTag = tag
+        .plainTag = tag + 1
+        .level = tag * 3
+    }
+
+    // INTERNAL method — a module-mate may call this; a foreign module may not.
+    INTERNAL METHOD internalDouble() RETURNS int64 {
+        RETURN (.secret * 2)
+    }
+
+    // PRIVATE method — only Vault itself may call this, and it does so below.
+    PRIVATE METHOD privateTriple() RETURNS int64 {
+        RETURN (.secret * 3)
+    }
+
+    // The declaring class reaching its OWN private members is the legal case
+    // that proves E6009 is about the audience, not about the modifier existing.
+    METHOD tripleViaOwnPrivate() RETURNS int64 {
+        RETURN (privateTriple())
+    }
+
+    METHOD ownSecret() RETURNS int64 {
+        RETURN (.secret)
+    }
+
+    PROTECTED METHOD levelTimes(int32 k) RETURNS int32 {
+        RETURN (.level * k)
+    }
+}

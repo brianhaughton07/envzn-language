@@ -5,13 +5,13 @@
 // SPDX-License-Identifier: MIT
 MODULE Data
 
-/// ColumnType — how a CSV column should be typed on read (DESIGN.md §7.4).
+/// ColumnType — how a CSV column should be typed on read.
 ///
 /// This is the typed alternative to pandas' stringly-typed `dtype={"zip": str}`
 /// dict, whose values sprawl across `str` / `"str"` / `np.int64` / `"int64"` /
 /// `"Int64"` / `"string"` / `float`. Here there are three, and the dev picks the
 /// intuitive category — the int64-vs-float64 backing of a NUMBER column is
-/// chosen for them by inference (§4.3), not spelled at the call site.
+/// chosen for them by inference, not spelled at the call site.
 ///
 ///   AUTO_SELECT — infer the type (the default for any column not declared)
 ///   TEXT        — force text, even if every cell parses as a number
@@ -41,8 +41,8 @@ ENUM ColumnType {
 }
 
 
-/// ColumnBacking — what type inference concluded a CSV column actually holds
-/// (DESIGN.md §4.3). Distinct from `ColumnType`, which is what the *developer*
+/// ColumnBacking — what type inference concluded a CSV column actually holds.
+/// Distinct from `ColumnType`, which is what the *developer*
 /// asked for: `ColumnType` is the request, `ColumnBacking` is the verdict.
 ///
 ///   TEXT    — no usable numeric reading: a non-numeric cell, an all-empty
@@ -104,7 +104,7 @@ ENUM Agg {
 }
 
 
-/// Compare — the operator of a vectorised row filter (`DataFrame.where` /
+/// Compare — the operator of a vectorized row filter (`DataFrame.where` /
 /// `whereText`). A null cell never satisfies any of them, `NE` included.
 ENUM Compare {
     EQ,
@@ -116,7 +116,7 @@ ENUM Compare {
 }
 
 
-/// TemporalKind — what a `TemporalColumn`'s int64 means (Step-1.5 decision S2).
+/// TemporalKind — what a `TemporalColumn`'s int64 means.
 ///
 ///   DATE           epoch days
 ///   TIME           millis of day

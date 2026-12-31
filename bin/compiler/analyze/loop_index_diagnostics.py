@@ -35,18 +35,38 @@ from compiler.analyze.control_flow_scope import body_owner, index_for
 # spelled as the literal 4032 where it is reported.
 _E_INDEX_READONLY = 4032  # documentation only — see the note above
 
-# Statement types that write a name. `AssignStmt` covers `i = …` and the
-# compound forms; `IncDecStmt` covers `i++` / `i--` where the parser models them
-# separately. Both are matched by TYPE NAME so this pass carries no import
-# coupling to nodes it does not otherwise need.
-_WRITERS = ("AssignStmt", "IncDecStmt")
+# Node types that write a name. `AssignStmt` covers `i = …` and the compound
+# forms; a `UnaryExpr` `++` / `--` covers `i++`, `++i`, `i--`, `--i` (#705: a step
+# is the same write as `i = i + 1`). Matched by TYPE NAME so this pass carries no
+# import coupling to nodes it does not otherwise need. (The second name was
+# `IncDecStmt`, a node the parser never built, so a `++` on the index went unseen.)
+_WRITERS = ("AssignStmt", "UnaryExpr")
+_STEPS = ("++post", "++pre", "--post", "--pre")
 
 
-def _report(st, src: str) -> None:
-    """Does:    reports a write to a LOOP index at the writing statement.
+def _written_name(node):
+    """Does:    names the variable a writer node writes.
+    When:    diagnose_loop_index, for each node of a `_WRITERS` kind.
+    Expects: node: an AssignStmt or a UnaryExpr.
+    Returns: the AssignStmt's name; the bare variable a `++` / `--` steps; None for any other
+             UnaryExpr (`-x`, `!b`) or a step of something that is not a bare name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if type(node).__name__ == "UnaryExpr":
+        x = getattr(node, "expr", None)
+        if getattr(node, "op", None) in _STEPS and type(x).__name__ == "VarRef":
+            return x.name
+        return None
+    return getattr(node, "name", None)
+
+
+def _report(st, name: str, src: str) -> None:
+    """Does:    reports a write to a LOOP index at the writing node.
     When:    diagnose_loop_index, for each write it finds.
-    Expects: st: the AssignStmt or IncDecStmt that writes the index. src: the program's source path,
-             used when the statement carries none.
+    Expects: st: the AssignStmt, or the `++` / `--` UnaryExpr, that writes the index. name: the
+             index's name. src: the program's source path, used when the node carries none.
     Returns: nothing.
     Mutates: nothing.
     Fails:   does nothing with no CES engine.
@@ -67,7 +87,7 @@ def _report(st, src: str) -> None:
             getattr(st, "line", 0),
             getattr(st, "col", 0),
             at=st,
-            detail=f"`{st.name}` is the LOOP index — it is the loop's own state",
+            detail=f"`{name}` is the LOOP index — it is the loop's own state",
         )
 
 
@@ -89,7 +109,8 @@ def diagnose_loop_index(program, src: str = "", index=None) -> None:
     The writes come from the node index, and the banned set is the `index_var` of every enclosing
     `LOOP … WITH INDEX` between the write and its body — nested loops make BOTH indices read-only
     for the inner body. Every block of the loop body is searched, an IF's THEN arm
-    (`if_clause.body`) included, so `IF (…) { i = i + 1 }` inside the loop is refused.
+    (`if_clause.body`) included, so `IF (…) { i = i + 1 }` inside the loop is refused, and a step
+    (`i++`, `--i`) is the same write as `i = i + 1` (#705).
     """
     index = index_for(program, index, src)
     written: list = []
@@ -97,7 +118,9 @@ def diagnose_loop_index(program, src: str = "", index=None) -> None:
         owner = body_owner(index, entry)
         if owner is None:
             continue
-        name = getattr(entry.node, "name", None)
+        name = _written_name(entry.node)
+        if name is None:
+            continue
         banned: dict = {}
         for ancestor in index.ancestors(entry):
             if ancestor.node is owner:
@@ -106,7 +129,7 @@ def diagnose_loop_index(program, src: str = "", index=None) -> None:
                 banned.setdefault(ancestor.node.index_var, ancestor.node)
         if name in banned:
             written.append(banned[name])
-            _report(entry.node, src)
+            _report(entry.node, name, src)
     # The positive branch: a loop whose index nothing above
     # wrote — or that has none — keeps it read-only.
     from compiler.analyze.acceptance.obligations import LOOP_INDEX_READONLY

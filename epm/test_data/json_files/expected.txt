@@ -1,0 +1,50 @@
+## decimal.json
+{
+  "ratio": 1.5,
+  "negative": -0.25,
+  "exponent": 2500
+}
+exit=0
+## accent.json
+{
+  "literal": "café",
+  "escaped": "café"
+}
+exit=0
+## surrogate.json
+{
+  "emoji": "😀"
+}
+exit=0
+## controls.json
+{
+  "controls": "a\bb\fc"
+}
+exit=0
+## trailing_comma.json
+error [EPM0201] manifest:bad-json: the file is not valid JSON
+  in test_data/json_files/trailing_comma.json, line 5, column 3
+  trailing ',' in array
+
+  Example:    { "name": "hello",  in hello.json
+  Corrected:  { "name": "hello", "version": "0.0.0", "target": "executable" }
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)
+exit=1
+## unclosed.json
+error [EPM0201] manifest:bad-json: the file is not valid JSON
+  in test_data/json_files/unclosed.json, line 4, column 1
+  unterminated array
+
+  Example:    { "name": "hello",  in hello.json
+  Corrected:  { "name": "hello", "version": "0.0.0", "target": "executable" }
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)
+exit=1
+## raw_control.json
+error [EPM0201] manifest:bad-json: the file is not valid JSON
+  in raw_control.json, line 2, column 13
+  control character in string
+
+  Example:    { "name": "hello",  in hello.json
+  Corrected:  { "name": "hello", "version": "0.0.0", "target": "executable" }
+  See: epm/docs/DESIGN.md §§3 — The manifest (`<name>.json`)
+exit=1

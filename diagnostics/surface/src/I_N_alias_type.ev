@@ -1,0 +1,30 @@
+// diagnostics / surface / src/I_N_alias_type.ev — Section I.N(d.iv), ALIAS module::Type: a
+// file-scoped short name for a dependency type.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// In this file bare Square means linkpeer::Square. Elsewhere in the module it is
+// still surface's own Square (Square.ev): the alias is file-scoped, and the
+// qualified name resolves only in the module it names (I.N(d.iii)).
+ALIAS linkpeer::Square
+
+CLASS SurfINAliasType {
+    INIT() { }
+
+    // aliasSmoke — #48 ALIAS, the type form. The smoke aliased Json::JsonWriter only
+    // as "some other module's type"; linkpeer is that module now (design §5,
+    // decision 5), so surface depends on nothing but evTest and linkpeer.
+    //
+    // Ported from smokes/aliasSmoke.
+    METHOD surf_I_N_aliasSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("aliasSmoke: #48 ALIAS — file-scoped dep import (type)")
+        Square sq := CREATE Square(4)
+        r->expectInt("CREATE through the aliased type builds linkpeer's Square", sq->area(), 16)
+        linkpeer::Figure s := sq
+        r->expectInt("the aliased type upcasts to its module's interface", s->area(), 16)
+    }
+}

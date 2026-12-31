@@ -1,43 +1,115 @@
-// RequestWriter.ev
+// RequestWriter.ev — serializes an HTTP request for the wire.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// Serialises a request for the wire (design §8) — the client-side twin of
-// ResponseWriter, written to the same rules as HttpClient.buildRequestHead
-// (which is unchanged, R6): `<METHOD> <path> HTTP/1.1`, `Host`,
-// `Connection: keep-alive`, `User-Agent`, the caller's headers appended in
-// pieces (never through "$1: $2", gh #289), `Content-Length` when there is a
-// body, a blank line, the body.
+/// Serializes a request for the wire — the client-side twin of
+/// ResponseWriter: `<METHOD> <path> HTTP/1.1`, `Host`,
+/// `Connection: keep-alive`, `User-Agent` (unless the caller supplies its
+/// own, which replaces it), the caller's headers appended in pieces (never
+/// through "$1: $2"), `Content-Length` when there is a body or
+/// the method gives one meaning (POST, PUT, PATCH — RFC 7230 §3.3.2), a blank
+/// line, the body. Nothing is written verbatim that could end a line early:
+/// a request the caller built badly is refused, never sent.
 NAMESPACE RequestWriter {
-    // The whole request — head and body — as the bytes to send. host is the
-    // Host header's value as the caller wants it (with a port when needed).
-    METHOD encode(HttpMethod method, REFERENCE String path, REFERENCE String host, REFERENCE Array[HttpHeader] headers, REFERENCE ByteBuffer body) RETURNS ByteBuffer {
+    /// The whole request — head and body — as the bytes to send.
+    ///
+    /// host is the Host header's value as the caller wants it (with a port when needed).
+    /// The caller's headers are written as given, after the fixed ones, once
+    /// check() has passed them.
+    ///
+    /// Cost:    O(n) in the head and body size.
+    /// Fails:   STATUS FAILURE, with check()'s reason, when the path or a
+    ///          header cannot be written as given; an append failure is
+    ///          discarded.
+    METHOD encode(HttpMethod method, REFERENCE String path, REFERENCE String host, REFERENCE Array[HttpHeader] headers, REFERENCE ByteBuffer body) RETURNS (ByteBuffer wire | STATUS s) {
+        STATUS writable = check(path, headers)
+        IF writable IS FAILURE THEN {
+            s = writable
+            RETURN (s)
+        }
         DynamicString head := CREATE()
-        head->append(("$1 $2 HTTP/1.1\r\nHost: $3\r\nConnection: keep-alive\r\nUser-Agent: Envzn-Networking/1.0\r\n")->format(methodName(method), path, host))
+        head->append(("$1 $2 HTTP/1.1\r\nHost: $3\r\nConnection: keep-alive\r\n")->format(methodName(method), path, host))
+        // A caller's User-Agent replaces the default rather than joining it.
+        IF NOT suppliesUserAgent(headers) THEN { head->append("User-Agent: Envzn-Networking/1.0\r\n") }
         // Appended in pieces, not through format: "$1: $2" reads the colon
-        // as a format spec (gh #289).
+        // as a format spec.
         FOR h IN headers {
             head->append(h.key)
             head->append(": ")
             head->append(h.value)
             head->append("\r\n")
         }
-        IF body->size() > 0 THEN {
+        IF (body->size() > 0) OR definesBody(method) THEN {
             head->append(("Content-Length: $1\r\n")->format(body->size()))
         }
         head->append("\r\n")
         ByteBuffer headBytes := head->toString() INTO ByteBuffer
-        DynamicByteBuffer wire := CREATE()
-        $? := wire->append(headBytes)
-        $? := wire->append(body)
-        RETURN (wire->toByteBuffer())
+        DynamicByteBuffer bytes := CREATE()
+        $? := bytes->append(headBytes)
+        $? := bytes->append(body)
+        wire := bytes->toByteBuffer()
+        RETURN (wire)
     }
 
-    // The method's spelling on the request line ("GET").
+    /// SUCCESS when encode would write path and headers as given.
+    ///
+    /// That is: the path passes HttpBytes.checkPath, every header passes HttpBytes.checkHeader,
+    /// and none is one the writer manages itself (Host, Content-Length,
+    /// Connection, Transfer-Encoding, matched case-insensitively) — the first
+    /// three would go out twice, and a Transfer-Encoding would contradict the
+    /// Content-Length framing the writer uses.
+    ///
+    /// Cost:    O(n) in the path and headers.
+    /// Fails:   STATUS FAILURE naming the first header refused, or the path.
+    METHOD check(REFERENCE String path, REFERENCE Array[HttpHeader] headers) RETURNS STATUS {
+        STATUS pathOk = HttpBytes.checkPath(path)
+        IF pathOk IS FAILURE THEN { RETURN (pathOk) }
+        FOR h IN headers {
+            STATUS one = HttpBytes.checkHeader(h.key, h.value)
+            IF one IS FAILURE THEN { RETURN (one) }
+            IF isManaged(h.key) THEN {
+                RETURN (FAILURE(("header '$1' is managed by the client and may not be supplied")->format(h.key)))
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Whether name is one of the headers encode writes, or frames, itself.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD isManaged(REFERENCE String name) RETURNS boolean {
+        boolean framing = HttpBytes.equalsIgnoreCase(name, "Content-Length") OR HttpBytes.equalsIgnoreCase(name, "Transfer-Encoding")
+        boolean fixed = HttpBytes.equalsIgnoreCase(name, "Host") OR HttpBytes.equalsIgnoreCase(name, "Connection")
+        RETURN (framing OR fixed)
+    }
+
+    /// Whether the caller's headers carry a User-Agent of their own.
+    ///
+    /// Cost:    O(n) in the number of headers.
+    /// Fails:   never.
+    PRIVATE METHOD suppliesUserAgent(REFERENCE Array[HttpHeader] headers) RETURNS boolean {
+        FOR h IN headers {
+            IF HttpBytes.equalsIgnoreCase(h.key, "User-Agent") THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+
+    /// Whether the method gives a request body meaning.
+    ///
+    /// If so an empty body is still announced with `Content-Length: 0` (some
+    /// servers answer 411 without it).
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD definesBody(HttpMethod method) RETURNS boolean {
+        RETURN (((method == HttpMethod.POST) OR (method == HttpMethod.PUT)) OR (method == HttpMethod.PATCH))
+    }
+
+    /// The method's spelling on the request line ("GET").
+    ///
+    /// Fails:   never.
     METHOD methodName(HttpMethod method) RETURNS String {
         MATCH method {
             WHEN GET:     { RETURN ("GET") }

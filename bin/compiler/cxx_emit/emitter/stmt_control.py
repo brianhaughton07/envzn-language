@@ -339,16 +339,19 @@ class StmtControlMixin(_MixinBase):
             _iter_m = self._method_by_name(_it_name, "iterator", 0)
             _rt = _iter_m[1].return_type if _iter_m is not None else None
             _iter_name = _rt.decl if _rt is not None and _rt.decl is not None else None
-            has_next = self._call_by_name(_iter_name, "hasNext", "_ev_iter", "->", "", 0)
+            # The iterator's name is the one the EvIR states (`iter_temp`), so the
+            # `// IrDrop` comments after the loop and at its exits name this variable.
+            it = s.iter_temp or "_ev_iter"
+            has_next = self._call_by_name(_iter_name, "hasNext", it, "->", "", 0)
             if getattr(s, "index_var", None):
                 head = f"{i1}for (int64_t {s.index_var} = 0; {has_next}; ++{s.index_var}) {{"
             else:
                 head = f"{i1}while ({has_next}) {{"
             out = [
                 f"{pad}{{",
-                f"{i1}auto _ev_iter = {self._call_by_name(_it_name, 'iterator', recv, sep, '', 0)};",
+                f"{i1}auto {it} = {self._call_by_name(_it_name, 'iterator', recv, sep, '', 0)};",
                 head,
-                f"{i1}    auto _ev_nv = {self._call_by_name(_iter_name, 'next', '_ev_iter', '->', '', 0)};",
+                f"{i1}    auto _ev_nv = {self._call_by_name(_iter_name, 'next', it, '->', '', 0)};",
                 f"{i1}    auto {s.var} = _EvGet<0>(_ev_nv);",
             ]
             if inner_body:
@@ -554,14 +557,24 @@ class StmtControlMixin(_MixinBase):
         Returns: the C++ text. With clauses and FINALLY: an inner try holding the clauses,
                  inside an outer catch-all that runs FINALLY and rethrows, then FINALLY again
                  on the normal path. With FINALLY alone: one catch-all, then FINALLY again.
-                 With clauses alone: the try and its one catch.
+                 With clauses alone: the try and its one catch. A TRY with clauses is wrapped in
+                 a block that declares its recover-type table, and the try block that the
+                 clauses cover begins with an `_ev_recover_guard` over it.
         Mutates: pushes ("finally", body) on `_exit_stack` while the TRY body is emitted, so a
                  jump out of it runs FINALLY, and pops it after, even when emitting raises.
+                 self._recover_guard_n, advanced once for a TRY with clauses.
         Fails:   never.
         Errors:  none of its own; an error emitting a part propagates.
 
         C++ has no `finally`, so a FINALLY body is duplicated: once in a catch-all that
         rethrows (the exception path) and once after the try (the normal-exit path).
+
+        The recover guard puts the clause types on the thread's recover stack while the
+        covered try block runs (EV_handles.hpp), so a raise inside it can tell, before it
+        throws, whether a RECOVER will catch it or the program must begin stopping
+        (graceful-exit design, P3). The guard is the try block's first statement, so it
+        is popped before a clause body runs: a raise inside a RECOVER body is not caught
+        by its own TRY, and does not count it.
         """
         pad = " " * indent
         ipad = " " * (indent + 4)
@@ -605,11 +618,23 @@ class StmtControlMixin(_MixinBase):
             out.append(f"{cpad}    throw;")
             out.append(f"{cpad}}}")
 
+        # The recover-type table and its guard, for a TRY with clauses.
+        rg_line = ""
+        rt_decl = None
+        if s.catches:
+            self._recover_guard_n += 1
+            n = self._recover_guard_n
+            types = ", ".join(
+                f"&{tl._qualified(c.error_type, self.u)}::_ev_type" for c in s.catches
+            )
+            rt_decl = f"{ipad}static const ::EvType* const __ev_rt_{n}[] = {{ {types} }};"
+            rg_line = f"ENVZN::_ev_recover_guard __ev_rg_{n}(__ev_rt_{n}, {len(s.catches)});"
+
         out = [f"{pad}try {{"]
         if s.finally_body is not None and s.catches:
             # TRY + CATCH + FINALLY: inner try with user catches, outer catch-all
             # runs FINALLY + rethrow; then FINALLY again on the normal path.
-            out = [f"{pad}try {{", f"{ipad}try {{"]
+            out = [f"{pad}try {{", f"{ipad}try {{", " " * (indent + 8) + rg_line]
             self._exit_stack.append(("finally", s.finally_body))
             try:
                 out.append(self._emit_body(s.body, indent + 8))
@@ -636,9 +661,15 @@ class StmtControlMixin(_MixinBase):
             out.append(self._emit_body(s.finally_body, indent))
         else:
             # TRY + CATCH (no finally).
+            out.append(f"{ipad}{rg_line}")
             out.append(self._emit_body(s.body, indent + 4))
             recover_arms(out, pad, indent + 4)
             out.append(f"{pad}}}")
+        if rt_decl is not None:
+            # One block around the TRY, so the table's name is local to it. The FINALLY that
+            # follows the try on the normal path moves inside the block too, unchanged (its
+            # lines keep their column; the block adds no indentation).
+            out = [f"{pad}{{", rt_decl, *out, f"{pad}}}"]
         return "\n".join(x for x in out if x != "")
 
     def _s_IrPanic(self, s, indent):

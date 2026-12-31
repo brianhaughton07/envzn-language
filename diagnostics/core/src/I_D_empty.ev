@@ -1,0 +1,82 @@
+// diagnostics / core / src/I_D_empty.ev — Part I.D.iv, absence and EMPTY.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Written from the constitution: one absence model, no null. A class-typed
+// binding holds an instance or is EMPTY (b, c); presence is proven by IS VALID
+// (d). Envzn has no coalescing operator.
+
+MODULE core
+
+CLASS CoreIDEmpty {
+    INIT() { }
+
+    // I.D.iv(b)(c)(d) — EMPTY is a state of a class-typed binding, IS VALID
+    // tells the two states apart, and a binding leaves EMPTY when it is given
+    // an instance.
+    METHOD core_I_D_iv_absenceIsAState(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.iv absence is a state, tested by IS VALID")
+        CoreItem item = EMPTY
+        r->expectBool("an EMPTY binding IS NOT VALID", item IS NOT VALID, TRUE)
+        r->expectBool("an EMPTY binding is not IS VALID", item IS VALID, FALSE)
+
+        item := CREATE CoreItem(3)
+        r->expectBool("after CREATE the binding IS VALID", item IS VALID, TRUE)
+        IF item IS VALID THEN {
+            r->expectInt("narrowed by IS VALID, its value reads", item->value(), 3)
+        }
+        ELSE {
+            r->fail("narrowed by IS VALID, its value reads", "IS VALID took the ELSE arm")
+        }
+    }
+
+    // I.D.iv(d) — Envzn has no coalescing operator: a default for an EMPTY
+    // value is chosen by IS VALID, which narrows the present arm.
+    METHOD core_I_D_iv_defaultByIsValid(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.iv a default for EMPTY is chosen by IS VALID")
+        CoreItem absent = EMPTY
+        int32 fromDefault = 9
+        IF absent IS VALID THEN { fromDefault = absent->value() }
+        r->expectInt("an EMPTY binding keeps the default", fromDefault, 9)
+
+        CoreItem present := CREATE CoreItem(4)
+        int32 kept = 9
+        IF present IS VALID THEN { kept = present->value() }
+        r->expectInt("a present binding supplies its own value", kept, 4)
+    }
+
+    // I.D.iv(c) — a class-typed field can hold EMPTY, and IS VALID tests it.
+    METHOD core_I_D_iv_emptyField(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.iv a class-typed field may be EMPTY")
+        CoreSlot vacant := CREATE CoreSlot()
+        CoreSlot filled := CREATE CoreSlot(8)
+        r->expectBool("a field assigned EMPTY IS NOT VALID", vacant->holds(), FALSE)
+        r->expectBool("a field given an object IS VALID", filled->holds(), TRUE)
+    }
+
+    // I.D.iv(d) — an early RETURN guarded by IS NOT VALID narrows the value
+    // past the guard.
+    METHOD core_I_D_iv_narrowingPastReturn(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.iv IS NOT VALID with an early RETURN narrows")
+        CoreSlot vacant := CREATE CoreSlot()
+        CoreSlot filled := CREATE CoreSlot(8)
+        r->expectInt("the guard returned the fallback", vacant->valueOr(-1), -1)
+        r->expectInt("past the guard the field is used directly", filled->valueOr(-1), 8)
+    }
+
+    // Ported from smokes_archived/absenceSmoke (I.D.iv).
+    METHOD core_I_D_iv_absenceSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.iv absenceSmoke: positive: absence model (EMPTY / IS VALID)")
+        Widget w = EMPTY
+        r->expectBool("EMPTY class IS NOT VALID", w IS NOT VALID, TRUE)
+        w := CREATE Widget(5)
+        r->expectBool("after CREATE IS VALID", w IS VALID, TRUE)
+        r->expectInt("present widget ident", w->ident(), 5)
+        Widget gone = EMPTY
+        Widget picked := CREATE Widget(9)
+        IF gone IS VALID THEN { picked := gone }
+        r->expectInt("IS VALID keeps the default for an EMPTY binding", picked->ident(), 9)
+    }
+}

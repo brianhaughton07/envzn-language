@@ -1,0 +1,12 @@
+{
+  "name": "kapp",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [
+    {
+      "name": "kdep",
+      "version": "^1.0.0",
+      "path": "kdep"
+    }
+  ]
+}

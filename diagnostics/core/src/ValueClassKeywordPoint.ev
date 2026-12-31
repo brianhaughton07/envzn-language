@@ -1,0 +1,27 @@
+// diagnostics / core / src/ValueClassKeywordPoint.ev — ported from smokes_archived/valueClassKeywordSmoke/Point.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// A strict VALUE CLASS (all-primitive fields) — stored inline, trivially copyable.
+VALUE CLASS ValueClassKeywordPoint {
+    INTERNAL int32 x
+    INTERNAL int32 y
+
+    INIT(int32 ax, int32 ay) {
+        .x = ax
+        .y = ay
+    }
+
+    METHOD sumXY() RETURNS int32 {
+        RETURN (.x + .y)
+    }
+
+    MODIFY METHOD shift(int32 dx, int32 dy) {
+        .x = .x + dx
+        .y = .y + dy
+    }
+}

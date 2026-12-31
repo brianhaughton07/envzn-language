@@ -22,15 +22,42 @@ CLASS ResponseReaderTest {
         testChunkedOnePiece(r)
         testChunkedSplit(r)
         testChunkedTrailer(r)
+        testChunkExtensionIsIgnored(r)
+        testWhitespaceBeforeAnExtensionIsAllowed(r)
+        testChunkSizeHexEitherCase(r)
+        r->beginSection("ResponseReader: broken chunked framing")
+        testGarbageChunkSizeFails(r)
+        testEmptyChunkSizeFails(r)
+        testJunkAfterChunkSizeFails(r)
+        testChunkWithoutCrlfFails(r)
+        testSeventeenHexDigitsFails(r)
+        testHugeChunkSizeWaitsThenTruncates(r)
         r->beginSection("ResponseReader: bodiless messages")
         testNoContent(r)
         testNotModified(r)
         testHeadRequest(r)
+        r->beginSection("ResponseReader: interim 1xx responses")
+        testInterimSkipped(r)
+        testInterimSplitInsideFinalHead(r)
+        testTwoInterimsInARow(r)
+        testInterimThenEof(r)
+        testSwitchingProtocolsIsFinal(r)
         r->beginSection("ResponseReader: when the connection cannot be reused")
         testConnectionClose(r)
         testNoFramingReadsToEof(r)
         testTruncatedIsNotReusable(r)
         testNothingReceived(r)
+        r->beginSection("ResponseReader: a head that cannot be read")
+        testAnOverlongStatusCodeIsMalformed(r)
+        testAStatusCodeOfOtherThanThreeDigitsIsMalformed(r)
+        testAControlByteInAHeaderIsMalformed(r)
+        testAControlByteInTheStatusTextIsMalformed(r)
+        testATabInAHeaderValueIsKept(r)
+        r->beginSection("ResponseReader: header text beyond ASCII")
+        testUtf8HeaderValuesAreRead(r)
+        testALatin1ByteReadsAsItsCharacter(r)
+        testALoneC1ByteIsMalformed(r)
+        testANameThatIsNotATokenIsMalformed(r)
     }
 
     METHOD feedText(MUTABLE REFERENCE Networking::ResponseReader rd, REFERENCE String text) {
@@ -81,6 +108,7 @@ CLASS ResponseReaderTest {
         feedText(rd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n3\r\nabc\r\n0\r\n\r\n")
         r->expectBool("complete", rd->isComplete(), TRUE)
         r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectBool("not truncated", rd->isTruncated(), FALSE)
         r->expectString("body is dechunked", bodyText(rd->toResponse()), "helloabc")
     }
 
@@ -106,6 +134,82 @@ CLASS ResponseReaderTest {
         r->expectString("body", bodyText(rd->toResponse()), "hi")
     }
 
+    METHOD testChunkExtensionIsIgnored(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nabc\r\n0\r\n\r\n")
+        r->expectBool("an extension after the size: complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectString("the extension is not part of the body", bodyText(rd->toResponse()), "abc")
+    }
+
+    // RFC 9112 §7.1.1: spaces or tabs may stand before the `;`.
+    METHOD testWhitespaceBeforeAnExtensionIsAllowed(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader spaced := CREATE(FALSE)
+        feedText(spaced, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3 ;ext=1\r\nabc\r\n0\r\n\r\n")
+        r->expectBool("a space before the extension: reusable", spaced->isReusable(), TRUE)
+        r->expectString("a space before the extension: body", bodyText(spaced->toResponse()), "abc")
+        Networking::ResponseReader tabbed := CREATE(FALSE)
+        feedText(tabbed, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\t;x\r\nabc\r\n0\r\n\r\n")
+        r->expectBool("a tab before the extension: reusable", tabbed->isReusable(), TRUE)
+        r->expectString("a tab before the extension: body", bodyText(tabbed->toResponse()), "abc")
+    }
+
+    METHOD testChunkSizeHexEitherCase(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\nb\r\nabcdefghijk\r\n0\r\n\r\n")
+        r->expectBool("upper- and lower-case hex sizes: complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectString("both chunks are read", bodyText(rd->toResponse()), "0123456789abcdefghijk")
+    }
+
+    // A chunked body whose framing breaks: complete (nothing more can be
+    // framed), never reusable, and the body is what framed before the break.
+    METHOD expectBrokenChunks(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String what, REFERENCE String body, REFERENCE String kept) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$1")->format(body))
+        r->expectBool(("$1$: complete")->format(what), rd->isComplete(), TRUE)
+        r->expectBool(("$1$: not reusable")->format(what), rd->isReusable(), FALSE)
+        r->expectBool(("$1$: truncated")->format(what), rd->isTruncated(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt(("$1$: the status is kept")->format(what), resp->getStatusCode() INTO int64, 200)
+        r->expectString(("$1$: the body stops at the break")->format(what), bodyText(resp), kept)
+    }
+
+    METHOD testGarbageChunkSizeFails(MUTABLE REFERENCE evTest::TestRunner r) {
+        expectBrokenChunks(r, "a size of zz", "zz\r\nabc\r\n\r\n", "")
+        expectBrokenChunks(r, "a size of zz after a good chunk", "2\r\nhi\r\nzz\r\nabc\r\n\r\n", "hi")
+    }
+
+    METHOD testEmptyChunkSizeFails(MUTABLE REFERENCE evTest::TestRunner r) {
+        expectBrokenChunks(r, "an empty size", "\r\nabc\r\n0\r\n\r\n", "")
+    }
+
+    METHOD testJunkAfterChunkSizeFails(MUTABLE REFERENCE evTest::TestRunner r) {
+        expectBrokenChunks(r, "a size of 3Q", "3Q\r\nabc\r\n0\r\n\r\n", "")
+        expectBrokenChunks(r, "a size with a space before CR LF", "3 \r\nabc\r\n0\r\n\r\n", "")
+    }
+
+    METHOD testChunkWithoutCrlfFails(MUTABLE REFERENCE evTest::TestRunner r) {
+        expectBrokenChunks(r, "chunk data not followed by CR LF", "3\r\nabcX\r\n0\r\n\r\n", "")
+    }
+
+    METHOD testSeventeenHexDigitsFails(MUTABLE REFERENCE evTest::TestRunner r) {
+        expectBrokenChunks(r, "a 17-hex-digit size", "10000000000000000\r\nabc\r\n0\r\n\r\n", "")
+    }
+
+    // The largest int64 is a valid size: the reader waits for its bytes,
+    // and EOF then truncates. Neither step may overflow a position.
+    METHOD testHugeChunkSizeWaitsThenTruncates(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nab")
+        r->expectBool("a size near the int64 limit waits for its bytes", rd->isComplete(), FALSE)
+        rd->finish()
+        r->expectBool("EOF: complete", rd->isComplete(), TRUE)
+        r->expectBool("EOF: not reusable", rd->isReusable(), FALSE)
+        r->expectBool("EOF: truncated", rd->isTruncated(), TRUE)
+        r->expectString("EOF: the body is what arrived", bodyText(rd->toResponse()), "ab")
+    }
+
     METHOD testNoContent(MUTABLE REFERENCE evTest::TestRunner r) {
         Networking::ResponseReader rd := CREATE(FALSE)
         feedText(rd, "HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n")
@@ -128,6 +232,65 @@ CLASS ResponseReaderTest {
         r->expectBool("reusable", rd->isReusable(), TRUE)
     }
 
+    METHOD testInterimSkipped(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+        r->expectBool("complete at the final response", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("the final status, not the 103", resp->getStatusCode() INTO int64, 200)
+        r->expectString("status text", resp->getStatusText(), "OK")
+        r->expectString("body", bodyText(resp), "hi")
+    }
+
+    METHOD testInterimSplitInsideFinalHead(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Le")
+        r->expectBool("interim in, final head split: not complete", rd->isComplete(), FALSE)
+        feedText(rd, "ngth: 2\r\n\r\nhi")
+        r->expectBool("complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("status", resp->getStatusCode() INTO int64, 200)
+        r->expectString("the interim's headers are not kept", resp->getHeaderValue("Link"), "")
+        r->expectString("body", bodyText(resp), "hi")
+    }
+
+    METHOD testTwoInterimsInARow(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\nnew")
+        r->expectBool("complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("status", resp->getStatusCode() INTO int64, 201)
+        r->expectString("body", bodyText(resp), "new")
+    }
+
+    METHOD testInterimThenEof(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 100 Continue\r\n\r\n")
+        r->expectBool("an interim alone is not complete", rd->isComplete(), FALSE)
+        rd->finish()
+        r->expectBool("complete at EOF", rd->isComplete(), TRUE)
+        r->expectBool("not reusable: no final response", rd->isReusable(), FALSE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("no final status", resp->getStatusCode() INTO int64, 0)
+    }
+
+    METHOD testSwitchingProtocolsIsFinal(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(TRUE)
+        feedText(rd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+        r->expectBool("101 completes at the head", rd->isComplete(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("status", resp->getStatusCode() INTO int64, 101)
+        Networking::ResponseReader plain := CREATE(FALSE)
+        feedText(plain, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+        r->expectBool("101 completes at the head on a non-HEAD request too", plain->isComplete(), TRUE)
+        Networking::HttpResponse plainResp := plain->toResponse()
+        r->expectInt("status", plainResp->getStatusCode() INTO int64, 101)
+        r->expectBool("a 101 connection has left HTTP and is not reusable", plain->isReusable(), FALSE)
+    }
+
     METHOD testConnectionClose(MUTABLE REFERENCE evTest::TestRunner r) {
         Networking::ResponseReader rd := CREATE(FALSE)
         feedText(rd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
@@ -144,6 +307,7 @@ CLASS ResponseReaderTest {
         rd->finish()
         r->expectBool("complete at EOF", rd->isComplete(), TRUE)
         r->expectBool("not reusable: only EOF ended it", rd->isReusable(), FALSE)
+        r->expectBool("not truncated: the body was framed to run to EOF", rd->isTruncated(), FALSE)
         r->expectString("body is everything received", bodyText(rd->toResponse()), "some text")
     }
 
@@ -153,6 +317,7 @@ CLASS ResponseReaderTest {
         rd->finish()
         r->expectBool("complete after EOF", rd->isComplete(), TRUE)
         r->expectBool("not reusable: body was short", rd->isReusable(), FALSE)
+        r->expectBool("truncated: body was short", rd->isTruncated(), TRUE)
         r->expectString("body is what arrived", bodyText(rd->toResponse()), "hal")
     }
 
@@ -162,5 +327,103 @@ CLASS ResponseReaderTest {
         feedText(rd, "H")
         r->expectBool("one byte counts", rd->hasReceivedAnything(), TRUE)
         r->expectBool("a lone byte is not complete", rd->isComplete(), FALSE)
+    }
+
+    // A run of digits that would overflow int32 is not a status code: the
+    // response is malformed, status 0, and never reusable.
+    METHOD testAnOverlongStatusCodeIsMalformed(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 99999999999 X\r\nContent-Length: 0\r\n\r\n")
+        r->expectBool("an overlong code completes the message", rd->isComplete(), TRUE)
+        r->expectBool("as malformed", rd->isMalformed(), TRUE)
+        r->expectBool("and not reusable", rd->isReusable(), FALSE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("status 0", resp->getStatusCode() INTO int64, 0)
+        r->expectString("naming why", resp->getStatusText(), "malformed response: the status code is not three digits")
+    }
+
+    METHOD testAStatusCodeOfOtherThanThreeDigitsIsMalformed(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("two digits", malformedAfter("HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n"), TRUE)
+        r->expectBool("four digits", malformedAfter("HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n"), TRUE)
+        r->expectBool("a letter among the digits", malformedAfter("HTTP/1.1 2x0 OK\r\nContent-Length: 0\r\n\r\n"), TRUE)
+        r->expectBool("no code at all", malformedAfter("HTTP/1.1\r\nContent-Length: 0\r\n\r\n"), TRUE)
+        r->expectBool("three digits and no text is fine", malformedAfter("HTTP/1.1 204\r\n\r\n"), FALSE)
+    }
+
+    // A control byte in a header used to be dropped from the value without
+    // a word; now the head is refused.
+    METHOD testAControlByteInAHeaderIsMalformed(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        ByteBuffer piece := TestBytes.withByte("HTTP/1.1 200 OK\r\nX-Thing: a#b\r\nContent-Length: 0\r\n\r\n", 0x01)
+        rd->feed(piece)
+        r->expectBool("a control byte in a value is malformed", rd->isMalformed(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("status 0", resp->getStatusCode() INTO int64, 0)
+        r->expectBool(("naming the header ($1)")->format(resp->getStatusText()), resp->getStatusText()->contains("X-Thing"), TRUE)
+
+        Networking::ResponseReader named := CREATE(FALSE)
+        ByteBuffer badName := TestBytes.withByte("HTTP/1.1 200 OK\r\nX-#Thing: ab\r\nContent-Length: 0\r\n\r\n", 0x7F)
+        named->feed(badName)
+        r->expectBool("DEL in a name is malformed", named->isMalformed(), TRUE)
+    }
+
+    METHOD testAControlByteInTheStatusTextIsMalformed(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        ByteBuffer piece := TestBytes.withByte("HTTP/1.1 200 O#K\r\nContent-Length: 0\r\n\r\n", 0x00)
+        rd->feed(piece)
+        r->expectBool("a NUL in the status text is malformed", rd->isMalformed(), TRUE)
+    }
+
+    METHOD testATabInAHeaderValueIsKept(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        ByteBuffer piece := TestBytes.withByte("HTTP/1.1 200 OK\r\nX-Thing: a#b\r\nContent-Length: 0\r\n\r\n", 0x09)
+        rd->feed(piece)
+        r->expectBool("HTAB is allowed", rd->isMalformed(), FALSE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("the length of a TAB b", resp->getHeaderValue("X-Thing")->length(), 3)
+    }
+
+    // Whether the head in text reads as malformed.
+    METHOD malformedAfter(REFERENCE String text) RETURNS boolean {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, text)
+        RETURN (rd->isMalformed())
+    }
+
+    // A value of raw UTF-8 (obs-text, which RFC 9110 allows) is read as the
+    // text it spells; its bytes 0x80-0x9F once made it fail, or vanish.
+    METHOD testUtf8HeaderValuesAreRead(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nX-Price: 5 €\r\nX-Place: café\r\nContent-Length: 0\r\n\r\n")
+        r->expectBool("UTF-8 values are not malformed", rd->isMalformed(), FALSE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectString("€ (E2 82 AC) round-trips", resp->getHeaderValue("X-Price"), "5 €")
+        r->expectString("café round-trips", resp->getHeaderValue("X-Place"), "café")
+    }
+
+    // 0xE9 alone is not UTF-8, so the value is read as Latin-1.
+    METHOD testALatin1ByteReadsAsItsCharacter(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        ByteBuffer piece := TestBytes.withByte("HTTP/1.1 200 OK\r\nX-Place: caf#\r\nContent-Length: 0\r\n\r\n", 0xE9)
+        rd->feed(piece)
+        r->expectBool("a Latin-1 byte is not malformed", rd->isMalformed(), FALSE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectString("0xE9 reads as é", resp->getHeaderValue("X-Place"), "café")
+    }
+
+    // 0x85 alone is neither UTF-8 nor a character a String holds (a C1
+    // control): refused, never dropped.
+    METHOD testALoneC1ByteIsMalformed(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        ByteBuffer piece := TestBytes.withByte("HTTP/1.1 200 OK\r\nX-Thing: a#b\r\nContent-Length: 0\r\n\r\n", 0x85)
+        rd->feed(piece)
+        r->expectBool("a lone C1 byte is malformed", rd->isMalformed(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectBool(("and says it is a C1 control ($1)")->format(resp->getStatusText()), resp->getStatusText()->contains("C1"), TRUE)
+    }
+
+    METHOD testANameThatIsNotATokenIsMalformed(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("a name with a space is malformed", malformedAfter("HTTP/1.1 200 OK\r\nX Thing: a\r\nContent-Length: 0\r\n\r\n"), TRUE)
+        r->expectBool("a name with é is malformed", malformedAfter("HTTP/1.1 200 OK\r\nX-Café: a\r\nContent-Length: 0\r\n\r\n"), TRUE)
     }
 }

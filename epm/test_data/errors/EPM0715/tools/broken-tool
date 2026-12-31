@@ -1,0 +1,4 @@
+#!/bin/sh
+# A developer tool that fails.
+echo "$(basename "$0"): stand-in failure on $*" >&2
+exit 3

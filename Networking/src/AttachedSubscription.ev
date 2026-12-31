@@ -1,27 +1,38 @@
-// AttachedSubscription.ev
+// AttachedSubscription.ev — the owning chain of hub subscriptions a WebSocket session has attached.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The hub subscriptions one WebSocketSession has attached, as an owning
-// chain (design §7.2): a Subscription is not Cloneable, so no kernel
-// collection can hold one, and each node owns the rest of the chain. Dropping
-// the head drops every subscription, and each one's CLEANUP closes its
-// channel, so the hub stops delivering to a session that has ended.
+/// The hub subscriptions one WebSocketSession has attached, as an owning
+/// chain: a Subscription is not Cloneable, so no kernel collection can hold
+/// one, and each node owns the rest of the chain. Dropping the head drops
+/// every subscription, and each one's CLEANUP closes its channel, so the hub
+/// stops delivering to a session that has ended.
 CLASS AttachedSubscription {
+    // The hub subscription this node holds.
     PRIVATE Subscription[WebSocketMessage] subscription
+    // The rest of the chain, attached earlier.
     PRIVATE AttachedSubscription rest       // the subscriptions attached before this one; EMPTY at the end
 
+    /// Creates a chain node holding s in front of earlier.
+    ///
+    /// Takes ownership of both.
+    ///
+    /// Expects: earlier is EMPTY for the first node.
+    /// Fails:   never.
     INIT(Subscription[WebSocketMessage] s, AttachedSubscription earlier) {
         .subscription := s
         .rest := earlier
     }
 
-    // The next message any subscription in the chain holds, this one first;
-    // FAILURE when every one is empty. Never waits.
+    /// Takes the next message any subscription in the chain holds.
+    ///
+    /// This node's subscription is tried first. Never waits.
+    ///
+    /// Cost:    O(k) for a chain of k subscriptions.
+    /// Fails:   STATUS FAILURE when every subscription in the chain is empty.
     MODIFY METHOD take() RETURNS (WebSocketMessage m | STATUS s) {
         IF .subscription->tryReceive() THEN {
             m := $RETURNED

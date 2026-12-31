@@ -1,0 +1,230 @@
+// diagnostics / surface / src/I_D_types.ev — Section I.D, the type system: primitive, text and conversion rules that level 2 samples and this level states one case each.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfID {
+    INIT() { }
+
+    // a1_I_D_i_c_charLiteralForms — every char literal spelling (I.D.i(c.i)).
+    //
+    // COVERS: I.D.i.c.i
+    //
+    // Verbatim from Constitution Article I, line 480. Seven spellings in one block,
+    // including the two easy to get wrong: `'\''` (an escaped single quote, which
+    // must not end the literal) and `'\U0001F600'` (a full 32-bit code point).
+    //
+    // Ported from smokes/a1_I_D_i_c_charLiteralForms.
+    METHOD surf_I_D_i_c_charLiteralForms(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_D_i_c_charLiteralForms")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        char nl    = '\n'
+        char quote = '\''
+        char tab   = '\t'
+        char hexE  = '\x41'                      // 'A'
+        char bmp   = 'é'                         // 'é'
+        char astral = '\U0001F600'               // 😀
+        char space  = ' '                        // ordinary char literal
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The constitution states this one's value outright.
+        r->expectBool("hexE != 'A'", hexE != 'A', FALSE)
+        r->expectBool("space != ' '", space != ' ', FALSE)
+        // The escaped quote is a quote character, not a terminator.
+        r->expectBool("quote == space", quote == space, FALSE)
+        // Distinct escapes stay distinct.
+        r->expectBool("nl == tab", nl == tab, FALSE)
+        // BMP and astral are different code points.
+        r->expectBool("bmp == astral", bmp == astral, FALSE)
+    }
+
+    // a1_I_D_i_c_charVsByte — a char is a CODE POINT, a byte is an OCTET (I.D.i(c)).
+    //
+    // COVERS: I.D.i.c
+    //
+    // Verbatim from Constitution Article I, line 469. This is one of the load-bearing
+    // distinctions in the type system — the whole String / ByteBuffer split rests on
+    // it — and the example makes it by putting the two side by side: an astral
+    // code point that is ONE char (not four bytes), and `0xC3`, which is an octet and
+    // explicitly "NOT a char".
+    //
+    // Ported from smokes/a1_I_D_i_c_charVsByte.
+    METHOD surf_I_D_i_c_charVsByte(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_D_i_c_charVsByte")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        char letter = 'a'                        // valid code point — a valid char
+        char emoji  = '\U0001F600'               // one code point, not four bytes
+        binary b    = 0xC3                        // an octet — NOT a char
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        r->expectBool("letter != 'a'", letter != 'a', FALSE)
+        // ONE code point: the astral escape is a single char value, above the BMP.
+        r->expectBool("emoji == letter", emoji == letter, FALSE)
+        // The octet keeps its numeric value and does not become a code point.
+        r->expectBool("b != 0xC3", b != 0xC3, FALSE)
+    }
+
+    // a1_I_D_i_d_charWidening — crossing a char width is the door (I.D.i(d.i)).
+    //
+    // COVERS: I.D.i.d.i
+    //
+    // Verbatim from Constitution Article I. The rule ONCE drew a line between two
+    // widenings that look identical: `char16 -> char32` passed silently as
+    // "scalar-equivalent" while `char8 -> char32` warned (W10095). The Phase 8 char
+    // probe matrix (2026-09-18) showed why that line could not hold — half the
+    // char16 space is a surrogate, which is not a UTF-32 scalar at all, so the
+    // "equivalent" half was the less safe of the two. Brian's ruling: a cross-width
+    // char conversion is the DOOR in every direction and every position — `INTO`
+    // widening, the fallible `AS` narrowing, never implicit (E10096).
+    //
+    // So this smoke now pins the door rather than the exemption: each widening is
+    // written, and the value is checked to have survived it. A bare `char32 c = u`
+    // here would be E10096 and the module would not build — which is the rule
+    // working, and is what this file used to assert the opposite of.
+    //
+    // this module once carried is an error now, so there is nothing left to warn).
+    //
+    // Ported from smokes/a1_I_D_i_d_charWidening.
+    METHOD surf_I_D_i_d_charWidening(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_D_i_d_charWidening")
+
+        // char16 -> char32: the door, not an equivalence.
+        char16 u = 0x00E9
+        char32 c = u INTO char32
+
+        // char8 -> char32: the same door. A char8 is a UTF-8 code UNIT, so
+        // widening one in isolation can split a multi-byte sequence — which is
+        // why the conversion is written and not inferred.
+        char8  b = 0x41
+        char32 d = b INTO char32
+
+        r->expectBool("c != 0x00E9", c != 0x00E9, FALSE)
+        r->expectBool("d != 0x41", d != 0x41, FALSE)
+
+        // And the narrowing direction is the FALLIBLE door: it can fail, so it
+        // is consumed as a condition (I.D.viii(e)).
+        IF c AS char16 THEN {
+            char16 back = $RETURNED
+            r->expectBool("back != 0x00E9", back != 0x00E9, FALSE)
+        }
+        ELSE {
+            r->fail("c AS char16", "the narrowing of a char16-sized value failed")
+        }
+    }
+
+    // a1_I_D_i_g_complexSqrt — squareRoot of a negative RETURNS complex (I.D.i(g.vii)).
+    //
+    // COVERS: I.D.i.g.vii
+    //
+    // Verbatim from Constitution Article I, line 636. Two claims, both checkable and
+    // both asserted: `Math.squareRoot(-4.0)` is `(0 + 2im)` rather than a NaN or a
+    // failure, and `complex INTO String` renders the canonical form the rule quotes.
+    //
+    // This is the ONE place the canonical complex rendering is stated outright in
+    // Article I, which makes it the right place to pin the format — the other complex
+    // smokes deliberately avoid depending on it.
+    //
+    // Ported from smokes/a1_I_D_i_g_complexSqrt.
+    METHOD surf_I_D_i_g_complexSqrt(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_D_i_g_complexSqrt")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        complex c = Math.squareRoot(-4.0)          // (0 + 2im) — squareRoot RETURNS complex
+        String s := (c INTO String)                // canonical "(0 + 2im)"
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The constitution quotes the exact canonical rendering.
+        r->expectBool("s->equals(\"(0 + 2im)\")", s->equals("(0 + 2im)"), TRUE)
+    }
+
+    // a1_I_D_i_g_numberNarrowing — `number` widens IN, narrows OUT fallibly (I.D.i(g)).
+    //
+    // COVERS: I.D.i.g
+    //
+    // Verbatim from Constitution Article I, line 550. The asymmetry is the rule:
+    // anything numeric widens INTO `number` implicitly, but getting a concrete type
+    // back OUT is explicit AND fallible — hence `AS`, the pipe-XOR `IF`, and
+    // `$RETURNED`.
+    //
+    // This is also one of the few Article I examples written with the continuation
+    // keyword on its own line, which is the layout the parser actually accepts
+    // (`} ELSE {` is E1123 — gh #170 tracks the 14 places the article gets it wrong).
+    //
+    // Ported from smokes/a1_I_D_i_g_numberNarrowing.
+    METHOD surf_I_D_i_g_numberNarrowing(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_D_i_g_numberNarrowing")
+        int32 got = 0
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        number n = 5                             // holds int64 — widened in implicitly
+        number m = 2.0                           // holds float64
+        IF (n AS int32) THEN { int32 i = $RETURNED }   // narrow out — explicit + fallible
+        ELSE { printline($!) }
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // The narrowing SUCCEEDS for 5 and yields the value, not a default.
+        IF (n AS int32) THEN { got = $RETURNED }
+        ELSE { r->fail("n AS int32", "narrowing 5 to int32 failed") }
+        r->expectBool("got != 5", got != 5, FALSE)
+    }
+
+    // a1_I_D_vi_c_dynamicString — building text, then crossing to bytes (I.D.vi(c)).
+    //
+    // COVERS: I.D.vi.c
+    //
+    // Verbatim from Constitution Article I, line 876. The rule's point is the COLUMN
+    // discipline: DynamicString builds text and snapshots to String, and getting from
+    // the text column to the binary column is a CONVERSION (`INTO`), "never a
+    // container method". A `->toBytes()` on the string type would be the violation.
+    //
+    // "café" is not incidental — it is 4 code points but 5 UTF-8 octets, so the
+    // text-length and byte-length assertions below would coincide for ASCII and
+    // diverge here. That divergence is what proves the two columns are distinct.
+    //
+    // Ported from smokes/a1_I_D_vi_c_dynamicString.
+    METHOD surf_I_D_vi_c_dynamicString(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_D_vi_c_dynamicString")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        DynamicString db
+        db->append("café")
+        String snapshot := db->toString()          // snapshot stays in the text column
+        // crossing columns is a conversion, never a container method:
+        ByteBuffer bytes := (snapshot INTO ByteBuffer)   // hosted on TextConverter (I.D.viii)
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // 4 CODE POINTS in the text column.
+        r->expectBool("snapshot->length() != 4", snapshot->length() != 4, FALSE)
+        // 5 OCTETS in the binary column — é is two bytes in UTF-8.
+        // (`size()` on ByteBuffer, `length()` on String — the two columns do not
+        // even share a spelling for "how big is it".)
+        r->expectBool("bytes->size() != 5", bytes->size() != 5, FALSE)
+    }
+
+    // a1_I_D_viii_a_intoString — `INTO` is the only conversion syntax (I.D.viii(a)).
+    //
+    // COVERS: I.D.viii.a
+    //
+    // Verbatim from Constitution Article I, line 1007. Most of this example is what
+    // does NOT exist — the two commented lines record a retired API (`Convert`) and a
+    // syntax that was never adopted (the C-style cast). They are left exactly as the
+    // constitution has them: commenting them out IS the example.
+    //
+    // Ported from smokes/a1_I_D_viii_a_intoString.
+    METHOD surf_I_D_viii_a_intoString(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_D_viii_a_intoString")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        String label := (42 INTO String)           // conversion operator
+        // float64 d := (int64Val AS float64)*     // no C-style cast syntax exists anywhere
+        // Convert.toString(42)                     // retired — the Convert gateway is gone
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        r->expectBool("label->equals(\"42\")", label->equals("42"), TRUE)
+    }
+}

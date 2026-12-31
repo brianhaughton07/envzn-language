@@ -1,0 +1,24 @@
+// diagnostics / core / src/CoreKindProbe.ev — a generic that asks whether its
+// type argument is a value class, and writes T's default (I.J.vi, I.K.i(b)).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, BLITTABLE:
+CLASS CoreKindProbe[T] {
+    INIT() { }
+
+    METHOD isValueClass() RETURNS boolean {
+        WHEN T IS VALUE CLASS { RETURN (TRUE) } ELSE { RETURN (FALSE) }
+    }
+
+    // `T b` with no initializer is T's default: zero, EMPTY, or a value
+    // class's INIT().
+    METHOD appendDefault(MUTABLE REFERENCE T[] into) {
+        T b
+        into[into.length] := b
+    }
+}

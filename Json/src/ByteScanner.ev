@@ -1,0 +1,200 @@
+// ByteScanner.ev — a cursor over bytes held once, moved a run at a time; it knows no format.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Json
+
+// The kernel's byte search (kernel/native/EV_bytescan.h, staged into lib/): the first byte of
+// src[start, n) in the set of setLen bytes (or below `below`; 0 for none), or not in it; n when
+// there is none. The index is absolute. Bound here directly, not through a kernel method:
+// the header is a published contract between the kernel and Json.
+// `n` and `setLen` are length names, so each call checks them against src's and set's lengths
+// (I.N.ii); a bare `k` would not be one, and set would be read as a NUL-terminated C string.
+FOREIGN BIND ev_bytescan_first_in(binary[] src, int64 start, int64 n, binary[] set, int64 setLen, binary below) RETURNS int64
+FOREIGN BIND ev_bytescan_first_not_in(binary[] src, int64 start, int64 n, binary[] set, int64 setLen) RETURNS int64
+
+
+/// A position over a `binary[]` that is held once. Its moves cover a whole run in one call: past a
+/// run of bytes in a set (`skipIn`), up to the next byte in a set (`scanTo`), past a run of digits
+/// (`takeDigits`). A reader makes one call per run, not one per byte, so these are the places a
+/// faster search goes, and nothing above them changes when it does.
+///
+/// A set is a `binary[]` of the bytes in it. `skipIn` and `scanTo` are the kernel's byte search
+/// (`EV_bytescan`), 16 bytes per step where the target has vector lanes: up to four bytes are
+/// compared directly, which covers every set JSON needs (`"` and `\`, the four whitespace bytes);
+/// up to sixteen go through nibble tables; a longer set through a 256-entry table.
+///
+/// A VALUE CLASS, so it is stored inline in its reader: a byte read is one hop, not two.
+///
+/// It knows nothing about any format: `JsonTokenizer` reads the bytes around a run itself, through
+/// `data` and `pos`, which are `INTERNAL` for that. It moves to the kernel, public, when a second
+/// format needs it (§2.3).
+INTERNAL VALUE CLASS ByteScanner {
+    // The input, held once.
+    INTERNAL binary[] data       // the bytes
+    // The read position.
+    INTERNAL int64 pos           // the cursor: the next byte to read, or data.length at the end
+
+    /// Creates a scanner at the start of bytes.
+    ///
+    /// The bytes are MOVED in: no copy.
+    ///
+    /// Fails:   never.
+    INIT(binary[] bytes) {
+        .data := bytes
+        .pos = 0
+    }
+
+    /// The cursor.
+    ///
+    /// Returns: the index of the next byte to read, in [0, data.length].
+    /// Fails:   never.
+    METHOD position() RETURNS int64 {
+        RETURN (.pos)
+    }
+
+    /// Whether the cursor is past the last byte.
+    ///
+    /// Fails:   never.
+    METHOD atEnd() RETURNS boolean {
+        RETURN (.pos >= .data.length)
+    }
+
+    /// The byte at the cursor.
+    ///
+    /// Returns: the byte, or 0 at the end (a 0 byte in the data reads the same; atEnd()
+    ///          tells them apart).
+    /// Fails:   never.
+    METHOD peek() RETURNS binary {
+        IF .pos >= .data.length THEN { RETURN (0) }
+        RETURN (.data[.pos])
+    }
+
+    /// Puts the cursor at `at`.
+    ///
+    /// An `at` outside [0, length] is held to the nearer end.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD moveTo(int64 at) {
+        IF at < 0 THEN { .pos = 0 }
+        ELSE IF at > .data.length THEN { .pos = .data.length }
+        ELSE { .pos = at }
+    }
+
+    /// Steps past `b` if it is the byte at the cursor.
+    ///
+    /// Returns: whether it was.
+    /// Fails:   never.
+    MODIFY METHOD expect(binary b) RETURNS boolean {
+        IF (.pos < .data.length) AND (.data[.pos] == b) THEN {
+            .pos = .pos + 1
+            RETURN (TRUE)
+        }
+        RETURN (FALSE)
+    }
+
+    /// Moves the cursor past a run of bytes in `set`.
+    ///
+    /// Returns: the run's length.
+    /// Cost:    O(run length).
+    /// Fails:   never.
+    MODIFY METHOD skipIn(REFERENCE binary[] set) RETURNS int64 {
+        // The cursor is in [0, length] (every move keeps it there), so the search reads only
+        // [pos, length).
+        int64 from = .pos
+        .pos = FOREIGN::ev_bytescan_first_not_in(.data, from, .data.length, set, set.length)
+        RETURN (.pos - from)
+    }
+
+    /// Moves the cursor to the next byte in `set` or below `below`.
+    ///
+    /// Stops at the end when there is none; `below` is 0 for none. `below` is there for formats
+    /// that forbid control bytes in a run (JSON strings: below 0x20): one pass finds the end of
+    /// the run and the first byte that breaks it.
+    ///
+    /// Returns: the number of bytes passed.
+    /// Cost:    O(bytes passed).
+    /// Fails:   never.
+    MODIFY METHOD scanTo(REFERENCE binary[] set, binary below) RETURNS int64 {
+        int64 from = .pos
+        .pos = FOREIGN::ev_bytescan_first_in(.data, from, .data.length, set, set.length, below)
+        RETURN (.pos - from)
+    }
+
+    /// Moves the cursor past a run of ASCII digits.
+    ///
+    /// Returns: the run's length.
+    /// Cost:    O(run length).
+    /// Fails:   never.
+    MODIFY METHOD takeDigits() RETURNS int64 {
+        int64 from = .pos
+        int64 n = .data.length
+        int64 p = n
+        FOR i = from UNTIL n {
+            binary c = .data[i]
+            IF (c < 0x30) OR (c > 0x39) THEN {
+                p = i
+                BREAK
+            }
+        }
+        .pos = p
+        RETURN (p - from)
+    }
+
+    /// Where the byte at `at` sits, as "line N, col M", both from 1.
+    ///
+    /// Built from lineAt and columnAt. An `at` past the end counts every byte; a negative one
+    /// gives "line 1, col 1".
+    ///
+    /// Cost:    O(at).
+    /// Fails:   never.
+    METHOD lineAndColumn(int64 at) RETURNS String {
+        RETURN (("line $1, col $2")->format(lineAt(at), columnAt(at)))
+    }
+
+    /// The line the byte at `at` is on, from 1.
+    ///
+    /// Worked out here, from the bytes before it, so no move ever tracks lines: one more than
+    /// the line feeds before it. An `at` past the end counts every byte; a negative one is
+    /// line 1.
+    ///
+    /// Cost:    O(at).
+    /// Fails:   never.
+    METHOD lineAt(int64 at) RETURNS int64 {
+        int64 line = 1
+        int64 upto = at
+        IF upto > .data.length THEN { upto = .data.length }
+        FOR (int64 i = 0; i < upto; i++) {
+            IF .data[i] == 0x0A THEN { line = line + 1 }
+        }
+        RETURN (line)
+    }
+
+    /// The column of the byte at `at` on its line, from 1, counted in code points.
+    ///
+    /// The bytes from the line's start up to `at` are counted, except a UTF-8 continuation
+    /// byte (10xxxxxx), which does not start a code point. An `at` past the end counts every
+    /// byte; a negative one is column 1.
+    ///
+    /// Cost:    O(at), at worst; the walk back stops at the line's start.
+    /// Fails:   never.
+    METHOD columnAt(int64 at) RETURNS int64 {
+        int64 upto = at
+        IF upto > .data.length THEN { upto = .data.length }
+        IF upto < 0 THEN { upto = 0 }
+        // The line starts after the last line feed before `at`.
+        int64 lineStart = 0
+        FOR (int64 i = upto - 1; i >= 0; i--) {
+            IF .data[i] == 0x0A THEN {
+                lineStart = i + 1
+                BREAK
+            }
+        }
+        int64 column = 1
+        FOR (int64 i = lineStart; i < upto; i++) {
+            IF (.data[i] BAND 0xC0) != 0x80 THEN { column = column + 1 }
+        }
+        RETURN (column)
+    }
+}

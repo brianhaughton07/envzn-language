@@ -400,6 +400,8 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         }
     }
 
+    /****** commented out to avoid the performance penalty 
+            use DynamicByteBuffer.append()
     /// Returns a new ByteBuffer of these bytes followed by other's; neither
     /// changes.
     ///
@@ -417,6 +419,7 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         ByteBuffer result := CREATE ByteBuffer(joined,joined.length)
         RETURN (result)
     }
+    ******/
 
     /// Returns an iterator over the bytes, first to last.
     ///

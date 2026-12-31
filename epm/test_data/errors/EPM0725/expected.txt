@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0725] package:bad-receipt: the receipt is incomplete or damaged
+  in malformed.receipt.json, line 3, column 1
+  unexpected character
+
+  Example:    epm selftest receipt broken.receipt.json out.json
+  Corrected:  epm package  (writes a fresh receipt)
+  See: docs/specifications-drafted/epm-package-publish-design.md §4. The shape — three commands, one receipt

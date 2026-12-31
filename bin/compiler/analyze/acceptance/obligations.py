@@ -198,6 +198,20 @@ def inside_concurrent_body(indexed_node: IndexedNode) -> bool:
     return True if inside is None else inside
 
 
+def inside_task_body(indexed_node: IndexedNode) -> bool:
+    """Does:    tells whether a node sits inside a PARALLEL body, where it is a task's use.
+    When:    obligations_for, through the `applies_to_node` of CAPTURE_OUTLIVES_TASK.
+    Expects: indexed_node: the index entry of any node.
+    Returns: True inside such a body, and for an entry made outside an index, whose ancestry cannot
+             be read (the pessimistic answer).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    inside = indexed_node.has_ancestor_of_kind(frozenset({"ParallelStmt"}))
+    return True if inside is None else inside
+
+
 def is_format_call(indexed_node: IndexedNode) -> bool:
     """Does:    tells whether a call is a `->format(…)` call.
     When:    obligations_for, through the `applies_to_node` of FORMAT_CALL_WELLFORMED.
@@ -2080,6 +2094,15 @@ CONCURRENT_NO_OUTER_BORROW = Obligation(
     owning_family="concurrency",
 )
 
+# explicit.  Backstops E4116. Rule-side applicability: inside a PARALLEL body. A task
+# registers with its innermost CONCURRENT (I.L.ii(b)); a name of a block inside that scope
+# which encloses the task ends at its brace while the task still runs (design §4.2, §7).
+CAPTURE_OUTLIVES_TASK = Obligation(
+    name="CAPTURE_OUTLIVES_TASK",
+    meaning="A name a task uses lives until the task joins.",
+    owning_family="concurrency",
+)
+
 # DEAD-CANDIDATE 2026-12-03 — parametric Atomic[T] / _cxxatomic[T] is retired and
 # OBLIGATIONS_BY_KIND lists this for no node kind. Remove after a clean full run:
 # # explicit.  Backstops E2050,E2059.
@@ -2453,6 +2476,7 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         NOT_BACKING_CLASS,
         NOT_RETIRED_NAME,
         replace(CONCURRENT_NO_OUTER_BORROW, applies_to_node=inside_concurrent_body),
+        replace(CAPTURE_OUTLIVES_TASK, applies_to_node=inside_task_body),
     ),
     "TypeRef": (
         TYPE_RESOLVED,
@@ -2526,6 +2550,7 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         RECEIVER_NOT_ARRAY_MEMBER,
         FOREIGN_FIELD_IN_UNSAFE,
         MUTEX_DATA_IN_SYNCHRONIZED,
+        replace(CAPTURE_OUTLIVES_TASK, applies_to_node=inside_task_body),
     ),
     "SelfRef": (SELF_TYPED, SELF_IN_INSTANCE_CONTEXT),
     "BinaryExpr": (

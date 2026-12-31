@@ -43,9 +43,9 @@ check "build --all is unknown"          2 "unknown option '--all'"        "$fx" 
 check "build --workspace is unknown"    2 "unknown option '--workspace'"  "$fx" build --workspace finance
 check "clean --workspace is unknown"    2 "unknown option '--workspace'"  "$fx" clean beta --workspace beta
 # Rule 3: a folder and a workspace of one name are refused before anything runs.
-check "build alpha is ambiguous"        2 "is both a folder here and alpha-workspace.json" "$fx" build alpha
+check "build alpha is ambiguous"        2 "^  'alpha' is the folder \./alpha and the workspace alpha-workspace\.json$" "$fx" build alpha
 check_absent "ambiguity prints no [tool]" '\[tool' "$fx" build alpha
-check "clean alpha is ambiguous"        2 "is both a folder here and alpha-workspace.json" "$fx" clean alpha
+check "clean alpha is ambiguous"        2 "^  'alpha' is the folder \./alpha and the workspace alpha-workspace\.json$" "$fx" clean alpha
 # ...while the folder spelling still reaches the module (rule 1).
 check "clean ./alpha is the folder"     0 "\[clean  \] \./alpha: 0 artifact"  "$fx" clean ./alpha
 # Rule 4: a workspace word cleans every member.
@@ -53,7 +53,7 @@ check "clean beta cleans its members"   0 "\[clean  \] one: 0 artifact"  "$fx" c
 # From inside a member, the walk up finds the workspace file.
 check "clean beta from below"           0 "\[clean  \] one: 0 artifact"  "$fx/one" clean beta
 # `clean all` is no longer a subject: no all-workspace.json and no ./all folder.
-check "clean all is gone"               1 "not a directory: all"         "$fx" clean all
+check "clean all is gone"               1 "^  'all' is not a folder$"   "$fx" clean all
 # Rule 5 unchanged: a module word with no manifest is refused.
 check "build nosuch is refused"         1 "nosuch"                       "$fx" build nosuch
 

@@ -1,0 +1,21 @@
+{
+  "name": "exhaustive",
+  "version": "2.11.0+1a",
+  "target": "executable",
+  "entrypoint": {
+    "start": "exhaustive::Main::start",
+    "options": {
+      "clause": {
+        "type": "String",
+        "positional": true,
+        "help": "run only this Constitution clause and the clauses inside it, e.g. I.D"
+      }
+    }
+  },
+  "dependencies": [
+    {
+      "name": "evTest",
+      "path": "../../evTest"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+// diagnostics / core / src (ported from smokes_archived/objectIteratorSmoke) / Row.ev — the synthesized heap-class element an
+// ObjectIterator yields (a per-position VIEW; here a trivial index carrier).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+CLASS Row {
+    PRIVATE int32 idx
+    INIT(int32 i) { .idx = i }
+    METHOD value() RETURNS int32 { RETURN (.idx) }
+}

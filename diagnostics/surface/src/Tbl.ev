@@ -1,0 +1,28 @@
+// Tbl.ev — a type the surf_I_N_namespaceConstSmoke case uses, ported from smokes/namespaceConstSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// namespaceConstSmoke / Tbl.ev — a NAMESPACE that holds CONSTANT data
+// (a scalar and a private constant array) alongside its free functions, the
+// mirror-of-a-STRUCT model. Own-member references work BOTH bare (`BASE`) and
+// via the leading-dot self form (`.BASE`) — a namespace has no instance, so
+// either lowers to the bare in-namespace-scope name.
+MODULE surface
+
+NAMESPACE Tbl {
+    // Public CONSTANT scalar — readable from outside as `Tbl.BASE`.
+    CONSTANT int32 BASE = 100
+    // PRIVATE CONSTANT array (storage shorthand must be PRIVATE/INTERNAL).
+    PRIVATE CONSTANT int32[] SIZES = [3, 5, 7, 11]
+
+    // Leading-dot self-access to the public constant.
+    METHOD basePlus(int32 n) RETURNS int32 { RETURN (n + .BASE) }
+
+    // Leading-dot self-access to the private constant array.
+    METHOD sizeAt(int32 i) RETURNS int32 { RETURN (.SIZES[i]) }
+
+    // INTERNAL free function — module-visible, bare sibling call.
+    INTERNAL METHOD doubleSizeAt(int32 i) RETURNS int32 { RETURN (sizeAt(i) * 2) }
+}

@@ -1,0 +1,25 @@
+// diagnostics / exhaustive / src/I_F_format.ev — Part I.F.vi, format strings at the
+// edges of the integer widths.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE exhaustive
+
+CLASS ExhIFFormat {
+    INIT() { }
+
+    // I.F.vi — a `$1` placeholder renders the minimum signed integer of a width in
+    // full. The minimum has no positive counterpart in its own width, so a renderer
+    // that negates before printing digits cannot reach it.
+    METHOD exh_I_F_vi_intMinFormats(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.vi the minimum signed integers format in full")
+        int64 min64 = NumericLimits.INT64_MIN
+        String text64 := ("$1")->format(min64)
+        r->expectString("INT64_MIN through $1", text64, "-9223372036854775808")
+        int128 min128 = NumericLimits.INT128_MIN
+        String text128 := ("$1")->format(min128)
+        r->expectString("INT128_MIN through $1", text128, "-170141183460469231731687303715884105728")
+    }
+}

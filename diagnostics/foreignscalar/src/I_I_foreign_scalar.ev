@@ -1,0 +1,164 @@
+// diagnostics / foreignscalar / src/I_I_foreign_scalar.ev — Section I.I part viii: a
+// FOREIGN_TYPE scalar, a C typedef whose width is the platform's.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Seven typedefs, each chosen because it differs between Darwin and glibc
+// (foreign-scalar-type-design §6): nfds_t in width, dev_t in width and sign,
+// nlink_t by architecture, blksize_t by architecture, clock_t in sign only,
+// suseconds_t as a struct field, tcflag_t narrower on Linux than on Darwin. Nothing
+// below states a width: each check holds whatever the platform says.
+
+MODULE foreignscalar
+
+FOREIGN_TYPE BIND (nfds_t) Nfds
+FOREIGN_TYPE BIND (dev_t) Dev
+FOREIGN_TYPE BIND (nlink_t) Nlink
+FOREIGN_TYPE BIND (blksize_t) Blksize
+FOREIGN_TYPE BIND (clock_t) Clock
+FOREIGN_TYPE BIND (suseconds_t) Suseconds
+FOREIGN_TYPE BIND (tcflag_t) Tcflag
+
+FOREIGN_TYPE BIND (struct pollfd) PollFd {
+    int32 fd
+    int16 events
+    int16 revents
+}
+FOREIGN_TYPE BIND (struct stat) Stat {
+    Dev st_dev
+    Nlink st_nlink
+    Blksize st_blksize
+}
+FOREIGN_TYPE BIND (struct timeval) TimeVal {
+    Suseconds tv_usec
+}
+FOREIGN_TYPE BIND (struct termios) Termios {
+    Tcflag c_lflag
+}
+
+FOREIGN BIND CONSTANT int16 POLLIN
+
+FOREIGN BIND poll(LOAD PollFd fds, Nfds nfds, int32 timeoutMillis) RETURNS int32
+FOREIGN BIND pipe(LOAD int32[] fds) RETURNS int32
+FOREIGN BIND close(int32 fd) RETURNS int32
+FOREIGN BIND getpid() RETURNS int32
+FOREIGN BIND creat(String path, C.mode_t mode) RETURNS int32
+FOREIGN BIND link(String existing, String created) RETURNS int32
+FOREIGN BIND unlink(String path) RETURNS int32
+FOREIGN BIND stat(String path, LOAD Stat st) RETURNS int32
+FOREIGN BIND clock() RETURNS Clock
+FOREIGN BIND gettimeofday(LOAD TimeVal tv, UNSAFE.HANDLE zone) RETURNS int32
+
+CLASS SurfIIForeignScalar {
+    INIT() { }
+
+    // nfds_t: `unsigned int` on Darwin, `unsigned long` on glibc. An Envzn integer
+    // reaches it through the range check; a negative count never reaches C.
+    METHOD surf_I_I_viii_pollCount(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreign scalar nfds_t: poll's count is as wide as the platform says")
+        int32[] fds := CREATE()
+        fds[fds.length] = -1
+        fds[fds.length] = -1
+        r->expectInt("pipe() succeeds", FOREIGN::pipe(fds), 0)
+        PollFd pfd
+        UNSAFE {
+            pfd.fd = fds[0]
+            pfd.events = FOREIGN::POLLIN
+            pfd.revents = 0
+        }
+        int64 one = 1
+        r->expectInt("an int64 count crosses: nothing to read yet", FOREIGN::poll(pfd, one, 0), 0)
+        Nfds count = 1
+        r->expectInt("a count already of type Nfds passes as itself", FOREIGN::poll(pfd, count, 0), 0)
+        IF (one AS Nfds) THEN {
+            Nfds viaAs = $=
+            r->expectBool("AS Nfds of 1 succeeds and equals the literal", viaAs == count, TRUE)
+        }
+        ELSE {
+            r->expectBool("AS Nfds of 1 succeeds", FALSE, TRUE)
+        }
+        boolean raised = FALSE
+        int64 negative = -1
+        TRY {
+            int32 ignored = FOREIGN::poll(pfd, negative, 0)
+        }
+        RECOVER (MathError e) {
+            raised = TRUE
+        }
+        r->expectBool("a negative count raises MathError before C runs", raised, TRUE)
+        boolean refused = TRUE
+        IF (negative AS Nfds) THEN { refused = FALSE }
+        r->expectBool("AS Nfds of -1 answers FAILURE", refused, TRUE)
+        FOREIGN::close(fds[0])
+        FOREIGN::close(fds[1])
+    }
+
+    // dev_t, nlink_t, blksize_t: fields of struct stat, read as the platform lays them out.
+    METHOD surf_I_I_viii_statFields(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreign scalars dev_t, nlink_t, blksize_t: struct stat's fields")
+        String first := ("/tmp/envzn-foreignscalar-$1-a")->format(FOREIGN::getpid())
+        String second := ("/tmp/envzn-foreignscalar-$1-b")->format(FOREIGN::getpid())
+        int32 fd = FOREIGN::creat(first, 420)
+        r->expectBool("creat() makes the file", fd >= 0, TRUE)
+        FOREIGN::close(fd)
+        Stat a
+        Stat b
+        r->expectInt("stat() succeeds", FOREIGN::stat(first, a), 0)
+        int128 links = 0
+        int128 block = 0
+        UNSAFE {
+            links = a.st_nlink INTO int128
+            block = a.st_blksize INTO int128
+        }
+        r->expectBool("a new file has one link", links == 1, TRUE)
+        r->expectBool("its block size is positive", block > 0, TRUE)
+        r->expectInt("link() succeeds", FOREIGN::link(first, second), 0)
+        r->expectInt("stat() of the link succeeds", FOREIGN::stat(second, b), 0)
+        boolean sameDevice = FALSE
+        UNSAFE {
+            links = b.st_nlink INTO int128
+            sameDevice = a.st_dev == b.st_dev
+        }
+        r->expectBool("after link() it has two", links == 2, TRUE)
+        r->expectBool("both names are on one device (== on Dev)", sameDevice, TRUE)
+        FOREIGN::unlink(second)
+        FOREIGN::unlink(first)
+    }
+
+    // clock_t: `unsigned long` on Darwin, `long` on glibc. A read by AS works on both.
+    METHOD surf_I_I_viii_clock(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreign scalar clock_t: its sign is the platform's")
+        Clock now = FOREIGN::clock()
+        boolean read = FALSE
+        IF (now AS int64) THEN {
+            int64 ticks = $=
+            read = ticks >= 0
+        }
+        r->expectBool("clock() reads as a non-negative int64", read, TRUE)
+        r->expectBool("and INTO int128 agrees", (now INTO int128) >= 0, TRUE)
+    }
+
+    // suseconds_t: a field of struct timeval.
+    METHOD surf_I_I_viii_timeval(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreign scalar suseconds_t: timeval's microseconds")
+        TimeVal tv
+        UNSAFE.HANDLE noZone
+        r->expectInt("gettimeofday() succeeds", FOREIGN::gettimeofday(tv, noZone), 0)
+        int128 usec = 0
+        UNSAFE { usec = tv.tv_usec INTO int128 }
+        r->expectBool("microseconds are in [0, 1000000)", usec >= 0 AND usec < 1000000, TRUE)
+    }
+
+    // tcflag_t: `unsigned long` on Darwin, `unsigned int` on glibc. Written and read back.
+    METHOD surf_I_I_viii_termios(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreign scalar tcflag_t: termios's local flags")
+        Termios t
+        Tcflag flags = 8
+        UNSAFE { t.c_lflag = flags }
+        int128 back = 0
+        UNSAFE { back = t.c_lflag INTO int128 }
+        r->expectBool("a flag written to c_lflag reads back", back == 8, TRUE)
+    }
+}

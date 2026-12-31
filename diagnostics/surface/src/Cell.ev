@@ -1,0 +1,27 @@
+// Cell.ev — a type the surf_I_F_v_lambdaSmoke case uses, ported from smokes/lambdaSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Cell — a small Cloneable class element, so lambdaSmoke covers higher-order
+// functions over a CLASS element type (move-only owning handles), not just
+// primitives. Bug #59 / I.F.v.
+MODULE surface
+
+CLASS Cell IMPLEMENTS Cloneable {
+    int32 n
+
+    INIT(int32 n) {
+        .n = n
+    }
+
+    METHOD clone() RETURNS Cell {
+        Cell c := CREATE Cell(.n)
+        RETURN (c)
+    }
+
+    METHOD value() RETURNS int32 {
+        RETURN (.n)
+    }
+}

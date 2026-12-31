@@ -1,0 +1,31 @@
+// Dog.ev — a type the surf_I_K_iv_cloneInheritanceSmoke case uses, ported from smokes/cloneInheritanceSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// cloneInheritanceSmoke / Dog.ev — child of Cloneable Animal.
+// Cloneable polymorphism fix Phase 3: AUTO clone walks the EXTENDS
+// chain at emit time, so Dog::clone() copies BOTH the inherited
+// `species` field and Dog's own `breed` field. Without Phase 3 the
+// inherited field would be silently dropped (L-14 second bug).
+//
+// Per L-14 (post-revision): no redundant `IMPLEMENTS Cloneable` on
+// Dog — Animal provides the contract transitively. Dog only needs
+// to declare its own clone() to satisfy the safety property.
+
+MODULE surface
+
+CLASS Dog EXTENDS Animal {
+    INTERNAL String breed
+
+    INIT() {
+        SUPER()
+        .breed = ""
+    }
+
+    MODIFY METHOD setBreed(REFERENCE String b) { .breed := DUPLICATE b }
+    METHOD getBreed() RETURNS String { RETURN (.breed) }
+
+    AUTO METHOD clone() { }
+}

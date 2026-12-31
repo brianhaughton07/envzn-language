@@ -50,23 +50,36 @@ check "exit 0" "$code" "0"
 check "nothing declared" "$(printf '%s' "$out" | tr '\n' '|')" "description: |license: |include: |identityEnv: |notaryProfileEnv: |include: ok"
 
 echo "# an include that cannot ship is refused, naming it"
+# refuse <dir> <label> <code> <detail>: exit 1, that code's CES report, the detail naming the entry.
 refuse() {
   out="$("$epm" selftest package-block "$1" 2>&1)"; code=$?
   check "$2: exit 1" "$code" "1"
-  check "$2: says '$3'" "$(printf '%s' "$out" | grep -c -- "$3")" "1"
+  check "$2: reports $3" "$(printf '%s' "$out" | grep -c -- "^error \[$3\]")" "1"
+  check "$2: says '$4'" "$(printf '%s' "$out" | grep -c -x -F -- "  $4")" "1"
 }
 module "$scratch/link" '["README.md", "NOTES.md"]'
 ln -s README.md "$scratch/link/NOTES.md"
-refuse "$scratch/link" "a symlink" "Manifest: package.include is a symlink: 'NOTES.md'"
+refuse "$scratch/link" "a symlink" EPM0210 "'NOTES.md'"
 module "$scratch/missing" '["README.md", "CHANGES.md"]'
-refuse "$scratch/missing" "a missing file" "Manifest: package.include does not exist: 'CHANGES.md'"
+refuse "$scratch/missing" "a missing file" EPM0208 "'CHANGES.md'"
 module "$scratch/dir" '["docs"]'
 mkdir -p "$scratch/dir/docs"
-refuse "$scratch/dir" "a directory" "Manifest: package.include is not a regular file: 'docs'"
+refuse "$scratch/dir" "a directory" EPM0211 "'docs'"
 module "$scratch/escape" '["../outside.md"]'
-refuse "$scratch/escape" "a path out of the module" "Manifest: package.include leaves the module: '../outside.md'"
+refuse "$scratch/escape" "a path out of the module" EPM0209 "'../outside.md'"
 module "$scratch/absolute" '["/etc/hosts"]'
-refuse "$scratch/absolute" "an absolute path" "Manifest: package.include leaves the module: '/etc/hosts'"
+refuse "$scratch/absolute" "an absolute path" EPM0209 "'/etc/hosts'"
+module "$scratch/dirlink" '["README.md", "docs/secret.md"]'
+mkdir -p "$scratch/elsewhere"
+printf 'secret\n' > "$scratch/elsewhere/secret.md"
+ln -s "$scratch/elsewhere" "$scratch/dirlink/docs"
+refuse "$scratch/dirlink" "a file behind a symlinked folder" EPM0209 "'docs/secret.md' — through a symbolic link"
+module "$scratch/inlink" '["README.md", "docs/guide.md"]'
+mkdir -p "$scratch/inlink/realdocs"
+printf 'guide\n' > "$scratch/inlink/realdocs/guide.md"
+ln -s realdocs "$scratch/inlink/docs"
+out="$("$epm" selftest package-block "$scratch/inlink" 2>&1)"; code=$?
+check "a folder link that stays inside: exit 0" "$code" "0"
 
 if [ "$failures" -ne 0 ]; then echo "package-block: $failures check(s) FAILED"; exit 1; fi
 echo "package-block: all checks passed"

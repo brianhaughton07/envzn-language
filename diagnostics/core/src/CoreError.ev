@@ -1,0 +1,12 @@
+// diagnostics / core / src/CoreError.ev — two error types of this module, for
+// RECOVER matching by type (I.M.ii).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreError EXTENDS Error {
+    INIT(REFERENCE String msg) { SUPER(msg) }
+}

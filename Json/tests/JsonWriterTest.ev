@@ -1,0 +1,306 @@
+// JsonWriterTest.ev — JsonWriter refuses every event that would make its output not JSON
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A non-finite float has no JSON form, a value inside an object needs a key first, a close
+// that does not match the open container leaves it open, and a byte window that is not UTF-8
+// text is refused at the door, so result() always has a document to return. A refused event
+// writes nothing: the writer is left as it was, and the document can still be finished.
+MODULE JsonTest
+
+CLASS JsonWriterTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("writer: non-finite floats refused")
+        checkNonFinite(r)
+        r->beginSection("writer: a value inside an object needs a key")
+        checkObjectGrammar(r)
+        r->beginSection("writer: a mismatched close leaves the container open")
+        checkMismatch(r)
+        r->beginSection("writer: byte windows must be UTF-8 text")
+        checkBytes(r)
+        r->beginSection("writer: a document round-trips through the reader")
+        checkRoundTrip(r)
+        r->beginSection("writer: one complete document")
+        checkComplete(r)
+        r->beginSection("writer: Codec passes the writer's reason through")
+        checkCodec(r)
+        r->beginSection("writer: the pretty layout")
+        checkPretty(r)
+    }
+
+    // One document, every shape: nested containers, empty ones, a key written as bytes.
+    METHOD writeSample(MUTABLE REFERENCE Json::JsonWriter w) RETURNS STATUS {
+        binary[] keyBytes := CREATE(4)                // "deps"
+        keyBytes[keyBytes.length] = 0x64
+        keyBytes[keyBytes.length] = 0x65
+        keyBytes[keyBytes.length] = 0x70
+        keyBytes[keyBytes.length] = 0x73
+        STATUS s = w->beginObject()
+        s = w->putKey("name")
+        s = w->putString("epm")
+        s = w->putKeyBytes(keyBytes, 0, 4)
+        s = w->beginArray()
+        s = w->beginObject()
+        s = w->putKey("name")
+        s = w->putString("Networking")
+        s = w->endObject()
+        s = w->putInt64(1)
+        s = w->endArray()
+        s = w->putKey("empty")
+        s = w->beginArray()
+        s = w->endArray()
+        s = w->putKey("none")
+        s = w->beginObject()
+        s = w->endObject()
+        s = w->endObject()
+        RETURN (s)
+    }
+
+    METHOD checkPretty(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonWriter p := CREATE Json::JsonWriter(Json::JsonLayout.PRETTY)
+        r->expectStatusSuccess("the last event", writeSample(p))
+        String expected = "{\n  \"name\": \"epm\",\n  \"deps\": [\n    {\n      \"name\": \"Networking\"\n    },\n    1\n  ],\n  \"empty\": [],\n  \"none\": {}\n}"
+        String text := p->result()
+        r->expectString("two spaces a level, one member a line, empty stays empty", text, expected)
+        r->expectBool("a pretty document is complete", p->isComplete(), TRUE)
+
+        Json::JsonWriter c := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("the compact sample", writeSample(c))
+        Json::JsonWriter cc := CREATE Json::JsonWriter(Json::JsonLayout.COMPACT)
+        r->expectStatusSuccess("the JsonLayout.COMPACT sample", writeSample(cc))
+        String compact := c->result()
+        r->expectString("compact is the default, unchanged", compact, "{\"name\":\"epm\",\"deps\":[{\"name\":\"Networking\"},1],\"empty\":[],\"none\":{}}")
+        r->expectString("JsonLayout.COMPACT is the default", cc->result(), compact)
+        IF Json::Codec.parseValue(text) THEN {
+            DataValue doc := $=
+            IF Json::Codec.serialize(doc) THEN {
+                String again := $=
+                r->expectString("layout is not content: pretty reads back as the compact document", again, compact)
+            }
+            ELSE {
+                r->fail("serialize the pretty document", $!)
+            }
+        }
+        ELSE {
+            r->fail("read the pretty text", $!)
+        }
+
+        Json::JsonWriter one := CREATE Json::JsonWriter(Json::JsonLayout.PRETTY)
+        r->expectStatusSuccess("a top-level number", one->putInt64(42))
+        r->expectString("a top-level scalar has no whitespace", one->result(), "42")
+        Json::JsonWriter e := CREATE Json::JsonWriter(Json::JsonLayout.PRETTY)
+        r->expectStatusSuccess("beginArray", e->beginArray())
+        r->expectStatusSuccess("endArray", e->endArray())
+        r->expectString("an empty top-level array", e->result(), "[]")
+
+        Json::JsonWriter k := CREATE Json::JsonWriter(Json::JsonLayout.PRETTY)
+        r->expectStatusSuccess("beginObject", k->beginObject())
+        r->expectStatusFailure("a value with no key", k->putInt64(7))
+        r->expectStatusSuccess("putKey", k->putKey("a"))
+        r->expectStatusFailure("a second key with no value", k->putKey("b"))
+        r->expectStatusFailure("endArray on an object", k->endArray())
+        r->expectStatusSuccess("the value", k->putInt64(1))
+        r->expectStatusSuccess("endObject", k->endObject())
+        r->expectString("a refused event writes no whitespace either", k->result(), "{\n  \"a\": 1\n}")
+    }
+
+    // a * b, at run time, so a product that overflows is a computed result.
+    METHOD product(float64 a, float64 b) RETURNS float64 {
+        RETURN (a * b)
+    }
+
+    METHOD checkNonFinite(MUTABLE REFERENCE evTest::TestRunner r) {
+        float64 inf = product(1.0e308, 10.0)
+        float64 negInf = product(-1.0e308, 10.0)
+        float64 nan = inf + negInf
+        r->expectBool("the inputs: NaN", Math.isNaN(nan), TRUE)
+        r->expectBool("the inputs: Infinity", Math.isFinite(inf), FALSE)
+
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("beginArray", w->beginArray())
+        r->expectStatusFailure("putFloat64 NaN", w->putFloat64(nan))
+        r->expectStatusFailure("putFloat64 Infinity", w->putFloat64(inf))
+        r->expectStatusFailure("putFloat64 -Infinity", w->putFloat64(negInf))
+        number nanNumber = nan
+        number infNumber = inf
+        number negInfNumber = negInf
+        r->expectStatusFailure("putNumber NaN", w->putNumber(nanNumber))
+        r->expectStatusFailure("putNumber Infinity", w->putNumber(infNumber))
+        r->expectStatusFailure("putNumber -Infinity", w->putNumber(negInfNumber))
+        r->expectStatusSuccess("putFloat64 after the refusals", w->putFloat64(1.5))
+        r->expectStatusSuccess("endArray", w->endArray())
+        r->expectString("a refused float writes nothing", w->result(), "[1.5]")
+    }
+
+    METHOD checkObjectGrammar(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("beginObject", w->beginObject())
+        r->expectStatusFailure("putNull with no key", w->putNull())
+        r->expectStatusFailure("putInt64 with no key", w->putInt64(1))
+        r->expectStatusFailure("putString with no key", w->putString("x"))
+        r->expectStatusFailure("beginArray with no key", w->beginArray())
+        r->expectStatusSuccess("putKey a", w->putKey("a"))
+        r->expectStatusFailure("a key where a value belongs", w->putKey("b"))
+        r->expectStatusFailure("endObject after a key with no value", w->endObject())
+        r->expectStatusSuccess("the value for a", w->putNull())
+        r->expectStatusFailure("a second value for a", w->putNull())
+        r->expectStatusSuccess("putKey b", w->putKey("b"))
+        r->expectStatusSuccess("the value for b", w->putBool(TRUE))
+        r->expectStatusSuccess("endObject", w->endObject())
+        r->expectString("refused events write nothing", w->result(), "{\"a\":null,\"b\":true}")
+    }
+
+    METHOD checkMismatch(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("beginObject", w->beginObject())
+        r->expectStatusFailure("endArray closing an object", w->endArray())
+        r->expectStatusSuccess("endObject still closes it", w->endObject())
+        r->expectString("{}", w->result(), "{}")
+
+        Json::JsonWriter a := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("beginArray", a->beginArray())
+        r->expectStatusSuccess("beginArray inner", a->beginArray())
+        r->expectStatusFailure("endObject closing an array", a->endObject())
+        r->expectStatusSuccess("endArray inner", a->endArray())
+        r->expectStatusSuccess("endArray outer", a->endArray())
+        r->expectString("[[]]", a->result(), "[[]]")
+    }
+
+    METHOD checkBytes(MUTABLE REFERENCE evTest::TestRunner r) {
+        binary[] broken := CREATE(4)                  // é with its continuation byte replaced
+        broken[broken.length] = 0x61
+        broken[broken.length] = 0xC3
+        broken[broken.length] = 0x28
+        binary[] stray := CREATE(2)                   // a byte no UTF-8 sequence starts with
+        stray[stray.length] = 0xFF
+        binary[] cut := CREATE(2)                     // a lead byte with no continuation
+        cut[cut.length] = 0xC3
+        binary[] accented := CREATE(4)                // "é" then DEL, both text
+        accented[accented.length] = 0xC3
+        accented[accented.length] = 0xA9
+        accented[accented.length] = 0x7F
+
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("beginObject", w->beginObject())
+        r->expectStatusFailure("putKeyBytes, a broken sequence", w->putKeyBytes(broken, 0, 3))
+        r->expectStatusSuccess("putKeyBytes, UTF-8 text", w->putKeyBytes(accented, 0, 2))
+        r->expectStatusSuccess("beginArray", w->beginArray())
+        r->expectStatusFailure("putStringBytes, a broken sequence", w->putStringBytes(broken, 0, 3))
+        r->expectStatusFailure("putStringBytes, a stray byte", w->putStringBytes(stray, 0, 1))
+        r->expectStatusFailure("putStringBytes, a cut sequence", w->putStringBytes(cut, 0, 1))
+        r->expectStatusSuccess("putStringBytes, the ASCII prefix", w->putStringBytes(broken, 0, 1))
+        r->expectStatusSuccess("putStringBytes, text with DEL", w->putStringBytes(accented, 0, 3))
+        r->expectStatusSuccess("endArray", w->endArray())
+        r->expectStatusSuccess("endObject", w->endObject())
+        r->expectString("result() is the document", w->result(), "{\"é\":[\"a\",\"é\\u007f\"]}")
+    }
+
+    METHOD checkRoundTrip(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        STATUS s = w->beginObject()
+        s = w->putKey("name")
+        s = w->putString("Ada \"Lovelace\"")
+        s = w->putKey("scores")
+        s = w->beginArray()
+        s = w->putInt64(-3)
+        s = w->putFloat64(2.5)
+        s = w->putNull()
+        s = w->endArray()
+        s = w->putKey("member")
+        s = w->putBool(FALSE)
+        s = w->endObject()
+        r->expectStatusSuccess("the last event", s)
+        String text := w->result()
+        String expected = "{\"name\":\"Ada \\\"Lovelace\\\"\",\"scores\":[-3,2.5,null],\"member\":false}"
+        r->expectString("the writer's text", text, expected)
+        IF Json::Codec.parseValue(text) THEN {
+            DataValue doc := $=
+            IF Json::Codec.serialize(doc) THEN {
+                String again := $=
+                r->expectString("read back and written again", again, expected)
+            }
+            ELSE {
+                r->fail("serialize the read document", $!)
+            }
+        }
+        ELSE {
+            r->fail("read the writer's text", $!)
+        }
+    }
+
+    METHOD checkComplete(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonWriter w := CREATE Json::JsonWriter()
+        r->expectBool("an empty writer is not complete", w->isComplete(), FALSE)
+        r->expectStatusSuccess("the top-level value", w->putNull())
+        r->expectBool("one value is complete", w->isComplete(), TRUE)
+        r->expectStatusFailure("a second top-level value", w->putNull())
+        r->expectStatusFailure("a second top-level array", w->beginArray())
+        r->expectString("the second value writes nothing", w->result(), "null")
+
+        Json::JsonWriter a := CREATE Json::JsonWriter()
+        r->expectStatusSuccess("beginArray", a->beginArray())
+        r->expectBool("an open array is not complete", a->isComplete(), FALSE)
+        r->expectStatusSuccess("endArray", a->endArray())
+        r->expectBool("a closed array is complete", a->isComplete(), TRUE)
+        r->expectStatusFailure("a value after the document", a->putInt64(1))
+    }
+
+    METHOD checkCodec(MUTABLE REFERENCE evTest::TestRunner r) {
+        float64 inf = product(1.0e308, 10.0)
+        float64 nan = inf - inf
+        HandWrittenDocument open := CREATE HandWrittenDocument(HandWrittenDocument.OPEN_ARRAYS, 0.0)
+        expectRefused(r, "two arrays left open", open, "2 container(s) left open")
+        HandWrittenDocument empty := CREATE HandWrittenDocument(HandWrittenDocument.NOTHING, 0.0)
+        expectRefused(r, "no value", empty, "no value was written")
+        HandWrittenDocument twice := CREATE HandWrittenDocument(HandWrittenDocument.TWO_NULLS, 0.0)
+        expectRefused(r, "two top-level values", twice, "one top-level value")
+        HandWrittenDocument notANumber := CREATE HandWrittenDocument(HandWrittenDocument.ONE_FLOAT, nan)
+        expectRefused(r, "NaN", notANumber, "NaN has no JSON form")
+        HandWrittenDocument infinite := CREATE HandWrittenDocument(HandWrittenDocument.ONE_FLOAT, inf)
+        expectRefused(r, "Infinity", infinite, "Infinity has no JSON form")
+        HandWrittenDocument fine := CREATE HandWrittenDocument(HandWrittenDocument.ONE_FLOAT, 2.5)
+        IF Json::Codec.serialize(fine) THEN {
+            String text := $=
+            r->expectString("a finite float through Codec.serialize", text, "[2.5]")
+        }
+        ELSE {
+            r->fail("a finite float through Codec.serialize", $!)
+        }
+
+        Array[HandWrittenDocument] docs := CREATE Array[HandWrittenDocument]()
+        docs->append(CREATE HandWrittenDocument(HandWrittenDocument.OPEN_ARRAYS, 0.0))
+        IF Json::Codec.serializeArrayBytes[HandWrittenDocument](docs) THEN {
+            binary[] bytes := $=
+            r->fail("serializeArrayBytes, an element left open", "expected FAILURE")
+        }
+        ELSE {
+            String why := $!
+            r->expectBool(("serializeArrayBytes, an element left open$: $1")->format(why), why->contains("left open"), TRUE)
+        }
+    }
+
+    // Codec.serialize and Codec.serializeBytes each refuse doc, with a message that holds reason.
+    METHOD expectRefused(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label, REFERENCE HandWrittenDocument doc, REFERENCE String reason) {
+        IF Json::Codec.serialize(doc) THEN {
+            String text := $=
+            r->fail(("serialize, $1")->format(label), ("expected FAILURE, got '$1'")->format(text))
+        }
+        ELSE {
+            String why := $!
+            r->expectBool(("serialize, $1$: $2")->format(label, why), why->contains(reason), TRUE)
+        }
+        IF Json::Codec.serializeBytes(doc) THEN {
+            binary[] bytes := $=
+            r->fail(("serializeBytes, $1")->format(label), "expected FAILURE")
+        }
+        ELSE {
+            String why := $!
+            r->expectBool(("serializeBytes, $1$: $2")->format(label, why), why->contains(reason), TRUE)
+        }
+    }
+}

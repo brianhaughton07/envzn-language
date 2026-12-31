@@ -1,4 +1,4 @@
-// Manifest.ev
+// Manifest.ev — a module's `<name>.json` manifest: read, queried and written back.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,29 +6,52 @@
 
 MODULE epm
 
+/// One module manifest. The whole parsed document is kept so a write preserves
+/// every member, the ones epm does not know included; the dependencies and the
+/// `package` block are also read into typed fields.
 CLASS Manifest {
-    INTERNAL JsonValue root           // the full parsed manifest (preserved for write)
+    // The full parsed manifest.
+    INTERNAL DataValue root           // the full parsed manifest (preserved for write); empty until read
+    // The dependencies the manifest declares.
     INTERNAL PackageRef[] dependencies
-    // The `package` block (design §5, step 1b.10): data, never CLI. `container`
-    // is P5's and is not read yet.
+    // The `package` block: data, never CLI. `container` is not read yet.
+    // The package's description.
     INTERNAL String packageDescription
+    // The package's license.
     INTERNAL String packageLicense
+    // The files the package ships as documents.
     INTERNAL String[] packageInclude
-    INTERNAL String macosIdentityEnv     // names an environment variable; never a secret (§5)
+    // The variable naming the macOS signing identity.
+    INTERNAL String macosIdentityEnv     // names an environment variable; never a secret
+    // The variable naming the notarytool keychain profile.
     INTERNAL String macosNotaryEnv
 
+    /// Creates an empty manifest: an empty document and no dependencies.
+    ///
+    /// Fails:   never.
     INIT() {
-        .root := CREATE JsonValue("object")
+        .root := CREATE DataValue()
     }
 
-    // Locate a module's manifest inside `folder`: the lone *.json carrying a
-    // "name" field. Returns "" if none found. (Realign: modules declare deps
-    // inline in <name>.json — there is no separate dependencies.json.)
+    /// Locates a module's manifest inside `folder`.
+    ///
+    /// It is the first *.json, in directory-listing order, that parses as an
+    /// object carrying a "name" member.
+    ///
+    /// Modules declare their dependencies inline in <name>.json; there is no
+    /// separate dependencies.json. When no file qualifies but a *.json is not
+    /// well-formed JSON, that file is returned, so reading it reports why: a
+    /// manifest with a typo is named, not mistaken for a missing one.
+    ///
+    /// Returns: the manifest's path, or "" when folder is not a directory,
+    ///          cannot be listed, or holds no such file.
+    /// Cost:    one read and parse per .json file until a match.
+    /// Fails:   never.
     METHOD findManifestPath(REFERENCE String folder) RETURNS (String result) {
         result = ""
+        String malformed = ""
         Path d := CREATE(folder)
         IF NOT d->isDirectory() THEN { RETURN (result) }
-        JsonParser j := CREATE()
         IF d->listFiles() THEN {
             Array[Path] files := $RETURNED
             int64 filesLen = files->size()
@@ -42,246 +65,356 @@ CLASS Manifest {
                     IF c0 == '.' THEN { ext := ext->substring(1, ext->length() - 1) }
                 }
                 IF ext->equals("json") THEN {
-                    String src := f->readText()
-                    JsonValue probe := j->parse(src)
-                    IF probe.kind->equals("object") AND probe->hasField("name") THEN {
-                        result := f->toString()
-                        RETURN (result)
+                    IF JsonRead.parseFile(f->toString()) THEN {
+                        DataValue probe := $RETURNED
+                        IF JsonRead.field(probe, probe->root(), "name") >= 0 THEN {
+                            result := f->toString()
+                            RETURN (result)
+                        }
                     }
+                    ELSE IF malformed->isEmpty() THEN { malformed := f->toString() }
                 }
             }
         }
+        result := malformed
         RETURN (result)
     }
 
-    // Read the module manifest at `filePath` into .dependencies, preserving the
-    // whole object in .root. The inline <name>.json carries a "dependencies"
-    // array alongside name/version/target/buildFlags. Missing file → empty.
-    MODIFY METHOD read(REFERENCE String filePath) {
+    /// Reads the module manifest at `filePath`.
+    ///
+    /// It fills .dependencies and the `package` fields, and keeps the whole
+    /// document in .root.
+    ///
+    /// The inline <name>.json carries a "dependencies" array alongside
+    /// name/version/target/buildFlags. A missing file leaves the manifest as it was.
+    ///
+    /// Cost:    O(n) in the length of the file.
+    /// Fails:   STATUS FAILURE, naming the file, the line and the column, when the
+    ///          file is not well-formed JSON; the manifest is left as it was.
+    MODIFY METHOD read(REFERENCE String filePath) RETURNS STATUS {
+        JsonFileError unused := CREATE JsonFileError()
+        RETURN (read(filePath, unused))
+    }
+
+    /// read(filePath), with why it failed in `why` (EPM0201/0205/0206 are built from it).
+    ///
+    /// Fails:   STATUS FAILURE as read(filePath) does; `why` then names the file and says
+    ///          whether it could not be read or is not well-formed JSON (with the line and
+    ///          column). Left empty on SUCCESS.
+    MODIFY METHOD read(REFERENCE String filePath, MUTABLE REFERENCE JsonFileError why) RETURNS STATUS {
+        why->clear()
         Path p := CREATE(filePath)
-        IF NOT p->exists() THEN {
-            RETURN
+        IF NOT p->exists() THEN { RETURN (SUCCESS) }
+        DataValue doc := CREATE DataValue()
+        IF JsonRead.parseFile(filePath, why) THEN { doc := $RETURNED }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        int64 top = doc->root()
+        int64 deps = JsonRead.field(doc, top, "dependencies")
+        FOR k = 0 UNTIL JsonRead.arrayLength(doc, deps) {
+            int64 entry = JsonRead.elementAt(doc, deps, k)
+            PackageRef ref = CREATE PackageRef(JsonRead.stringField(doc, entry, "name"), JsonRead.stringField(doc, entry, "version"),
+                                               JsonRead.stringField(doc, entry, "path"), JsonRead.stringField(doc, entry, "git"))
+            .dependencies[.dependencies.length] := ref
         }
-        String src := p->readText()
-        JsonParser j := CREATE()
-        JsonValue parsed := j->parse(src)
-        FOR i = 0 UNTIL parsed.fieldNames.length {
-            IF parsed.fieldNames[i]->equals("dependencies") THEN {
-                REFERENCE JsonValue depsArr =@ parsed.fieldValues[i]
-                int64 itemsLen = depsArr.items->size()
-                FOR k = 0 UNTIL itemsLen {
-                    REFERENCE JsonValue entry =@ depsArr.items[k]
-                    String name = ""
-                    String version = ""
-                    String path = ""
-                    String gitUrl = ""
-                    FOR f = 0 UNTIL entry.fieldNames.length {
-                        REFERENCE String fname =@ entry.fieldNames[f]
-                        String fval  := entry.fieldValues[f].strVal->clone()
-                        IF fname->equals("name") THEN {
-                            name := fval
-                        }
-                        ELSE IF fname->equals("version") THEN {
-                            version := fval
-                        }
-                        ELSE IF fname->equals("path") THEN {
-                            path := fval
-                        }
-                        ELSE IF fname->equals("git") THEN {
-                            gitUrl := fval
-                        }
-                    }
-                    PackageRef ref = CREATE PackageRef(name, version, path, gitUrl)
-                    .dependencies[.dependencies.length] := ref
-                }
-            }
-        }
-        FOR i = 0 UNTIL parsed.fieldNames.length {
-            IF parsed.fieldNames[i]->equals("package") THEN { readPackageBlock(parsed.fieldValues[i]) }
-        }
-        .root := parsed
+        int64 block = JsonRead.field(doc, top, "package")
+        IF block >= 0 THEN { readPackageBlock(doc, block) }
+        .root := doc
+        RETURN (SUCCESS)
     }
 
     /// description, license, include and signing.macos from the `package` block.
-    PRIVATE MODIFY METHOD readPackageBlock(REFERENCE JsonValue block) {
-        FOR i = 0 UNTIL block.fieldNames.length {
-            REFERENCE String key =@ block.fieldNames[i]
-            REFERENCE JsonValue v =@ block.fieldValues[i]
-            IF key->equals("description") THEN { .packageDescription := v.strVal->clone() }
-            ELSE IF key->equals("license") THEN { .packageLicense := v.strVal->clone() }
-            ELSE IF key->equals("include") THEN {
-                FOR k = 0 UNTIL v.items->size() { .packageInclude[.packageInclude.length] := v.items[k].strVal->clone() }
-            }
-            ELSE IF key->equals("signing") THEN { readSigning(v) }
-        }
-    }
-
-    /// `signing.macos`: the NAMES of the environment variables that hold a
-    /// Developer ID and a notary profile (P7). Never the secrets themselves (§5).
-    PRIVATE MODIFY METHOD readSigning(REFERENCE JsonValue signing) {
-        FOR i = 0 UNTIL signing.fieldNames.length {
-            IF signing.fieldNames[i]->equals("macos") THEN {
-                REFERENCE JsonValue mac =@ signing.fieldValues[i]
-                FOR k = 0 UNTIL mac.fieldNames.length {
-                    IF mac.fieldNames[k]->equals("identityEnv") THEN { .macosIdentityEnv := mac.fieldValues[k].strVal->clone() }
-                    ELSE IF mac.fieldNames[k]->equals("notaryProfileEnv") THEN { .macosNotaryEnv := mac.fieldValues[k].strVal->clone() }
-                }
-            }
-        }
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD readPackageBlock(REFERENCE DataValue doc, int64 block) {
+        .packageDescription := JsonRead.stringField(doc, block, "description")
+        .packageLicense := JsonRead.stringField(doc, block, "license")
+        JsonRead.appendStrings(doc, JsonRead.field(doc, block, "include"), .packageInclude)
+        // `signing.macos`: the NAMES of the environment variables that hold a
+        // Developer ID and a notary profile. Never the secrets themselves.
+        int64 mac = JsonRead.field(doc, JsonRead.field(doc, block, "signing"), "macos")
+        .macosIdentityEnv := JsonRead.stringField(doc, mac, "identityEnv")
+        .macosNotaryEnv := JsonRead.stringField(doc, mac, "notaryProfileEnv")
     }
 
     /// `package.description`: one line about the module, "" when absent.
+    ///
+    /// Fails:   never.
     METHOD description() RETURNS String { RETURN (DUPLICATE .packageDescription) }
     /// `package.license`: an SPDX identifier ("MIT"), "" when absent.
+    ///
+    /// Fails:   never.
     METHOD license() RETURNS String { RETURN (DUPLICATE .packageLicense) }
-    /// The extra files a package ships (§5: an allowlist, relative to the module).
+    /// The extra files a package ships: an allowlist, relative to the module.
+    ///
+    /// Fails:   never.
     METHOD include() RETURNS String[] {
         String[] out
         FOR i = 0 UNTIL .packageInclude.length { out[out.length] := .packageInclude[i]->clone() }
         RETURN (out)
     }
-    /// The environment variable naming the Developer ID to sign with (P7).
+    /// The environment variable naming the Developer ID to sign with; signing
+    /// with it is not supported yet.
+    ///
+    /// Fails:   never.
     METHOD macosIdentityEnvName() RETURNS String { RETURN (DUPLICATE .macosIdentityEnv) }
-    /// The environment variable naming the notarytool keychain profile (P7).
+    /// The environment variable naming the notarytool keychain profile;
+    /// notarizing is not supported yet.
+    ///
+    /// Fails:   never.
     METHOD macosNotaryEnvName() RETURNS String { RETURN (DUPLICATE .macosNotaryEnv) }
 
-    /// Every `include` entry must be a regular file inside `moduleFolder`, and
-    /// not a symlink (ruling R2: TarWriter cannot see a link, so it would ship
-    /// the target under the link's name). A directory is refused too, because a
-    /// link could hide inside it. FAILURE names the first entry that fails.
-    METHOD checkInclude(REFERENCE String moduleFolder) RETURNS STATUS {
+    /// Checks that every `include` entry is a regular file inside the module.
+    ///
+    /// The module is `moduleFolder`. An entry must not be a symlink: TarWriter
+    /// cannot see a link, so it would ship the target under the link's name.
+    ///
+    /// A directory is refused too, because a link could hide inside it. An
+    /// absolute path or a `..` component is refused as leaving the module, and so
+    /// is an entry whose real path, every symlink on the way followed, is outside
+    /// the module's real path: `docs/x` with `docs` a link out of the module.
+    ///
+    /// The first entry that fails comes back as an EpmError, located at
+    /// `shownManifest`'s `"package", "include"`: EPM0208 (does not exist, with a
+    /// "did you mean" over the files beside it), EPM0209 (leaves the module),
+    /// EPM0210 (a symbolic link), EPM0211 (a folder). A module folder that cannot be
+    /// resolved is EPM0206. `why` is an empty EpmError when `ok` is TRUE.
+    ///
+    /// Cost:    one `test -L` subprocess and one realpath per entry.
+    /// Fails:   never; a refused entry is `ok` FALSE with `why` saying which.
+    METHOD checkInclude(REFERENCE String moduleFolder, REFERENCE String shownManifest) RETURNS (boolean ok, EpmError why) {
+        ok = FALSE
+        String home = ""
+        Path moduleDir := CREATE Path(moduleFolder)
+        IF moduleDir->resolve() THEN {
+            Path realHome := $RETURNED
+            home := ("$1/")->format(realHome->toString())
+        }
+        ELSE {
+            why := ErrorReport.newError("EPM0206", ("in $1")->format(moduleFolder), "the module folder cannot be resolved", "")
+            RETURN (ok, why)
+        }
+        String location := ("in $1, \"package\", \"include\"")->format(shownManifest)
         FOR entry IN .packageInclude {
+            String detail := ("'$1'")->format(entry)
             boolean escapes = entry->startsWith("/") OR entry->equals("..") OR entry->startsWith("../") OR entry->contains("/../") OR entry->endsWith("/..")
-            IF escapes THEN { RETURN (FAILURE(("Manifest: package.include leaves the module: '$1'")->format(entry))) }
+            IF escapes THEN {
+                why := ErrorReport.newError("EPM0209", location, detail, "")
+                RETURN (ok, why)
+            }
             String full := ("$1/$2")->format(moduleFolder, entry)
-            // `test -L` sees the link itself; every Path query follows it (E18).
+            // `test -L` sees the link itself; every Path query follows it.
             String[] args
             args[args.length] := "-L"
             args[args.length] := full->clone()
             ProcessResult link = Process->run("test", args)
-            IF link.exitCode == 0 THEN { RETURN (FAILURE(("Manifest: package.include is a symlink: '$1'")->format(entry))) }
+            IF link.exitCode == 0 THEN {
+                why := ErrorReport.newError("EPM0210", location, detail, "")
+                RETURN (ok, why)
+            }
             Path p := CREATE Path(full)
-            IF NOT p->exists() THEN { RETURN (FAILURE(("Manifest: package.include does not exist: '$1'")->format(entry))) }
-            IF NOT p->isFile() THEN { RETURN (FAILURE(("Manifest: package.include is not a regular file: '$1'")->format(entry))) }
+            IF NOT p->exists() THEN {
+                why := ErrorReport.newError("EPM0208", location, detail, closestFile(moduleFolder, entry))
+                RETURN (ok, why)
+            }
+            // A link in an earlier component is invisible to `test -L`; the real path is not.
+            IF NOT isUnder(p, home) THEN {
+                why := ErrorReport.newError("EPM0209", location, ("'$1' — through a symbolic link")->format(entry), "")
+                RETURN (ok, why)
+            }
+            IF NOT p->isFile() THEN {
+                why := ErrorReport.newError("EPM0211", location, detail, "")
+                RETURN (ok, why)
+            }
         }
+        ok = TRUE
+        why := CREATE EpmError("", "", "", "")
+        RETURN (ok, why)
+    }
+
+    /// The file beside a missing include entry whose name is closest to it, spelled
+    /// as the entry is (its folder kept), or "".
+    ///
+    /// "Beside" is the entry's folder inside the module; the match is the kernel's
+    /// `TextMatch.closest`: at most two edits, and none on a tie.
+    ///
+    /// Cost:    one listing of that folder.
+    /// Fails:   never; a folder that cannot be listed suggests nothing.
+    PRIVATE METHOD closestFile(REFERENCE String moduleFolder, REFERENCE String entry) RETURNS (String suggestion) {
+        suggestion = ""
+        Path typed := CREATE Path(entry)
+        String word := typed->basename()
+        IF word->isEmpty() THEN { RETURN (suggestion) }
+        String prefix := typed->parent()->toString()
+        String dirPath := DUPLICATE moduleFolder
+        IF NOT prefix->isEmpty() THEN { dirPath := ("$1/$2")->format(moduleFolder, prefix) }
+        Path dir := CREATE Path(dirPath)
+        String[] files
+        IF dir->listFiles() THEN {
+            Array[Path] entries := $=
+            FOR i = 0 UNTIL entries->size() {
+                REFERENCE Path candidate =@ entries[i]
+                IF candidate->isFile() THEN { files[files.length] := candidate->basename() }
+            }
+        }
+        String best := TextMatch.closest(word, files)
+        IF best->isEmpty() THEN { RETURN (suggestion) }
+        IF prefix->isEmpty() THEN { suggestion := best }
+        ELSE { suggestion := typed->parent()->join(best)->toString() }
+        RETURN (suggestion)
+    }
+
+    /// Whether p's real path lies under home, a resolved folder ending in `/`.
+    ///
+    /// Cost:    one realpath.
+    /// Fails:   never; a path that cannot be resolved is not under home.
+    PRIVATE METHOD isUnder(REFERENCE Path p, REFERENCE String home) RETURNS boolean {
+        IF p->resolve() THEN {
+            Path real := $RETURNED
+            RETURN (real->toString()->startsWith(home))
+        }
+        RETURN (FALSE)
+    }
+
+    /// Writes the manifest to `filePath`, pretty, through Json's writer.
+    ///
+    /// Every member of .root is written as it was read, in its place and with
+    /// its value copied as is (ones epm does not know included), with
+    /// `dependencies` rewritten from the current PackageRef list, so the module
+    /// identity is never clobbered.
+    ///
+    /// Fails:   STATUS FAILURE carrying the system's message when the file cannot be
+    ///          written; the caller names the file (EPM0207).
+    METHOD write(REFERENCE String filePath) RETURNS STATUS {
+        RETURN (writeFiltered(filePath, ""))
+    }
+
+    /// Like write, but drops the dependency named `excludeName` (used by `epm
+    /// remove`).
+    ///
+    /// Passing "" excludes nothing — no real dep has an empty name. The dependencies
+    /// array stays where it was, and is appended at the end when the manifest had
+    /// none; a dependency with a git URL is written without its path.
+    ///
+    /// Cost:    O(n) in the size of the manifest.
+    /// Fails:   STATUS FAILURE carrying the system's message when the file cannot be
+    ///          written; the caller names the file (EPM0207).
+    METHOD writeFiltered(REFERENCE String filePath, REFERENCE String excludeName) RETURNS STATUS {
+        Json::JsonWriter w := CREATE Json::JsonWriter(Json::JsonLayout.PRETTY)
+        $? = w->beginObject()
+        boolean depsWritten = FALSE
+        int64 top = .root->root()
+        FOR i = 0 UNTIL JsonRead.memberCount(.root, top) {
+            String key := JsonRead.keyAt(.root, top, i)
+            $? = w->putKey(key)
+            IF key->equals("dependencies") THEN {
+                writeDependencies(w, excludeName)
+                depsWritten = TRUE
+            }
+            ELSE { $? = .root->serializeNode(JsonRead.memberAt(.root, top, i), w) }
+        }
+        IF NOT depsWritten THEN {
+            $? = w->putKey("dependencies")
+            writeDependencies(w, excludeName)
+        }
+        $? = w->endObject()
+        STATUS whole = w->completeness()
+        IF whole IS FAILURE THEN { RETURN (whole) }
+        Path p := CREATE(filePath)
+        STATUS written = p->writeText(("$1\n")->format(w->result()))
+        IF written IS FAILURE THEN { RETURN (written) }
         RETURN (SUCCESS)
     }
 
-    // Re-emit the manifest at `filePath`, preserving every non-"dependencies"
-    // field from .root (name/version/target/buildFlags/…) and rewriting the
-    // dependencies array from the current PackageRef list. (Avoids clobbering
-    // the module identity now that deps live inline in <name>.json.)
-    METHOD write(REFERENCE String filePath) {
-        writeFiltered(filePath, "")
-    }
-
-    // Like write, but drops the dependency named `excludeName` (used by
-    // `epm remove`). Passing "" excludes nothing — no real dep has an empty name.
-    METHOD writeFiltered(REFERENCE String filePath, REFERENCE String excludeName) {
-        JsonParser j := CREATE()
-        JsonValue out := CREATE("object")
-        FOR i = 0 UNTIL .root.fieldNames.length {
-            IF NOT .root.fieldNames[i]->equals("dependencies") THEN {
-                out->addField(.root.fieldNames[i], .root.fieldValues[i])
-            }
-        }
-        JsonValue depsArr := CREATE("array")
+    /// Writes the `dependencies` array, less `excludeName`.
+    ///
+    /// The `dependencies` array, from the current PackageRef list less `excludeName`:
+    /// each `{name, version, git}` or `{name, version, path}`, with no version for
+    /// an in-tree dependency (Semver.parseRange).
+    ///
+    /// Fails:   never; the writer refuses nothing a fixed shape writes.
+    PRIVATE METHOD writeDependencies(MUTABLE REFERENCE Json::JsonWriter w, REFERENCE String excludeName) {
+        $? = w->beginArray()
         FOR i = 0 UNTIL .dependencies.length {
-            PackageRef ref = .dependencies[i]
+            REFERENCE PackageRef ref =@ .dependencies[i]
             IF ref.name->equals(excludeName) THEN { CONTINUE }
-            JsonValue entry := CREATE("object")
-
-            JsonValue nameVal := CREATE("string")
-            nameVal->setString(ref.name)
-            entry->addField("name", nameVal)
-
-            // An in-tree dependency carries no version (Semver.parseRange): none is written.
+            $? = w->beginObject()
+            $? = w->putKey("name")
+            $? = w->putString(ref.name)
             IF ref.version->length() > 0 THEN {
-                JsonValue verVal := CREATE("string")
-                verVal->setString(ref.version)
-                entry->addField("version", verVal)
+                $? = w->putKey("version")
+                $? = w->putString(ref.version)
             }
-
             IF NOT ref.gitUrl->equals("") THEN {
-                JsonValue gitVal := CREATE("string")
-                gitVal->setString(ref.gitUrl)
-                entry->addField("git", gitVal)
+                $? = w->putKey("git")
+                $? = w->putString(ref.gitUrl)
             }
             ELSE {
-                JsonValue pathVal := CREATE("string")
-                pathVal->setString(ref.path)
-                entry->addField("path", pathVal)
+                $? = w->putKey("path")
+                $? = w->putString(ref.path)
             }
-
-            depsArr->addItem(entry)
+            $? = w->endObject()
         }
-        out->addField("dependencies", depsArr)
-        String s := j->emit(out)
-        Path p := CREATE(filePath)
-        p->writeText(s)
+        $? = w->endArray()
     }
 
-    // Append a new dependency. Used by `epm add`.
+    /// Appends a copy of a new dependency.
+    ///
+    /// Used by `epm add`.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addDependency(REFERENCE PackageRef ref) {
         .dependencies[.dependencies.length] := DUPLICATE ref
     }
 
-    /// The module's declared build flags, as ONE list (#34 Layer B).
+    /// The module's declared build flags, as ONE list.
     ///
     /// `compiler` and `linker` are concatenated deliberately. The split is
     /// meaningless for trust: the driver splices BOTH lists into the `clang++ -c`
     /// command line, so a flag hidden under `"linker"` reaches the compile step
-    /// just the same. Consenting to them separately would invite exactly the
-    /// one-character evasion Layer A had to close.
+    /// just the same. Consenting to them separately would invite a one-character
+    /// evasion: moving a flag from one key to the other.
     ///
     /// Order follows the DOCUMENT — whichever key appears first, and each flag as
-    /// written. That is stable for a given manifest, which is what the consent
-    /// record needs: the comparison is literal, so a reordering the developer did
-    /// not make must not read as a change. (Re-ordering the keys in the manifest
-    /// IS a change to what was approved, and correctly re-prompts.)
+    /// written, so the list is stable for a given manifest. Items that are not
+    /// strings are skipped.
+    ///
+    /// Cost:    O(n) in the size of the `buildFlags` block.
+    /// Fails:   never.
     METHOD buildFlagList() RETURNS (String[] result) {
-        FOR i = 0 UNTIL .root.fieldNames.length {
-            IF .root.fieldNames[i]->equals("buildFlags") THEN {
-                REFERENCE JsonValue bf =@ .root.fieldValues[i]
-                FOR k = 0 UNTIL bf.fieldNames.length {
-                    boolean isCompiler = bf.fieldNames[k]->equals("compiler")
-                    boolean isLinker = bf.fieldNames[k]->equals("linker")
-                    IF isCompiler OR isLinker THEN {
-                        REFERENCE JsonValue arr =@ bf.fieldValues[k]
-                        int64 itemsLen = arr.items->size()
-                        FOR n = 0 UNTIL itemsLen {
-                            REFERENCE JsonValue item =@ arr.items[n]
-                            IF item->isString() THEN {
-                                result[result.length] := item.strVal->clone()
-                            }
-                        }
-                    }
-                }
-                RETURN (result)
+        int64 bf = JsonRead.field(.root, .root->root(), "buildFlags")
+        FOR k = 0 UNTIL JsonRead.memberCount(.root, bf) {
+            String key := JsonRead.keyAt(.root, bf, k)
+            IF key->equals("compiler") OR key->equals("linker") THEN {
+                JsonRead.appendStrings(.root, JsonRead.memberAt(.root, bf, k), result)
             }
         }
         RETURN (result)
     }
 
-    // A top-level STRING field off `.root` ("name", "version", "target", …), or
-    // "" when absent or not a string. `read` keeps the whole parsed object, so
-    // this needs no re-parse; only `dependencies` is modelled as typed fields.
-    // Added for `epm add --path`, which reads the target module's own declared
-    // version rather than making the caller type one that could disagree.
+    /// A top-level string field off `.root`, or "".
+    ///
+    /// A top-level STRING field off `.root` ("name", "version", "target", …), or
+    /// "" when absent or not a string.
+    ///
+    /// `read` keeps the whole parsed object, so this needs no re-parse; only
+    /// `dependencies` is modelled as typed fields. `epm add --path` reads the
+    /// target module's own declared version through it rather than making the
+    /// caller type one that could disagree.
+    ///
+    /// Cost:    O(n) in the number of top-level fields.
+    /// Fails:   never.
     METHOD topLevelString(REFERENCE String key) RETURNS (String result) {
-        result = ""
-        FOR i = 0 UNTIL .root.fieldNames.length {
-            IF .root.fieldNames[i]->equals(key) THEN {
-                REFERENCE JsonValue v =@ .root.fieldValues[i]
-                IF v->isString() THEN { result := v.strVal->clone() }
-                RETURN (result)
-            }
-        }
+        result := JsonRead.stringField(.root, .root->root(), key)
         RETURN (result)
     }
 
-    // Look up a dependency by name. Returns empty PackageRef if not found;
-    // callers should check result.name != "" before using.
+    /// Looks up a dependency by name.
+    ///
+    /// Returns an empty PackageRef if not found; callers should check
+    /// result.name != "" before using.
+    ///
+    /// Cost:    O(n) in the number of dependencies.
+    /// Fails:   never.
     METHOD findByName(REFERENCE String name) RETURNS (PackageRef result) {
         FOR i = 0 UNTIL .dependencies.length {
             IF .dependencies[i].name->equals(name) THEN {

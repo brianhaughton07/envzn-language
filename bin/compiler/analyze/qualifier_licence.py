@@ -21,7 +21,12 @@ class name) licenses no operator, because what it admits is open.
 A compile-time `WHEN T IMPLEMENTS X` / `WHEN T IS X` narrows T inside its arms: the
 taken arm adds `X` to every alternative (T satisfies both), and the ELSE arm drops
 the alternatives every type of which satisfies `X` — only the ones that can lack it
+reach there. When `X` is a group of primitives (`Inoperative`) or a primitive, the
+ELSE arm also excepts its members from every alternative, since none of them can
 reach there. Dropping fewer than could be dropped is the pessimistic direction.
+
+`opaque` is move-only (I.D.v (c)): `clone()` is its only copy, so an alternative that
+admits it licenses no DUPLICATE.
 """
 
 from __future__ import annotations
@@ -76,6 +81,18 @@ class _Alternative:
         excepted = _NOT_WHEN_PRIMITIVE() if name == _PRIMITIVE else frozenset()
         return _Alternative((*self.atoms, (name, excepted)))
 
+    def without(self, members: frozenset) -> _Alternative:
+        """Does:    gives this alternative with `members` excepted from every atom, as the ELSE
+                 arm of a `WHEN T IS X` over a primitive group or primitive does.
+        When:    alternatives_at, inside the ELSE arm of such a WHEN.
+        Expects: members: the canonical primitive names the tested atom admits.
+        Returns: a new _Alternative; admitted_primitives subtracts an atom's excepted names.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+        return _Alternative((name, excepted | members) for name, excepted in self.atoms)
+
 
 def _NOT_WHEN_PRIMITIVE() -> frozenset:
     """Does:    lists the active primitives a `WHEN T IS PRIMITIVE` test does not admit.
@@ -92,12 +109,16 @@ def _NOT_WHEN_PRIMITIVE() -> frozenset:
     )
 
 
-def alternatives_at(index, entry, name: str) -> "list[_Alternative] | None":
+def alternatives_at(index, entry, name: str, symbols=None) -> "list[_Alternative] | None":
     """Does:    gives T's qualifier alternatives at `entry`, narrowed by every enclosing
              compile-time `WHEN` on T: the taken arm adds the tested atom to every alternative,
-             the ELSE arm drops the alternatives that already name it.
+             the ELSE arm drops the alternatives that already name it and, when the tested
+             atom is a primitive or a group of primitives (`WHEN T IS Inoperative`), excepts
+             its members from the rest.
     When:    _expansion, licenses_binary and licenses_copy.
     Expects: index: the node index. entry: the node's index entry. name: the type parameter.
+             symbols: the SymbolTables, for a kernel group's members, or None (then only a
+             baked group or a primitive name narrows an ELSE arm that way).
     Returns: the list of _Alternative; None when `name` is no type parameter in scope there,
              or its template states no constraint for it. A negated WHEN narrows nothing.
     Mutates: nothing.
@@ -129,8 +150,31 @@ def alternatives_at(index, entry, name: str) -> "list[_Alternative] | None":
                 alternatives = [a.plus(tested) for a in alternatives]
             elif child.field_name == "else_body":
                 alternatives = [a for a in alternatives if tested not in a.names()]
+                members = _tested_primitives(tested, symbols)
+                if members:
+                    alternatives = [a.without(members) for a in alternatives]
         child = ancestor
     return alternatives
+
+
+def _tested_primitives(tested: str, symbols) -> frozenset | None:
+    """Does:    lists the primitives a `WHEN T IS <tested>` holds for, when that is all it holds
+             for: a primitive's own name, or a group whose every member is a primitive.
+    When:    alternatives_at, narrowing an ELSE arm.
+    Expects: tested: the tested atom's qualified name. symbols: the SymbolTables, or None.
+    Returns: the canonical names as a frozenset; None for PRIMITIVE itself (whose test leaves
+             `opaque` and the C-ABI types out, so they still reach the ELSE arm), any other
+             category, an interface, a class, or a group with a member that is not a primitive.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  none of its own; an error from group_members propagates.
+    """
+    if tested == _PRIMITIVE:
+        return None
+    if primitives.is_primitive(tested):
+        canonical = primitives.canonical(tested)
+        return frozenset({canonical}) if canonical else None
+    return _group_primitives(tested, symbols)
 
 
 def _group_primitives(name: str, symbols) -> "frozenset | None":
@@ -163,9 +207,9 @@ def admitted_primitives(alternative: _Alternative, symbols) -> "frozenset | None
              pessimistic answer.
     When:    _expansion, licenses_binary, licenses_copy; call_resolutions._admitted.
     Expects: alternative: an _Alternative. symbols: the SymbolTables, or None.
-    Returns: the frozenset of names; empty when a CLASS atom stands beside a primitive atom
-             (CLASS admits no primitive, so `(Cloneable AND CLASS)` inside `WHEN T IS
-             PRIMITIVE` admits nothing at all); None when no atom admits primitives, so the
+    Returns: the frozenset of names; empty when a CLASS or VALUE CLASS atom stands beside a
+             primitive atom (neither admits a primitive, so `(Cloneable AND CLASS)` inside
+             `WHEN T IS PRIMITIVE` admits nothing at all); None when no atom admits primitives, so the
              alternative admits a type that is not a primitive.
     Mutates: nothing.
     Fails:   returns None for an open alternative.
@@ -178,17 +222,21 @@ def admitted_primitives(alternative: _Alternative, symbols) -> "frozenset | None
                 frozenset(p.name for p in primitives.all_active() if p.name not in excepted)
             )
         elif primitives.is_primitive(name):
-            sets.append(frozenset({primitives.canonical(name) or name}))
+            # Excepted names apply here too: the ELSE arm of `WHEN T IS opaque` leaves
+            # an `opaque` alternative nothing.
+            sets.append(frozenset({primitives.canonical(name) or name}) - excepted)
         else:
             members = _group_primitives(name, symbols)
             if members is not None:
                 sets.append(members - excepted)
     if not sets:
         return None
-    if "CLASS" in alternative.names():
+    if alternative.names() & {"CLASS", "VALUE CLASS"}:
         # CLASS admits no primitive, so with a primitive atom beside it the
         # alternative admits nothing at all (`(Cloneable AND CLASS)` inside
         # `WHEN T IS PRIMITIVE`), not every primitive the other atoms allow.
+        # VALUE CLASS neither: it never holds for a primitive's backing class, so
+        # the taken arm of `WHEN T IS VALUE CLASS` admits no `opaque`.
         return frozenset()
     out = sets[0]
     for s in sets[1:]:
@@ -226,7 +274,9 @@ def _expansion(program, context, entry, param) -> "list | None":
     Fails:   returns None in those cases.
     Errors:  none of its own; an error from resolve_typeref propagates.
     """
-    alternatives = alternatives_at(context.node_index, entry, param)
+    alternatives = alternatives_at(
+        context.node_index, entry, param, getattr(program, "symbols", None)
+    )
     if alternatives is None:
         return None
     admitted: set = set()
@@ -339,7 +389,7 @@ def licenses_binary(
     index, symbols = context.node_index, getattr(program, "symbols", None)
     choices: dict = {}
     for param in {p for p in params if p}:
-        alternatives = alternatives_at(index, entry, param)
+        alternatives = alternatives_at(index, entry, param, symbols)
         if alternatives is None:
             return None
         admitted: set = set()
@@ -398,9 +448,9 @@ def licenses_binary(
 
 def licenses_copy(program, context, entry, resolved) -> "bool | None":
     """Does:    judges whether T's qualifier licenses `DUPLICATE` of a T value at `entry`: every
-             alternative admits only primitives, or names BLITTABLE, VALUE CLASS or ARRAY (a
-             copy by value or element-wise), or names `Cloneable` or an interface or class
-             that is or reaches it.
+             alternative admits only primitives, none of them move-only, or names BLITTABLE,
+             VALUE CLASS or ARRAY (a copy by value or element-wise), or names `Cloneable` or
+             an interface or class that is or reaches it.
     When:    prove_licensed_generics and diagnose_unlicensed_generics.
     Expects: program: the analyzed Program, carrying symbols. context: the pass context.
              entry: the DuplicateExpr's index entry. resolved: the value's resolved type.
@@ -411,19 +461,26 @@ def licenses_copy(program, context, entry, resolved) -> "bool | None":
 
     An array copies element-wise (NativeArray's copying INIT): defined for every array, where
     a class element that is not Cloneable is a CloneError (I.M.ii), never a byte copy.
+
+    `opaque` is move-only (I.D.v (c)): `clone()` is its only copy, so an alternative that
+    still admits it here, after the qualifier's EXCEPT and the enclosing WHEN arms, licenses
+    no DUPLICATE (a concrete one is E3055).
     """
     param = type_parameter_of(resolved)
     if param is None:
         return None
-    alternatives = alternatives_at(context.node_index, entry, param)
+    symbols = getattr(program, "symbols", None)
+    alternatives = alternatives_at(context.node_index, entry, param, symbols)
     if alternatives is None:
         return None
-    symbols = getattr(program, "symbols", None)
     from compiler.analyze.type_hierarchy import build_type_hierarchy
 
     hierarchy = build_type_hierarchy(symbols) if symbols is not None else None
     for alternative in alternatives:
-        if admitted_primitives(alternative, symbols) is not None:
+        admitted = admitted_primitives(alternative, symbols)
+        if admitted is not None:
+            if any(primitives.is_move_only(n) for n in admitted):
+                return False  # `opaque`: move-only, clone() its only copy
             continue
         # An array copies element-wise (NativeArray's copying INIT): defined for
         # every array, where a class element that is not Cloneable is a CloneError
@@ -577,7 +634,9 @@ def diagnose_unlicensed_generics(program, context) -> None:
     is finally built (or never, for a template its own build never instantiates). The
     judgement is the licence's: each alternative, narrowed by the enclosing compile-time WHEN
     arms, is expanded into the types it admits, and the ordinary rule is asked about each one.
-    A slot is not judged here: admitting a class is no refusal of a T-to-T binding, and that
+    A DUPLICATE of T that may still be `opaque` there is refused too (I.D.v (c): move-only,
+    `clone()` its only copy); the concrete DUPLICATE of an opaque is E3055, in
+    clone_diagnostics. A slot is not judged here: admitting a class is no refusal of a T-to-T binding, and that
     answer is None/False alike in licenses_slot.
     """
     from compiler.analyze.acceptance.proof import proven_type
@@ -616,7 +675,8 @@ def diagnose_unlicensed_generics(program, context) -> None:
                 continue
             detail = (
                 "DUPLICATE needs every type the qualifier admits to be copyable: "
-                "Cloneable, a VALUE CLASS, or BLITTABLE"
+                "Cloneable, a VALUE CLASS, or BLITTABLE; `opaque` is move-only, so "
+                "except it or copy it with ->clone() under `WHEN T IS Inoperative`"
             )
         ces._ces.report_error(
             2178,

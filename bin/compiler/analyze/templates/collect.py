@@ -441,13 +441,16 @@ def collect(
         for f in getattr(sd, "fields", ()) or ():
             keys.update(_keys_in(getattr(f, "type", None), declared_in, tparams, items))
 
-    # ── compiler-introduced uses ───────────────────────────────────
-    # A FOREIGN Dictionary return is marshalled into the class the analyzer
-    # stamped (`foreign_marshal`); no source line names it.
-    for fd in getattr(program, "foreigns", None) or ():
-        impl = getattr(fd, "marshal_impl", None)
-        if impl is not None:
-            keys.update(_keys_in(impl, declared_in, tparams, items))
+    # DEAD-CANDIDATE 2026-12-12 — a FOREIGN Dictionary return is expanded into ordinary
+    # statements by analyze/foreign_marshal.py (I.N(h.xi)), so `marshal_impl` is never
+    # stamped; remove after a clean full-suite run.
+    # # ── compiler-introduced uses ───────────────────────────────────
+    # # A FOREIGN Dictionary return is marshalled into the class the analyzer
+    # # stamped (`foreign_marshal`); no source line names it.
+    # for fd in getattr(program, "foreigns", None) or ():
+    #     impl = getattr(fd, "marshal_impl", None)
+    #     if impl is not None:
+    #         keys.update(_keys_in(impl, declared_in, tparams, items))
 
     # ── the walk ─────────────────────────────────────────────────────────────
     while work:

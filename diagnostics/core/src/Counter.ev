@@ -1,0 +1,40 @@
+// Counter.ev — a side-effecting helper for discardReturnSmoke. Each mutating
+// call bumps `count`; the discard tests verify the side effect happens even
+// though the return value is dropped with `$?`.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Counter {
+    int32 count
+
+    INIT() {
+        .count = 0
+    }
+
+    // Side-effecting call with a discardable STATUS return.
+    MODIFY METHOD bump() RETURNS STATUS {
+        .count = .count + 1
+        RETURN (SUCCESS)
+    }
+
+    // Side-effecting call with a discardable int return.
+    MODIFY METHOD bumpValue() RETURNS int32 {
+        .count = .count + 1
+        RETURN (.count)
+    }
+
+    // A comma multi-return: the current count plus a second value to discard.
+    MODIFY METHOD snapshot() RETURNS (int32 n, int32 extra) {
+        n = .count
+        extra = 99
+        RETURN (n, extra)
+    }
+
+    METHOD get() RETURNS int32 {
+        RETURN (.count)
+    }
+}

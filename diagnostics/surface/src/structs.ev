@@ -1,0 +1,13 @@
+// structs.ev — the surface module's STRUCTs.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// IdPair — a STRUCT subject for IDENTITY: data fields, no methods.
+STRUCT IdPair {
+    int32 left
+    String right
+}

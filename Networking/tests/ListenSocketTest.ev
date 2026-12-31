@@ -28,6 +28,8 @@ CLASS ListenSocketTest {
         testAcceptReturnsAConnectedSocket(r)
         testPeerOfAnIpv4ClientIsItsAddressAndPort(r)
         testAcceptAfterCloseFails(r)
+        r->beginSection("Socket: connect")
+        testASecondConnectIsRefusedAndKeepsTheFirst(r)
     }
 
     // A client connected to listener's port, and the Socket accept handed
@@ -144,5 +146,39 @@ CLASS ListenSocketTest {
             r->expectBool("a closed listener accepts nothing", accepted, FALSE)
         }
         ELSE { r->fail("a closed listener accepts nothing", $ERR_MESSAGE) }
+    }
+
+    // A connected Socket asked to connect again must neither drop nor leak
+    // the descriptor it holds: the call fails, the descriptor is the same one,
+    // and bytes sent on it still reach the first connection's far end.
+    METHOD testASecondConnectIsRefusedAndKeepsTheFirst(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        $? := listener->open()
+        Socket client := CREATE Socket("127.0.0.1", listener->port())
+        IF client->connect() THEN { }
+        ELSE { r->fail("a second connect is refused", $ERR_MESSAGE) }
+        IF listener->accept(1000) THEN {
+            Socket first := $RETURNED
+            // Bounded, so a send that went elsewhere fails here instead of hanging.
+            first->setReadTimeout(1000)
+            int32 fdBefore = client->getFd()
+            String why = ""
+            IF client->connect() THEN { why = "connected again" }
+            ELSE { why := $ERR_MESSAGE }
+            r->expectString("a second connect is refused, saying so", why, "socket is already connected")
+            r->expectInt("the socket keeps its descriptor", client->getFd() INTO int64, fdBefore INTO int64)
+            binary[] hello := TestBytes.bytesOf("hello")
+            $? := client->send(hello, 5)
+            String got = ""
+            IF first->receiveSome() THEN {
+                ByteBuffer piece := $RETURNED
+                got := TestBytes.textOf(piece)
+            }
+            ELSE { got := $ERR_MESSAGE }
+            r->expectString("and it still talks to the first connection", got, "hello")
+        }
+        ELSE { r->fail("a second connect is refused", $ERR_MESSAGE) }
+        client->close()
+        listener->close()
     }
 }

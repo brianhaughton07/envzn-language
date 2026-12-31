@@ -1,0 +1,18 @@
+// diagnostics / core / src (ported from smokes_archived/singletonSmoke) / Greeter.ev — a user-declared SINGLETON CLASS: a rare,
+// single-instance actor reached with `->`. V1 singletons hold no data fields
+// (interior state is deferred to V2+), so this is methods only — the fieldless
+// actor surface the smoke exercises.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+SINGLETON CLASS Greeter {
+    METHOD doubled(int32 n) RETURNS int32 { RETURN (n * 2) }
+    METHOD shout(REFERENCE String s) RETURNS String {
+        DynamicString out := CREATE DynamicString(s)
+        out->append("!")
+        RETURN (out->toString())
+    }
+}

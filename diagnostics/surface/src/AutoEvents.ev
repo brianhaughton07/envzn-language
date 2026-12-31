@@ -1,0 +1,57 @@
+// AutoEvents.ev — a Serializer that records the events as text (copied from smokes/formatting/EventRecorder.ev).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A test Serializer that records the full event stream as text — every event with its
+// value — so a document's content, key order and number kinds can be asserted:
+// `{ k:a i:1 k:b [ s:x z ] }`. Byte events decode their window as UTF-8.
+MODULE surface
+
+CLASS AutoEvents IMPLEMENTS Serializer {
+    INTERNAL DynamicString text
+    INIT() { .text := CREATE DynamicString() }
+
+    PRIVATE MODIFY METHOD add(REFERENCE String piece) RETURNS STATUS {
+        IF .text->length() > 0 THEN { $? = .text->append(" ") }
+        RETURN (.text->append(piece))
+    }
+
+    PRIVATE METHOD window(REFERENCE binary[] src, int64 off, int64 len) RETURNS String {
+        binary[] part := CREATE(len)
+        FOR (int64 i = 0; i < len; i++) { part[part.length] = src[off + i] }
+        ByteBuffer bb := CREATE ByteBuffer(part)
+        IF (bb INTO String) THEN {
+            String s := $=
+            RETURN (s)
+        }
+        RETURN ("<bad utf-8>")
+    }
+
+    MODIFY METHOD putNull() RETURNS STATUS { RETURN (add("z")) }
+    MODIFY METHOD putBool(boolean v) RETURNS STATUS {
+        IF v THEN { RETURN (add("b:true")) }
+        RETURN (add("b:false"))
+    }
+    MODIFY METHOD putInt64(int64 v) RETURNS STATUS { RETURN (add(("i:$1")->format(v))) }
+    MODIFY METHOD putUint64(uint64 v) RETURNS STATUS { RETURN (add(("u:$1")->format(v))) }
+    MODIFY METHOD putFloat64(float64 v) RETURNS STATUS { RETURN (add(("f:$1")->format(v))) }
+    MODIFY METHOD putNumber(number v) RETURNS STATUS { RETURN (add(("n:$1")->format(v))) }
+    MODIFY METHOD putString(REFERENCE String v) RETURNS STATUS { RETURN (add(("s:$1")->format(v))) }
+    MODIFY METHOD putStringBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
+        String s := window(src, off, len)
+        RETURN (add(("s:$1")->format(s)))
+    }
+    MODIFY METHOD beginObject() RETURNS STATUS { RETURN (add("{")) }
+    MODIFY METHOD putKey(REFERENCE String key) RETURNS STATUS { RETURN (add(("k:$1")->format(key))) }
+    MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
+        String s := window(src, off, len)
+        RETURN (add(("k:$1")->format(s)))
+    }
+    MODIFY METHOD endObject() RETURNS STATUS { RETURN (add("}")) }
+    MODIFY METHOD beginArray() RETURNS STATUS { RETURN (add("[")) }
+    MODIFY METHOD endArray() RETURNS STATUS { RETURN (add("]")) }
+
+    METHOD result() RETURNS String { RETURN (.text->toString()) }
+}

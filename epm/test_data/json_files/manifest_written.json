@@ -1,0 +1,27 @@
+{
+  "name": "custom",
+  "version": "1.0.0",
+  "x-custom": {
+    "a": [
+      1,
+      2
+    ]
+  },
+  "dependencies": [
+    {
+      "name": "widget",
+      "version": "^1.2.0",
+      "git": "https://github.com/example/widget"
+    },
+    {
+      "name": "local",
+      "path": "../local"
+    }
+  ],
+  "target": "executable",
+  "buildFlags": {
+    "linker": [
+      "-lm"
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+// diagnostics / surface / src/QualPoint.ev — a module-qualified TEMPLATED interface, bracket form (I.K.ii).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS QualPoint IMPLEMENTS ENVZN::Equatable[QualPoint] {
+    int32 x
+    INIT(int32 v) { .x = v }
+    METHOD equals(REFERENCE QualPoint other) RETURNS boolean { RETURN (.x == other.x) }
+}

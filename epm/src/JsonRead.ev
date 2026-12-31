@@ -1,0 +1,242 @@
+// JsonRead.ev — how epm reads a JSON document: parsed by Json::Codec, walked by node.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+/// Reading epm's JSON files. A file is parsed by `Json::Codec` into a kernel `DataValue`
+/// and walked by node index; a malformed file is a FAILURE carrying the Json message,
+/// which names the line and column, and the overloads that take a `JsonFileError` (or a
+/// `Json::JsonError`) give the same failure in parts. Every reader here is lenient about shape the way
+/// epm's files want it: a member that is absent, or of another kind, reads as nothing
+/// ("", 0, FALSE, no items), so a caller states only the keys it knows. A node of -1
+/// means "absent" and every reader accepts it.
+NAMESPACE JsonRead {
+
+    /// The JSON document in the file at path.
+    ///
+    /// The file's bytes go to the Json reader as they are, never through a String, so a
+    /// raw control byte or a byte that is not UTF-8 is refused rather than read as
+    /// U+FFFD.
+    ///
+    /// Cost:    O(n) in the size of the file.
+    /// Fails:   STATUS FAILURE "<reason> (in <path>)" when the file cannot be read, or its
+    ///          bytes are not one well-formed JSON document (the Json message names the
+    ///          line and column).
+    METHOD parseFile(REFERENCE String path) RETURNS (DataValue doc | STATUS status) {
+        JsonFileError unused := CREATE JsonFileError()
+        IF parseFile(path, unused) THEN {
+            doc := $RETURNED
+            RETURN (doc)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// parseFile(path), with why it failed in `why`.
+    ///
+    /// The result and its FAILURE text are the one-argument form's. On FAILURE `why` names
+    /// the file and says which failure it was: cannotRead() with the system's message, or
+    /// Json's parts (line, column, reason). On SUCCESS `why` is left empty.
+    ///
+    /// Cost:    O(n) in the size of the file.
+    /// Fails:   STATUS FAILURE as parseFile(path) does.
+    METHOD parseFile(REFERENCE String path, MUTABLE REFERENCE JsonFileError why) RETURNS (DataValue doc | STATUS status) {
+        why->clear()
+        File f := CREATE File(path)
+        binary[] bytes
+        IF f->read() THEN { bytes := $RETURNED }
+        ELSE {
+            String systemMessage := $ERR_MESSAGE
+            why->setUnreadable(path, systemMessage)
+            status = FAILURE(("$1 (in $2)")->format(systemMessage, path))
+            RETURN (status)
+        }
+        Json::JsonError parts := CREATE Json::JsonError()
+        IF Json::Codec.parseValueBytes(bytes, parts) THEN {
+            doc := $RETURNED
+            RETURN (doc)
+        }
+        ELSE {
+            status = FAILURE(("$1 (in $2)")->format($ERR_MESSAGE, path))
+            why->setMalformed(path, parts)
+        }
+        RETURN (status)
+    }
+
+    /// The JSON document in text, read from `origin` (a file name, or what printed it).
+    ///
+    /// Cost:    O(n) in the length of text.
+    /// Fails:   STATUS FAILURE "<Json message> (in <origin>)" when the text is not one
+    ///          well-formed JSON document.
+    METHOD parseText(REFERENCE String source, REFERENCE String origin) RETURNS (DataValue doc | STATUS status) {
+        Json::JsonError unused := CREATE Json::JsonError()
+        IF parseText(source, origin, unused) THEN {
+            doc := $RETURNED
+            RETURN (doc)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// parseText(source, origin), with Json's parts of a failure in `error`.
+    ///
+    /// The result and its FAILURE text are the two-argument form's; `error` is left empty on
+    /// SUCCESS.
+    ///
+    /// Cost:    O(n) in the length of text.
+    /// Fails:   STATUS FAILURE as parseText(source, origin) does.
+    METHOD parseText(REFERENCE String source, REFERENCE String origin, MUTABLE REFERENCE Json::JsonError error) RETURNS (DataValue doc | STATUS status) {
+        IF Json::Codec.parseValue(source, error) THEN {
+            doc := $RETURNED
+            RETURN (doc)
+        }
+        ELSE { status = FAILURE(("$1 (in $2)")->format($ERR_MESSAGE, origin)) }
+        RETURN (status)
+    }
+
+    /// Whether node v is an object; FALSE for an absent node.
+    ///
+    /// Fails:   never.
+    METHOD isObject(REFERENCE DataValue doc, int64 v) RETURNS boolean {
+        IF v < 0 THEN { RETURN (FALSE) }
+        RETURN (doc->isObject(v))
+    }
+
+    /// The node of object o's member named key, or -1 when o is not an object or has none.
+    ///
+    /// Cost:    O(length of key) plus O(members of o).
+    /// Fails:   never.
+    METHOD field(REFERENCE DataValue doc, int64 o, REFERENCE String key) RETURNS int64 {
+        IF o < 0 THEN { RETURN (-1) }
+        IF doc->lookupReference(o, key) THEN {
+            int64 v = $RETURNED
+            RETURN (v)
+        }
+        RETURN (-1)
+    }
+
+    /// The text of string node v; "" when v is absent or not a string.
+    ///
+    /// Fails:   never.
+    METHOD stringAt(REFERENCE DataValue doc, int64 v) RETURNS String {
+        IF v < 0 THEN { RETURN ("") }
+        IF doc->asString(v) THEN {
+            String s := $RETURNED
+            RETURN (s)
+        }
+        RETURN ("")
+    }
+
+    /// The text of object o's string member key; "" when absent or not a string.
+    ///
+    /// Fails:   never.
+    METHOD stringField(REFERENCE DataValue doc, int64 o, REFERENCE String key) RETURNS String {
+        RETURN (stringAt(doc, field(doc, o, key)))
+    }
+
+    /// Object o's integer member key; 0 when absent, not a number, or not a whole
+    /// number that fits int64.
+    ///
+    /// Fails:   never.
+    METHOD intField(REFERENCE DataValue doc, int64 o, REFERENCE String key) RETURNS int64 {
+        int64 v = field(doc, o, key)
+        IF v < 0 THEN { RETURN (0) }
+        IF doc->asNumber(v) THEN {
+            number n := $RETURNED
+            IF n AS int64 THEN {
+                int64 i = $RETURNED
+                RETURN (i)
+            }
+        }
+        RETURN (0)
+    }
+
+    /// Object o's boolean member key; FALSE when absent or not a boolean.
+    ///
+    /// Fails:   never.
+    METHOD boolField(REFERENCE DataValue doc, int64 o, REFERENCE String key) RETURNS boolean {
+        int64 v = field(doc, o, key)
+        IF v < 0 THEN { RETURN (FALSE) }
+        IF doc->asBool(v) THEN {
+            boolean b = $RETURNED
+            RETURN (b)
+        }
+        RETURN (FALSE)
+    }
+
+    /// The number of elements of array a; 0 when a is absent or not an array.
+    ///
+    /// Fails:   never.
+    METHOD arrayLength(REFERENCE DataValue doc, int64 a) RETURNS int64 {
+        IF a < 0 THEN { RETURN (0) }
+        IF NOT doc->isArray(a) THEN { RETURN (0) }
+        IF doc->count(a) THEN {
+            int64 n = $RETURNED
+            RETURN (n)
+        }
+        RETURN (0)
+    }
+
+    /// The node of element i of array a, or -1 when there is none.
+    ///
+    /// Fails:   never.
+    METHOD elementAt(REFERENCE DataValue doc, int64 a, int64 i) RETURNS int64 {
+        IF a < 0 THEN { RETURN (-1) }
+        IF doc->element(a, i) THEN {
+            int64 v = $RETURNED
+            RETURN (v)
+        }
+        RETURN (-1)
+    }
+
+    /// The number of members of object o; 0 when o is absent or not an object.
+    ///
+    /// Fails:   never.
+    METHOD memberCount(REFERENCE DataValue doc, int64 o) RETURNS int64 {
+        IF NOT isObject(doc, o) THEN { RETURN (0) }
+        IF doc->count(o) THEN {
+            int64 n = $RETURNED
+            RETURN (n)
+        }
+        RETURN (0)
+    }
+
+    /// The key of member i of object o, or "" when there is none.
+    ///
+    /// Fails:   never.
+    METHOD keyAt(REFERENCE DataValue doc, int64 o, int64 i) RETURNS String {
+        IF o < 0 THEN { RETURN ("") }
+        IF doc->memberKey(o, i) THEN {
+            String k := $RETURNED
+            RETURN (k)
+        }
+        RETURN ("")
+    }
+
+    /// The value node of member i of object o, or -1 when there is none.
+    ///
+    /// Fails:   never.
+    METHOD memberAt(REFERENCE DataValue doc, int64 o, int64 i) RETURNS int64 {
+        IF o < 0 THEN { RETURN (-1) }
+        IF doc->member(o, i) THEN {
+            int64 v = $RETURNED
+            RETURN (v)
+        }
+        RETURN (-1)
+    }
+
+    /// Appends the string elements of array a to out; any other element is skipped.
+    ///
+    /// Cost:    O(n) in the elements.
+    /// Fails:   never.
+    METHOD appendStrings(REFERENCE DataValue doc, int64 a, MUTABLE REFERENCE String[] out) {
+        int64 n = arrayLength(doc, a)
+        FOR k = 0 UNTIL n {
+            int64 item = elementAt(doc, a, k)
+            IF (item >= 0) AND doc->isString(item) THEN { out[out.length] := stringAt(doc, item) }
+        }
+    }
+}

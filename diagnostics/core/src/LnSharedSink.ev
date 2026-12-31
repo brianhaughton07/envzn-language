@@ -1,0 +1,29 @@
+// diagnostics / core / src/LnSharedSink.ev — a SHARED object held through an
+// interface lens (X18): the count at obj − 8 survives the lens hold, and the last
+// owner's drop reaches this class's teardown through the tag.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+SHARED CLASS LnSharedSink IMPLEMENTS Shareable, LnSink {
+    PRIVATE int32 total
+
+    INIT() {
+        .total = 0
+    }
+
+    MODIFY METHOD add(int32 n) {
+        .total = .total + n
+    }
+
+    METHOD sum() RETURNS int32 {
+        RETURN (.total)
+    }
+
+    METHOD shareableKind() RETURNS String {
+        RETURN ("LnSharedSink")
+    }
+}

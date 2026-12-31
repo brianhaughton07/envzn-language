@@ -1,0 +1,17 @@
+// diagnostics / surface / src/ItemList.ev — the TEMPLATE form of a generic base, bare (I.K.ii).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+CLASS ItemList[T] EXTENDS LinkedList[T] {
+    INIT() { }
+
+    OVERRIDE METHOD clone() RETURNS ItemList[T] {
+        ItemList[T] r := CREATE ItemList[T]()
+        RETURN (r)
+    }
+}

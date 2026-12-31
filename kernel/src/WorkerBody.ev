@@ -32,13 +32,21 @@ INTERNAL CLASS WorkerBody IMPLEMENTS TaskStarter {
 
 
     /// Runs jobs until the pool is shut down and drained, then reports this worker's exit.
+    /// The exit is reported on every path out, a PANIC that escapes a job included, so the
+    /// pool's shutdown never waits on a worker that is gone.
     ///
     /// Returns: SUCCESS always; each job's own result stays inside the pool.
     /// Fails:   never.
+    /// Panics:  a PANIC a job does not recover, and ProgramStop once the program is stopping;
+    ///          either ends this worker's thread, and the program stops.
     METHOD start() RETURNS STATUS {
-        WHILE .core->processNext() DO {
+        TRY {
+            WHILE .core->processNext() DO {
+            }
         }
-        .core->workerExited()
+        FINALLY {
+            .core->workerExited()
+        }
         RETURN (SUCCESS)
     }
 }

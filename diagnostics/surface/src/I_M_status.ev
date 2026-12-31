@@ -1,0 +1,50 @@
+// diagnostics / surface / src/I_M_status.ev — Section I.M, STATUS: its forms.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIM {
+    INIT() { }
+
+    // a1_I_M_i_a_statusForms — the five STATUS constructions (I.M.i(a)).
+    //
+    // COVERS: I.M.i.a
+    //
+    // Verbatim from Constitution Article I, line 4142. Both FAILURE and
+    // PARTIAL_SUCCESS take a one-argument and a two-argument form, and the rule
+    // states what the missing argument defaults to: "code is 0 (no code)".
+    //
+    // Discrimination is asserted with `IS`, the form I.D.iv gives for testing a
+    // STATUS value — a SUCCESS must not answer to FAILURE, and PARTIAL_SUCCESS must
+    // be its own third thing rather than collapsing into either neighbour. That
+    // three-way distinction is the substance of the rule.
+    //
+    // Ported from smokes/a1_I_M_i_a_statusForms.
+    METHOD surf_I_M_i_a_statusForms(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_M_i_a_statusForms")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        STATUS ok2 = SUCCESS
+        STATUS f2 = FAILURE("open failed", 2)               // message + int32 code
+        STATUS p2 = PARTIAL_SUCCESS("3 of 5 written", 3)    // two-argument form
+        STATUS f1 = FAILURE("open failed")                  // one-arg — code is 0 (no code)
+        STATUS p1 = PARTIAL_SUCCESS("wrote most of it")     // one-arg — code is 0
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        // Each construction discriminates as its own kind.
+        r->expectBool("ok2 IS SUCCESS", ok2 IS SUCCESS, TRUE)
+        r->expectBool("f2 IS FAILURE", f2 IS FAILURE, TRUE)
+        r->expectBool("f1 IS FAILURE", f1 IS FAILURE, TRUE)
+        r->expectBool("p2 IS PARTIAL_SUCCESS", p2 IS PARTIAL_SUCCESS, TRUE)
+        r->expectBool("p1 IS PARTIAL_SUCCESS", p1 IS PARTIAL_SUCCESS, TRUE)
+
+        // ...and does NOT answer to a neighbouring kind.
+        r->expectBool("ok2 IS FAILURE", ok2 IS FAILURE, FALSE)
+        r->expectBool("f2 IS SUCCESS", f2 IS SUCCESS, FALSE)
+        r->expectBool("p2 IS FAILURE", p2 IS FAILURE, FALSE)
+        r->expectBool("p2 IS SUCCESS", p2 IS SUCCESS, FALSE)
+    }
+}

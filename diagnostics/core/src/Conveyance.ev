@@ -1,0 +1,16 @@
+// diagnostics / core / src/Conveyance.ev — ported from smokes_archived/abstractClassSmoke/Conveyance.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+// ABSTRACT CLASS — a partial class with unfilled slots (Constitution I.K.ii(b)).
+// Requires >= 1 ABSTRACT METHOD (Q3). `draw()` is declared ABSTRACT here,
+// satisfying the Drawable interface slot as an abstract declaration (Q2) —
+// the subclass fills it. `describe()` is concrete and inherited as written.
+ABSTRACT CLASS Conveyance IMPLEMENTS Drawable {
+    ABSTRACT METHOD move() RETURNS String
+    ABSTRACT METHOD draw() RETURNS String
+    METHOD describe() RETURNS String { RETURN ("a conveyance") }
+}

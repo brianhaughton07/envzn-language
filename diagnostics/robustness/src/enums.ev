@@ -1,0 +1,11 @@
+// enums.ev — the robustness module's enums.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE robustness
+
+// The operation a growth case times: pushes then pops at a Deque's back, or
+// keys() on a hash dictionary or on a tree dictionary.
+ENUM GrowthSubject { DEQUE_BACK, CHAINED_KEYS, TREE_KEYS }

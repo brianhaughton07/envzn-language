@@ -687,7 +687,8 @@ def _variadic_tail(callee, method_idx) -> bool:
 
 def _ops_after_wrap(ops, old_args, new_args):
     """Does:    recomputes the argument ops once some arguments are wrapped in an IrCoerce: a
-             wrapped argument's `MOVE` becomes `MOVE_EXPR`.
+             wrapped argument's `MOVE` becomes `MOVE_EXPR`, and its `DEREF_SLOT` becomes
+             `PASS`.
     When:    _wrap_expr_position, after wrapping a call's or a CREATE's arguments.
     Expects: ops: the node's `arg_ops`, or an empty/None value. old_args: the arguments
              before wrapping. new_args: the same arguments after it.
@@ -701,6 +702,12 @@ def _ops_after_wrap(ops, old_args, new_args):
     so its op becomes `MOVE_EXPR`, the move of the expression. Without it
     `fs->append(d)` with a float32 `d` into a float64[] failed in the backend (E9039),
     naming a variable that was no longer the argument.
+
+    A `DEREF_SLOT` reads the success slot of an Array-wrapper subscript's tuple. A
+    coerced subscript is a converted value, not that tuple: the coercion reads the
+    element itself, so the op is `PASS`. Without it `wide(xs[0])` with an int32 `xs[0]`
+    at an int64 parameter emitted `*_EvGet<0>(static_cast<int64_t>(…))`, which clang
+    refused (E9028).
     """
     if not ops:
         return ops
@@ -708,6 +715,8 @@ def _ops_after_wrap(ops, old_args, new_args):
     for i, (a, w) in enumerate(zip(old_args, new_args)):
         if w is not a and i < len(out) and out[i] == "MOVE":
             out[i] = "MOVE_EXPR"
+        elif w is not a and i < len(out) and out[i] == "DEREF_SLOT":
+            out[i] = "PASS"
     return tuple(out)
 
 

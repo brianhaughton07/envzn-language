@@ -1,0 +1,33 @@
+// diagnostics / core / src/Grid.ev — ported from smokes_archived/fixedArrayFieldSmoke/Grid.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+// A fixed-size array as a DATA FIELD. Every other position already worked —
+// local, and (for N-D) field/param — but a `T[N]` field aborted the build with
+// the E9039 unlowerable catch-all, because the ctor-init emitter raised
+// `NotImplementedError("fixed-array field ctor-init (N,true): later")` rather
+// than emit `f{}`. The deferral was written when `{}` on the fixed EvArray did
+// not produce N live slots; it does now, so the guard outlived its reason.
+CLASS Grid {
+    int32[4] cells
+    float64[3] weights
+
+    INIT() { }
+
+    MODIFY METHOD seed() {
+        .cells[0] = 11
+        .cells[3] = 44
+        .weights[0] = 1.5
+    }
+
+    METHOD cellSum() RETURNS int64 { RETURN (.cells[0] + .cells[3]) }
+    METHOD cellCount() RETURNS int64 { RETURN (.cells.length) }
+    METHOD weightCount() RETURNS int64 { RETURN (.weights.length) }
+    METHOD firstWeight() RETURNS float64 { RETURN (.weights[0]) }
+    // Unwritten slots must read as zero, same guarantee fixedArrayInitSmoke
+    // pins for LOCALS — a field's inline region is no different.
+    METHOD untouchedCell() RETURNS int32 { RETURN (.cells[1]) }
+}

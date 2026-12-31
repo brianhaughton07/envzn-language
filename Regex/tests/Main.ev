@@ -8,8 +8,7 @@ MODULE regextest
 
 // Regression tests for the Regex module: compile, match, replace and
 // captureGroup (the original surface), and find, matches, findAll, split,
-// groups and Unicode (DESIGN_QUEUE #126, docs/specifications-drafted/
-// regex-126-design.md §7).
+// groups and Unicode.
 CLASS Main IMPLEMENTS TaskStarter {
 
     METHOD start() RETURNS STATUS {
@@ -47,6 +46,17 @@ CLASS Main IMPLEMENTS TaskStarter {
         r->expectString("$$ is a literal $", digits->replace("a1", "$$"), "a$")
         r->expectString("an unknown group inserts nothing", digits->replace("a1", "[$9]"), "a[]")
         r->expectString("a trailing $ is literal", digits->replace("a1", "$"), "a$")
+        // #653: an unnamed group's stored name is "", but no group is named ""
+        Regex::Regex oneGroup := CREATE("(a)", "")
+        r->expectString("${} inserts nothing", oneGroup->replace("a", "[${}]"), "[]")
+        IF oneGroup->find("a") THEN {
+            Regex::Match om := $=
+            String emptyName = ""
+            boolean emptyRefused = TRUE
+            IF om->group(emptyName) THEN { emptyRefused = FALSE }
+            r->expectBool("group(\"\") is refused", emptyRefused, TRUE)
+        }
+        ELSE { r->fail("find (a)", "expected a match") }
         r->expectString("no match leaves the input", digits->replace("abc", "X"), "abc")
 
         r->beginSection("captureGroup")

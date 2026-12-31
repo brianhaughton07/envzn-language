@@ -1,0 +1,139 @@
+// diagnostics / surface / src/I_P_auto_codecs.ev — Section I.P, AUTO codecs (serde plan
+// Phase 11): the compiler writes `serialize` / `reconstruct` in the design §4.4 shape.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIP {
+    INIT() { }
+
+    // A document built from AutoAddress events, by hand, for the read-side rules.
+    METHOD address(boolean withZip, boolean extra, boolean zipAsText) RETURNS DataValue {
+        DataValueBuilder b := CREATE DataValueBuilder()
+        $? = b->beginObject()
+        $? = b->putKey("city")
+        $? = b->putString("Oslo")
+        IF extra THEN {
+            $? = b->putKey("extra")
+            $? = b->beginArray()
+            $? = b->putInt64(1)
+            $? = b->beginObject()
+            $? = b->endObject()
+            $? = b->endArray()
+        }
+        IF withZip THEN {
+            $? = b->putKey("zip")
+            IF zipAsText THEN { $? = b->putString("nine") } ELSE { $? = b->putInt64(9) }
+        }
+        $? = b->endObject()
+        DataValue d := CREATE DataValue()
+        IF b->takeResult() THEN { d := $= }
+        RETURN (d)
+    }
+
+    METHOD readAddress(REFERENCE DataValue d, ParseMode mode) RETURNS STATUS {
+        DataValueReader src := CREATE DataValueReader(d)
+        AutoAddress a := CREATE AutoAddress()
+        RETURN (a->reconstruct(src, mode))
+    }
+
+    // COVERS: I.P
+    METHOD surf_I_P_autoCodecs(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.P AUTO serialize writes one line per field, in the §4.4 shape")
+        AutoPerson p := CREATE AutoPerson()
+        r->expectStatusSuccess("sample", p->sample())
+        AutoEvents ev := CREATE AutoEvents()
+        r->expectStatusSuccess("AUTO serialize", p->serialize(ev))
+        r->expectString("the event stream", ev->result(),
+            "{ k:name s:Ada k:age i:36 k:small i:-5 k:level u:7 k:ratio f:1.5 k:member b:true k:home { k:city s:Leeds k:zip i:12 } k:tags [ i:7 i:9000000000 ] k:labels [ s:x ] k:tone { k:name s:COOL k:value i:40 } k:avatar s:aGk= k:born s:1990-04-12T08:30:15.250 }")
+
+        r->beginSection("I.P AUTO reconstruct reads it back, RESTORE last")
+        DataValueBuilder b := CREATE DataValueBuilder()
+        r->expectStatusSuccess("serialize into a document", p->serialize(b))
+        DataValue d := CREATE DataValue()
+        IF b->takeResult() THEN { d := $= } ELSE { r->fail("document", $!) }
+        DataValueReader src := CREATE DataValueReader(d)
+        AutoPerson q := CREATE AutoPerson()
+        r->expectStatusSuccess("AUTO reconstruct, STRICT", q->reconstruct(src, ParseMode.STRICT))
+        r->expectString("name", q.name, "Ada")
+        r->expectInt("age", q.age, 36)
+        r->expectInt("small", q.small INTO int64, -5)
+        r->expectInt("level", q.level INTO int64, 7)
+        r->expectFloat("ratio", q.ratio, 1.5, 0.0)
+        r->expectBool("member", q.member, TRUE)
+        r->expectString("home.city", q.home.city, "Leeds")
+        r->expectInt("home.zip", q.home.zip, 12)
+        r->expectInt("tags", q.tags->size(), 2)
+        r->expectInt("labels", q.labels->size(), 1)
+        r->expectBool("tone", q.tone == AutoTone.COOL, TRUE)
+        r->expectBool("avatar", q.avatar->equals(p.avatar), TRUE)
+        r->expectBool("born", q.born->equals(p.born), TRUE)
+        r->expectString("DERIVED display rebuilt by RESTORE", q.display, "Ada (36)")
+
+        r->beginSection("I.P AUTO reconstruct applies the Fields rules")
+        DataValue full := address(TRUE, FALSE, FALSE)
+        r->expectStatusSuccess("a complete document, STRICT", readAddress(full, ParseMode.STRICT))
+        DataValue missing := address(FALSE, FALSE, FALSE)
+        r->expectStatusFailure("a missing key, STRICT", readAddress(missing, ParseMode.STRICT))
+        r->expectStatusSuccess("a missing key, LENIENT", readAddress(missing, ParseMode.LENIENT))
+        DataValue unknown := address(TRUE, TRUE, FALSE)
+        r->expectStatusFailure("an unknown key, STRICT", readAddress(unknown, ParseMode.STRICT))
+        r->expectStatusSuccess("an unknown key, LENIENT, skipped", readAddress(unknown, ParseMode.LENIENT))
+        DataValue wrong := address(TRUE, FALSE, TRUE)
+        r->expectStatusFailure("a value of the wrong shape", readAddress(wrong, ParseMode.LENIENT))
+    }
+
+    // I.P — a string node whose bytes are ASCII but include a control byte
+    // reads through asString as ByteBuffer INTO String reads it: a control
+    // byte is not text, so both refuse it.
+    METHOD surf_I_P_asciiControlByteChecked(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.P asString checks an ASCII control byte")
+        binary[] raw := [0x61, 0x01, 0x62]
+        ByteBuffer bb := CREATE ByteBuffer(raw)
+        boolean converted = FALSE
+        IF (bb INTO String) THEN { converted = TRUE }
+        r->expectBool("ByteBuffer INTO String refuses 0x01", converted, FALSE)
+        DataValueBuilder b := CREATE DataValueBuilder()
+        $? := b->putStringBytes(raw, 0, raw.length)
+        IF b->takeResult() THEN {
+            DataValue doc := $=
+            boolean read = FALSE
+            IF doc->asString(doc->root()) THEN { read = TRUE }
+            r->expectBool("asString refuses 0x01 the same way", read, FALSE)
+        }
+        ELSE { r->fail("asString refuses 0x01 the same way", "the builder produced nothing") }
+        binary[] plain := [0x61, 0x62]
+        DataValueBuilder pb := CREATE DataValueBuilder()
+        $? := pb->putStringBytes(plain, 0, plain.length)
+        IF pb->takeResult() THEN {
+            DataValue doc := $=
+            IF doc->asString(doc->root()) THEN {
+                String got := $=
+                r->expectString("while printable ASCII reads", got, "ab")
+            }
+            ELSE { r->fail("while printable ASCII reads", $ERR_MESSAGE) }
+        }
+        ELSE { r->fail("while printable ASCII reads", "the builder produced nothing") }
+    }
+
+    // I.P — DataValueBuilder closes only the container kind that is open, and
+    // refuses to close an object whose last key has no value.
+    METHOD surf_I_P_builderContainerKinds(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.P DataValueBuilder: each end matches its begin")
+        DataValueBuilder obj := CREATE DataValueBuilder()
+        $? := obj->beginObject()
+        r->expectStatusFailure("endArray with an object open fails", obj->endArray())
+        DataValueBuilder arr := CREATE DataValueBuilder()
+        $? := arr->beginArray()
+        r->expectStatusFailure("endObject with an array open fails", arr->endObject())
+        DataValueBuilder dangling := CREATE DataValueBuilder()
+        $? := dangling->beginObject()
+        $? := dangling->putKey("k")
+        r->expectStatusFailure("endObject after a key with no value fails", dangling->endObject())
+        $? := dangling->putInt64(1)
+        r->expectStatusSuccess("and succeeds once the key has its value", dangling->endObject())
+    }
+}

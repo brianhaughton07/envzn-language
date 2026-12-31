@@ -1,0 +1,294 @@
+// diagnostics / surface / src/I_L_concurrency.ev — Section I.L, concurrency: every case joins its tasks and asserts on what they returned.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIL {
+    INIT() { }
+
+    /*
+     concurrentScopeSmoke — V1 Part H.2.8 baseline smoke for CONCURRENT
+     structured-scope semantics.
+    
+     Asserts:
+       1. CONCURRENT { … } compiles and runs.
+       2. Two PARALLEL { … } blocks inside the scope run on separate OS
+          threads (asserted indirectly by sleep-ordered output).
+       3. The scope's task-scope guard joins every spawned
+          task before the block unwinds — the trailing "concurrent_scope
+          ok" prints AFTER both task lines, every run.
+       4. `currentTask` is reachable inside each PARALLEL body — the
+          `currentTask->sleep(ms)` calls compile and execute on the
+          spawned task's OS thread.
+    */
+    //
+    // Ported from smokes/concurrentScopeSmoke.
+    METHOD surf_I_L_concurrentScopeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("concurrentScopeSmoke")
+        // The smoke showed the join by the order its lines printed. A case asserts
+        // only on what the tasks left behind once joined, never on timing or
+        // interleaving (design §5): each task counts itself in, and the scope
+        // must have joined both before the count is read.
+        Mutex[int32] finished := CREATE Mutex[int32](0)
+        CONCURRENT {
+            PARALLEL {
+                currentTask->sleep(50)
+                SYNCHRONIZED finished {
+                    finished.data := finished.data + 1
+                }
+            }
+            PARALLEL {
+                currentTask->sleep(10)
+                SYNCHRONIZED finished {
+                    finished.data := finished.data + 1
+                }
+            }
+        }
+        int32 joined = 0
+        SYNCHRONIZED finished {
+            joined = finished.data
+        }
+        r->expectInt("both tasks joined before the scope ended", joined, 2)
+    }
+
+    /*
+     concurrentPanicSmoke — Step 4: PANIC propagation OUT of a CONCURRENT scope.
+    
+     Closes the previously-swallowed-task hole. Asserts:
+       1. A PANIC raised inside a PARALLEL body is captured, every sibling is
+          joined, and the exception is re-raised on the joining thread so it
+          propagates OUT of the CONCURRENT scope to an enclosing RECOVER
+          (before this fix the throw was caught by the task's `catch (...)`
+          and downgraded to a dropped boolean flag).
+       2. The propagated error keeps its concrete type (RECOVER (MathError e)
+          matches) and its `message` survives the exception_ptr round-trip.
+       3. A clean CONCURRENT scope (no panic) still runs to completion without
+          a spurious throw.
+    
+     Authored against the shared evTest module (working rule 6).
+     Expected output: `concurrentPanicSmoke ok`
+    */
+    //
+    // Ported from smokes/concurrentPanicSmoke.
+    METHOD surf_I_L_concurrentPanicSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── a PANIC inside a PARALLEL propagates out of the CONCURRENT scope ──
+        r->beginSection("concurrentPanicSmoke: PANIC out of CONCURRENT scope")
+        boolean caught = FALSE
+        boolean msgPresent = FALSE
+        TRY {
+            CONCURRENT {
+                PARALLEL {
+                    PANIC MathError("task boom")
+                }
+            }
+        }
+        RECOVER (MathError e) {
+            caught = TRUE
+            String m := ("$1")->format(e->message())
+            msgPresent = m->length() > 0
+        }
+        r->expectBool("task PANIC caught outside CONCURRENT", caught, TRUE)
+        r->expectBool("propagated error message present", msgPresent, TRUE)
+
+        // ── a clean CONCURRENT scope does not throw and runs to completion ──
+        r->beginSection("concurrentPanicSmoke: clean CONCURRENT scope")
+        boolean cleanThrew = FALSE
+        int32 afterScope = 0
+        TRY {
+            CONCURRENT {
+                PARALLEL {
+                    currentTask->sleep(5)
+                }
+            }
+            afterScope = 1
+        }
+        RECOVER (MathError e) {
+            cleanThrew = TRUE
+        }
+        r->expectBool("clean scope did not throw", cleanThrew, FALSE)
+        r->expectInt("clean scope ran to completion", afterScope, 1)
+    }
+
+    /*
+     concurrentContractSmoke — V1 Part H structured-scope contract.
+    
+     Pins the LIVE V1 guarantees of a `CONCURRENT { … }` scope:
+    
+       (b) No leaked tasks / join-before-unwind. Four PARALLEL tasks sleep
+           different amounts and each increments a shared Mutex counter once.
+           The count == 4 after the scope can only hold if the scope's guard
+           joined every task — including the slowest. (Stronger than
+           concurrentScopeSmoke's 2-task sleep-ordering check.)
+    
+       (a) Backpressure. A bounded BLOCK Channel[int32] producer/consumer
+           round-trips three values; the consumer sums them through a Mutex.
+    
+     And it pins the join-then-propagate behavior of a failing task:
+    
+       A task that PANICs is captured by the scope guard; every sibling is
+       still joined first, and then the exception is re-raised on the joining
+       thread so it propagates OUT of the CONCURRENT scope (landed 2026-07-01,
+       Error-Handling drive Step 4 — before this the failure was swallowed).
+       Two tasks increment and one PANICs: the two survivors both finish
+       (join-before-rethrow, so the count is 2) AND an enclosing RECOVER
+       catches the propagated MathError.
+    
+     STILL DEFERRED TO V2 (NOT asserted here): sibling cancellation — a first
+     failure cancelling the siblings early rather than letting them run to
+     completion. The cooperative-cancellation substrate (Task.cancel()) is
+     unwired; error propagation does not depend on it.
+    
+     Expected output: `concurrentContractSmoke ok`
+    */
+    //
+    // Ported from smokes/concurrentContractSmoke.
+    METHOD surf_I_L_concurrentContractSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("concurrentContractSmoke")
+
+        // ── (b) no-leak / join-before-unwind ──────────────────────────
+        Mutex[int32] joinCounter := CREATE Mutex[int32](0)
+        CONCURRENT {
+            PARALLEL {
+                currentTask->sleep(40)
+                SYNCHRONIZED joinCounter {
+                    joinCounter.data := joinCounter.data + 1
+                }
+            }
+            PARALLEL {
+                currentTask->sleep(10)
+                SYNCHRONIZED joinCounter {
+                    joinCounter.data := joinCounter.data + 1
+                }
+            }
+            PARALLEL {
+                currentTask->sleep(30)
+                SYNCHRONIZED joinCounter {
+                    joinCounter.data := joinCounter.data + 1
+                }
+            }
+            PARALLEL {
+                currentTask->sleep(20)
+                SYNCHRONIZED joinCounter {
+                    joinCounter.data := joinCounter.data + 1
+                }
+            }
+        }
+        int32 joined = 0
+        SYNCHRONIZED joinCounter {
+            joined = joinCounter.data
+        }
+        r->expectBool("joined != 4", joined != 4, FALSE)
+
+        // ── (a) backpressure: bounded BLOCK channel round-trip ─────────
+        Mutex[int32] sumBox := CREATE Mutex[int32](0)
+        Channel[int32] ch := CREATE Channel[int32](2, BackpressurePolicy.BLOCK)
+        CONCURRENT {
+            PARALLEL {
+                int32 i = 1
+                WHILE i <= 3 DO {
+                    ch->send(i)
+                    i = i + 1
+                }
+                ch->close()
+            }
+            PARALLEL {
+                WHILE ch->receive() DO {
+                    int32 v = $=
+                    SYNCHRONIZED sumBox {
+                        sumBox.data := sumBox.data + v
+                    }
+                }
+            }
+        }
+        int32 chSum = 0
+        SYNCHRONIZED sumBox {
+            chSum = sumBox.data
+        }
+        r->expectBool("chSum != 6", chSum != 6, FALSE)
+
+        // ── join-then-propagate: a task PANIC surfaces OUT of the scope,
+        //    but every sibling still joins first (join-before-rethrow) ───
+        Mutex[int32] survivorCounter := CREATE Mutex[int32](0)
+        boolean propagated = FALSE
+        TRY {
+            CONCURRENT {
+                PARALLEL {
+                    SYNCHRONIZED survivorCounter {
+                        survivorCounter.data := survivorCounter.data + 1
+                    }
+                }
+                PARALLEL {
+                    PANIC MathError("contract smoke: deliberate task failure")
+                }
+                PARALLEL {
+                    SYNCHRONIZED survivorCounter {
+                        survivorCounter.data := survivorCounter.data + 1
+                    }
+                }
+            }
+        }
+        RECOVER (MathError e) {
+            propagated = TRUE
+        }
+        int32 survived = 0
+        SYNCHRONIZED survivorCounter {
+            survived = survivorCounter.data
+        }
+        r->expectBool("propagated", propagated, TRUE)
+        r->expectBool("survived != 2", survived != 2, FALSE)
+
+        // ── Task surface via currentTask (name / isCancelled / sleep) ──
+        // currentTask resolves inside a running task; signal success out
+        // through a Mutex since a PARALLEL body can't write a local.
+        Mutex[int32] taskOk := CREATE Mutex[int32](0)
+        CONCURRENT {
+            PARALLEL {
+                boolean tok = TRUE
+                IF currentTask->isCancelled() THEN { tok = FALSE }   // not cancelled
+                // TODO(Bug #180): currentTask->name() is uncallable from a
+                // consumer — the RETURNS String result emits as String*, so it
+                // can neither bind to an owning String nor chain `->`. Restore
+                // a name() check when #180 is fixed.
+                currentTask->sleep(1)
+                IF tok THEN {
+                    SYNCHRONIZED taskOk {
+                        taskOk.data := 1
+                    }
+                }
+            }
+        }
+        int32 tflag = 0
+        SYNCHRONIZED taskOk {
+            tflag = taskOk.data
+        }
+        r->expectBool("tflag != 1", tflag != 1, FALSE)
+    }
+
+    // I.L.iii — a send to a closed Channel fails.
+    METHOD surf_I_L_iii_sendToClosedChannel(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.L.iii send to a closed Channel fails")
+        Channel[int32] ch := CREATE Channel[int32](4, BackpressurePolicy.BLOCK)
+        r->expectStatusSuccess("a send to an open channel succeeds", ch->send(1))
+        ch->close()
+        r->expectStatusFailure("a send after close fails", ch->send(2))
+    }
+
+    // I.L.vi — WorkerPool.awaitIdle returns once every submitted job has run.
+    METHOD surf_I_L_vi_awaitIdleAfterJobs(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.L.vi WorkerPool.awaitIdle waits for every job")
+        JobCounter counter := CREATE JobCounter()
+        WorkerPool pool := CREATE WorkerPool(3, 16, BackpressurePolicy.BLOCK)
+        int32 jobs = 12
+        FOR (int32 i = 0; i < jobs; i++) {
+            IF pool->submit(CREATE CountJob(counter)) IS FAILURE THEN {
+                r->fail("every job is accepted", "submit failed")
+            }
+        }
+        pool->awaitIdle()
+        r->expectInt("after awaitIdle every job has counted", counter->value(), jobs)
+        pool->shutdown()
+    }
+}

@@ -1,0 +1,51 @@
+// DiscardTest.ev — exercises the `$?` return-discard marker end-to-end.
+//
+//   $? := call()          single-return discard (new): the call runs, its
+//                         one return (STATUS or a value) is dropped.
+//   n, $? := call()       multi-return discard slot: keep `n`, drop the rest.
+//
+// Each case asserts the discarded call's SIDE EFFECT still happened, and that
+// the kept slot of a multi-return survives.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS DiscardTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("discard")
+        testSingleStatusDiscard(r)
+        testSingleValueDiscard(r)
+        testMultiReturnDiscard(r)
+    }
+
+    // `$? := c->bump()` — discards the returned STATUS; the increment still runs.
+    METHOD testSingleStatusDiscard(MUTABLE REFERENCE evTest::TestRunner r) {
+        Counter c := CREATE Counter()
+        $? := c->bump()
+        $? := c->bump()
+        $? := c->bump()
+        r->expectInt("single-return $? discards STATUS, side effect runs", c->get(), 3)
+    }
+
+    // `$? := c->bumpValue()` — discards the returned int; the increment runs.
+    METHOD testSingleValueDiscard(MUTABLE REFERENCE evTest::TestRunner r) {
+        Counter c := CREATE Counter()
+        $? := c->bumpValue()
+        $? := c->bumpValue()
+        r->expectInt("single-return $? discards int, side effect runs", c->get(), 2)
+    }
+
+    // `n, $? := c->snapshot()` — keep slot 0 (`n`), discard the second slot.
+    METHOD testMultiReturnDiscard(MUTABLE REFERENCE evTest::TestRunner r) {
+        Counter c := CREATE Counter()
+        $? := c->bump()
+        int32 n, $? := c->snapshot()
+        r->expectInt("multi-return $? keeps slot 0", n, 1)
+        r->expectInt("multi-return call side effect intact", c->get(), 1)
+    }
+}

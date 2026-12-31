@@ -74,7 +74,8 @@ check "and its tarball is byte-equal" "$(cmp -s "$scratch/first.tar.gz" "$dist/$
 echo "# refusals"
 out="$("$epm" package "$ENVZN_ROOT/Regex" 2>&1)"; code=$?
 check "a library: exit 1" "$code" "1"
-check "a library: says it publishes as source" "$(printf '%s' "$out" | grep -c "is a library; a library publishes as source")" "1"
+check "a library: reports EPM0701" "$(printf '%s' "$out" | grep -c "^error \[EPM0701\] package:library")" "1"
+check "a library: names it" "$(printf '%s' "$out" | grep -c "^  'Regex' is a shared_library$")" "1"
 ln -s README.md "$scratch/hello/NOTES.md"
 python3 -I -c '
 import json, sys
@@ -82,9 +83,10 @@ p = sys.argv[1]; m = json.load(open(p)); m["package"]["include"].append("NOTES.m
 open(p, "w").write(json.dumps(m, indent=2) + "\n")' "$scratch/hello/hello.json"
 out="$( cd "$scratch/hello" && "$epm" package 2>&1 )"; code=$?
 check "a symlink in include: exit 1" "$code" "1"
-check "a symlink in include: names it" "$(printf '%s' "$out" | grep -c "package.include is a symlink: 'NOTES.md'")" "1"
+check "a symlink in include: reports EPM0210" "$(printf '%s' "$out" | grep -c "^error \[EPM0210\]")" "1"
+check "a symlink in include: names it" "$(printf '%s' "$out" | grep -c "^  'NOTES.md'$")" "1"
 out="$( cd "$scratch/hello" && "$epm" package --format oci 2>&1 )"; code=$?
-check "--format oci: exit 1, not yet" "$code:$(printf '%s' "$out" | grep -c 'oci is not built yet')" "1:1"
+check "--format oci: exit 2, not yet" "$code:$(printf '%s' "$out" | grep -c "^  'oci' — only tarball is built today$")" "2:1"
 
 if [ "$failures" -ne 0 ]; then echo "package: $failures check(s) FAILED"; exit 1; fi
 echo "package: all checks passed"

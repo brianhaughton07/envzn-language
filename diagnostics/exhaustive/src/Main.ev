@@ -1,0 +1,85 @@
+// diagnostics / exhaustive / src/Main.ev — Level 4, the EXHAUSTIVE tier.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Answers: do the documented rules still hold AT THEIR EDGES, on this machine?
+// Level 3 states each rule once, at an ordinary value. This level presses the
+// same rules at the boundary values of each width — the minimum signed integer,
+// the surrogate gap, the exponent that overflows, the float that needs every
+// digit — where a conversion or a format is most likely to go wrong.
+//
+// The three authoring rules of level 1 hold here too, and run_diagnostics.sh
+// lints them before it builds: no reading emitted C++, assert only observable
+// behaviour, never assert on diagnostic text.
+//
+// THE DRIVER. A case is a method named exh_<clause>_<name> on the clause class
+// of its file (I_F_format.ev holds ExhIFFormat). Envzn cannot list a class's
+// methods, so every case is called here by name, exactly once, and
+// run_diagnostics.sh fails the run when one is not — or when its clause is not
+// a heading of the constitution.
+//
+// THE FILTER. `exhaustive <clause>` (run_diagnostics.sh --level 4 --clause I.D)
+// runs only the clause classes inside that clause, or containing it. A filter
+// finer than a clause class runs the whole class.
+//
+// DEPENDENCIES: evTest. Nothing else.
+
+MODULE exhaustive
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF DiagnosticsOptions {
+    // TRUE when `outer` is `inner` or a clause that contains it, at a dot:
+    // I.D contains I.D.iv; I.D.i does not.
+    METHOD contains(REFERENCE String outer, REFERENCE String inner) RETURNS boolean {
+        IF inner->equals(outer) THEN { RETURN (TRUE) }
+        String withDot := ("$1.")->format(outer)
+        RETURN (inner->startsWith(withDot))
+    }
+
+    // Does this run include the clause class for `clause`?
+    METHOD runs(REFERENCE DiagnosticsOptions options, REFERENCE String clause) RETURNS boolean {
+        IF options.clause->isEmpty() THEN { RETURN (TRUE) }
+        IF contains(options.clause, clause) THEN { RETURN (TRUE) }
+        RETURN (contains(clause, options.clause))
+    }
+
+    METHOD start(REFERENCE DiagnosticsOptions options) RETURNS STATUS {
+        printline("diagnostics: level 4 (exhaustive)")
+        evTest::TestRunner r := CREATE()
+
+        IF runs(options, "I.D.i") THEN {
+            ExhIDBoundaries bounds := CREATE ExhIDBoundaries()
+            bounds->exh_I_D_i_minimumMagnitudes(r)
+            bounds->exh_I_D_i_negateMinimumDuration(r)
+            ExhIDConversions convs := CREATE ExhIDConversions()
+            convs->exh_I_D_i_decimalNearInt128Edge(r)
+        }
+
+        IF runs(options, "I.D.viii") THEN {
+            ExhIDConversions convs := CREATE ExhIDConversions()
+            convs->exh_I_D_viii_floatAsChar32Surrogates(r)
+            convs->exh_I_D_viii_decimalExponentOverflow(r)
+            convs->exh_I_D_viii_floatTextHugeExponent(r)
+            convs->exh_I_D_viii_floatShortestRoundTrip(r)
+            convs->exh_I_D_viii_decimalToFloatRounding(r)
+        }
+
+        IF runs(options, "I.F.vi") THEN {
+            ExhIFFormat format := CREATE ExhIFFormat()
+            format->exh_I_F_vi_intMinFormats(r)
+        }
+
+        IF runs(options, "I.J.iii") THEN {
+            ExhIDBoundaries bounds := CREATE ExhIDBoundaries()
+            bounds->exh_I_J_iii_arraySkipNearMax(r)
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("diagnostics level 4 failed"))
+        }
+        printline("exhaustive ok")
+        RETURN (SUCCESS)
+    }
+}

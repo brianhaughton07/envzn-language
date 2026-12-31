@@ -1,0 +1,8 @@
+exit: 2
+error [EPM0103] cli:bad-module-name: not a valid module name
+  at the command line: epm new my-app
+  'my-app' — a module name starts with a letter and holds only letters, digits and _
+
+  Example:    epm new my-app
+  Corrected:  epm new my_app
+  See: epm/README.md §Creating a module

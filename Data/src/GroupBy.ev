@@ -17,21 +17,39 @@
 // Every aggregate is ONE PASS over the rows into per-group accumulators, so a
 // frame of n rows and k groups costs O(n), not O(n·k).
 //
-// NULL POLICY (§7.5's two-state model, carried into aggregation):
+// NULL POLICY (the frame's two-state null model, carried into aggregation):
 //   COUNT (spec)  counts PRESENT cells only          — an all-null group is 0
 //   SUM           skips nulls; the empty sum is 0    — the additive identity
 //   MEAN/MIN/MAX  skip nulls; over no present cell the result is NULL
+//
+// NaN IS A VALUE, NOT A NULL (a FLOAT column only). SUM and MEAN follow IEEE:
+// one NaN cell makes the group's result NaN. MIN and MAX need an order, and NaN
+// has none, so they skip it like a null; a group whose present cells are all
+// NaN gives NaN.
 //   count()       counts ROWS, nulls included        — the group's size
 MODULE Data
 
+/// A frame's rows split into groups by key, and the aggregates that turn each
+/// group into one row. A view: it borrows the frame's columns.
 CLASS GroupBy {
+    // The frame's columns, borrowed.
     PRIVATE REFERENCE IColumn[] cols
+    // The names of the key columns, in grouping order.
     PRIVATE String[] keyNames
+    // The group each row fell into.
     PRIVATE int64[] groupOf         // row → group id
+    // The first row of each group.
     PRIVATE int64[] firstRow        // group id → its first row
+    // The number of groups.
     PRIVATE int64 groups
 
-    /// Adopt a computed grouping. `DataFrame.groupBy` is the only caller.
+    /// Adopts a computed grouping.
+    ///
+    /// `DataFrame.groupBy` is the only caller.
+    ///
+    /// Expects: columns outlives this view; groupIds has one entry per row, each
+    ///          in 0 ..< groupTotal; firsts has groupTotal entries.
+    /// Fails:   never.
     INIT(REFERENCE IColumn[] columns, REFERENCE String[] keys, REFERENCE int64[] groupIds, REFERENCE int64[] firsts, int64 groupTotal) {
         .cols =@ columns
         .keyNames = keys
@@ -41,14 +59,21 @@ CLASS GroupBy {
     }
 
     /// How many distinct key combinations the frame held.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD groupCount() RETURNS int64 {
         RETURN (.groups)
     }
 
     // ── result assembly ──────────────────────────────────────────────────
 
-    /// The key columns, one row per group, gathered from each group's first row
-    /// so every key keeps its own kind.
+    /// The key columns, one row per group, gathered from each group's first row.
+    ///
+    /// Every key keeps its own kind.
+    ///
+    /// Cost:    O(keys * (c + k)), c the column count and k the group count.
+    /// Fails:   PANIC DataError when a key names no column.
     PRIVATE METHOD keyColumns() RETURNS IColumn[] {
         IColumn[] out := CREATE(.keyNames.length)
         int64 i = 0
@@ -62,7 +87,10 @@ CLASS GroupBy {
         RETURN (out)
     }
 
-    /// The index of the column named `name`; a `DataError` when there is none.
+    /// The index of the column named `name`.
+    ///
+    /// Cost:    O(c), c the column count.
+    /// Fails:   PANIC DataError when no column is named name.
     PRIVATE METHOD find(REFERENCE String name) RETURNS int64 {
         int64 j = 0
         WHILE j < .cols.length DO {
@@ -78,8 +106,13 @@ CLASS GroupBy {
 
     // ── the aggregates ───────────────────────────────────────────────────
 
-    /// Key columns plus `count` — the number of ROWS in each group (a null cell
-    /// is still a row). For present-cell counts, use `Agg.COUNT` on a column.
+    /// Key columns plus `count`, the number of ROWS in each group.
+    ///
+    /// A null cell is still a row. For present-cell counts, use `Agg.COUNT` on a
+    /// column.
+    ///
+    /// Cost:    O(n + k), n rows and k groups, plus gathering the key columns.
+    /// Fails:   PANIC DataError when a key names no column.
     METHOD count() RETURNS DataFrame {
         int64[] sizes := CREATE(.groups)
         int64 g = 0
@@ -108,27 +141,58 @@ CLASS GroupBy {
     }
 
     /// Key columns plus the per-group sum of `col`, named after it.
+    ///
+    /// A group with no present cell sums to 0. An INTEGER column sums in int64.
+    ///
+    /// Cost:    O(n + k), n rows and k groups, plus gathering the key columns.
+    /// Fails:   PANIC DataError when no column is named col, or col is not a
+    ///          NumberColumn; PANIC MathError when an INTEGER group's sum overflows
+    ///          int64.
     METHOD sum(REFERENCE String col) RETURNS DataFrame {
         RETURN (oneAgg(col, Agg.SUM, col->clone()))
     }
 
     /// Key columns plus the per-group mean of `col` (always FLOAT), named after it.
+    ///
+    /// A group with no present cell is null.
+    ///
+    /// Cost:    O(n + k), n rows and k groups, plus gathering the key columns.
+    /// Fails:   PANIC DataError when no column is named col, or col is not a
+    ///          NumberColumn.
     METHOD mean(REFERENCE String col) RETURNS DataFrame {
         RETURN (oneAgg(col, Agg.MEAN, col->clone()))
     }
 
     /// Key columns plus the per-group minimum of `col`, named after it.
+    ///
+    /// A group with no present cell is null. NaN cells are skipped; a group whose
+    /// present cells are all NaN is NaN.
+    ///
+    /// Cost:    O(n + k), n rows and k groups, plus gathering the key columns.
+    /// Fails:   PANIC DataError when no column is named col, or col is not a
+    ///          NumberColumn.
     METHOD minimum(REFERENCE String col) RETURNS DataFrame {
         RETURN (oneAgg(col, Agg.MIN, col->clone()))
     }
 
     /// Key columns plus the per-group maximum of `col`, named after it.
+    ///
+    /// A group with no present cell is null. NaN cells are skipped; a group whose
+    /// present cells are all NaN is NaN.
+    ///
+    /// Cost:    O(n + k), n rows and k groups, plus gathering the key columns.
+    /// Fails:   PANIC DataError when no column is named col, or col is not a
+    ///          NumberColumn.
     METHOD maximum(REFERENCE String col) RETURNS DataFrame {
         RETURN (oneAgg(col, Agg.MAX, col->clone()))
     }
 
     /// EVERY column of the source frame, one row per group: the first row of each.
-    /// This is the correct row-key dedup (`DESIGN.md` §9) — every kind survives.
+    ///
+    /// This is the correct row-key dedup — every kind survives.
+    ///
+    /// Cost:    O(c * k), c the column count and k the group count.
+    /// Fails:   never.
     METHOD first() RETURNS DataFrame {
         IColumn[] out := CREATE(.cols.length)
         int64 i = 0
@@ -141,10 +205,14 @@ CLASS GroupBy {
         RETURN (f)
     }
 
-    /// EVERY column of the source frame, one row per group: the LAST row of each,
-    /// whole. Sort first to say which row is last (`sortBy(…)->groupBy(…)->last()`
-    /// is pandas' `sort_values(…).groupby(…).last()`), except that a null cell
-    /// stays null rather than being filled from an earlier row.
+    /// EVERY column of the source frame, one row per group: the LAST row of each, whole.
+    ///
+    /// Sort first to say which row is last (`sortBy(…)->groupBy(…)->last()` is
+    /// pandas' `sort_values(…).groupby(…).last()`), except that a null cell stays
+    /// null rather than being filled from an earlier row.
+    ///
+    /// Cost:    O(n + c * k), n rows, c columns and k groups.
+    /// Fails:   never.
     METHOD last() RETURNS DataFrame {
         int64[] lasts := lastRows()
         IColumn[] out := CREATE(.cols.length)
@@ -159,6 +227,9 @@ CLASS GroupBy {
     }
 
     /// Group id → its last row: one pass, the last write for each group wins.
+    ///
+    /// Cost:    O(n + k), n rows and k groups.
+    /// Fails:   never.
     PRIVATE METHOD lastRows() RETURNS int64[] {
         int64[] lasts := CREATE(.groups)
         int64 g = 0
@@ -175,7 +246,12 @@ CLASS GroupBy {
         RETURN (lasts)
     }
 
-    /// Key columns plus one column per spec, in spec order.
+    /// Key columns plus one column per spec, in spec order, each named by its spec's `as`.
+    ///
+    /// Cost:    O(s * (c + n + k)), s = specs.length, c columns, n rows, k groups.
+    /// Fails:   PANIC DataError when a spec names no column, or asks SUM, MEAN, MIN
+    ///          or MAX of a column that is not a NumberColumn; PANIC MathError when
+    ///          an INTEGER group's SUM overflows int64.
     METHOD agg(REFERENCE AggSpec[] specs) RETURNS DataFrame {
         IColumn[] out := keyColumns()
         int64 i = 0
@@ -192,7 +268,11 @@ CLASS GroupBy {
         RETURN (f)
     }
 
-    /// `agg` with a single spec.
+    /// `agg` with a single spec: key columns plus fn of col, named outName.
+    ///
+    /// Cost:    O(c + n + k), c columns, n rows, k groups.
+    /// Fails:   PANIC DataError when no column is named col, or fn is SUM, MEAN,
+    ///          MIN or MAX and col is not a NumberColumn.
     PRIVATE METHOD oneAgg(REFERENCE String col, Agg fn, REFERENCE String outName) RETURNS DataFrame {
         int64 idx = find(col->clone())
         REFERENCE IColumn c =@ .cols[idx]
@@ -202,10 +282,17 @@ CLASS GroupBy {
         RETURN (f)
     }
 
-    /// One aggregate column over `c`. `FIRST`/`LAST` gather (any kind); `COUNT` counts
-    /// present cells (any kind); every other function needs a `NumberColumn` and
-    /// is a `DataError` otherwise — exact decimal and temporal aggregation wait
-    /// for a consumer, because each needs its own accumulator, not a float64 one.
+    /// One aggregate column over `c`.
+    ///
+    /// `FIRST`/`LAST` gather (any kind); `COUNT` counts present cells (any kind);
+    /// every other function needs a `NumberColumn` and is a `DataError` otherwise —
+    /// exact decimal and temporal aggregation wait for a consumer, because each needs
+    /// its own accumulator, not a float64 one.
+    ///
+    /// Cost:    O(n + k), n rows and k groups.
+    /// Fails:   PANIC DataError when fn is SUM, MEAN, MIN or MAX and c is not a
+    ///          NumberColumn; PANIC MathError when an INTEGER group's SUM overflows
+    ///          int64.
     PRIVATE METHOD aggregateOne(REFERENCE IColumn c, Agg fn, REFERENCE String outName) RETURNS IColumn {
         IF fn == Agg.FIRST THEN {
             IColumn gathered := c->gatherRows(.firstRow)
@@ -251,6 +338,14 @@ CLASS GroupBy {
     }
 
     /// SUM / MIN / MAX over an INTEGER column, accumulating in int64.
+    ///
+    /// A group with no present cell sums to 0 and has a null MIN or MAX.
+    ///
+    /// Expects: fn is SUM, MIN or MAX; any other fn is treated as MAX.
+    /// Cost:    O(n + k), n rows and k groups.
+    /// Fails:   PANIC DataError when col is not a NumberColumn, or is a FLOAT one
+    ///          with a present cell; PANIC MathError when a group's SUM overflows
+    ///          int64.
     PRIVATE METHOD intAggOf(REFERENCE IColumn col, Agg fn, REFERENCE String outName) RETURNS IColumn {
         WHEN col IS NumberColumn {
             int64[] acc := CREATE(.groups)
@@ -305,14 +400,24 @@ CLASS GroupBy {
     }
 
     /// SUM / MIN / MAX over a FLOAT column, accumulating in float64.
+    ///
+    /// An INTEGER column widens. A group with no present cell sums to 0.0 and has a
+    /// null MIN or MAX. A NaN cell makes its group's SUM NaN; MIN and MAX skip it, and
+    /// are NaN only when every present cell of the group is NaN.
+    ///
+    /// Expects: fn is SUM, MIN or MAX; any other fn is treated as MAX.
+    /// Cost:    O(n + k), n rows and k groups.
+    /// Fails:   PANIC DataError when col is not a NumberColumn.
     PRIVATE METHOD floatAggOf(REFERENCE IColumn col, Agg fn, REFERENCE String outName) RETURNS IColumn {
         WHEN col IS NumberColumn {
             float64[] acc := CREATE(.groups)
             int64[] seen := CREATE(.groups)
+            boolean[] sawNaN := CREATE(.groups)
             int64 g = 0
             WHILE g < .groups DO {
                 acc[acc.length] = 0.0
                 seen[seen.length] = 0
+                sawNaN[sawNaN.length] = FALSE
                 g = g + 1
             }
             int64 n = .groupOf.length
@@ -321,30 +426,41 @@ CLASS GroupBy {
                 IF NOT col->isNull(i) THEN {
                     int64 gid = .groupOf[i]
                     float64 v = col->float64At(i)
-                    IF seen[gid] == 0 THEN {
-                        acc[gid] = v
-                    }
-                    ELSE IF fn == Agg.SUM THEN {
-                        acc[gid] = acc[gid] + v
-                    }
-                    ELSE IF fn == Agg.MIN THEN {
-                        IF v < acc[gid] THEN {
+                    IF (fn != Agg.SUM) AND Math.isNaN(v) THEN {
+                        // MIN/MAX skip NaN. It is held in acc only while the
+                        // group has no number, so the first number replaces it
+                        // and an all-NaN group ends as NaN.
+                        IF seen[gid] == 0 THEN {
                             acc[gid] = v
                         }
+                        sawNaN[gid] = TRUE
                     }
                     ELSE {
-                        IF v > acc[gid] THEN {
+                        IF seen[gid] == 0 THEN {
                             acc[gid] = v
                         }
+                        ELSE IF fn == Agg.SUM THEN {
+                            acc[gid] = acc[gid] + v
+                        }
+                        ELSE IF fn == Agg.MIN THEN {
+                            IF v < acc[gid] THEN {
+                                acc[gid] = v
+                            }
+                        }
+                        ELSE {
+                            IF v > acc[gid] THEN {
+                                acc[gid] = v
+                            }
+                        }
+                        seen[gid] = seen[gid] + 1
                     }
-                    seen[gid] = seen[gid] + 1
                 }
                 i = i + 1
             }
             boolean[] present := CREATE(.groups)
             int64 p = 0
             WHILE p < .groups DO {
-                boolean any = seen[p] > 0
+                boolean any = (seen[p] > 0) OR sawNaN[p]
                 IF fn == Agg.SUM THEN {
                     any = TRUE
                 }
@@ -359,6 +475,9 @@ CLASS GroupBy {
     }
 
     /// The per-group mean — always FLOAT, and NULL where no cell was present.
+    ///
+    /// Cost:    O(n + k), n rows and k groups.
+    /// Fails:   PANIC DataError when col is not a NumberColumn.
     PRIVATE METHOD meanOf(REFERENCE IColumn col, REFERENCE String outName) RETURNS IColumn {
         WHEN col IS NumberColumn {
             float64[] total := CREATE(.groups)
@@ -401,6 +520,10 @@ CLASS GroupBy {
         }
     }
 
+    /// The upper-case name of fn, for error messages.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   never.
     PRIVATE METHOD fnName(Agg fn) RETURNS String {
         MATCH fn {
             WHEN Agg::COUNT: {
@@ -430,6 +553,13 @@ CLASS GroupBy {
 
     // ── column builders (derived: no source text) ────────────────────────
 
+    /// A derived INTEGER column named name (no source text).
+    ///
+    /// Cell i is vals[i] when present[i], else null.
+    ///
+    /// Expects: vals.length == present.length.
+    /// Cost:    O(n), n = vals.length.
+    /// Fails:   ASSERT! aborts when the mask packed from present does not fit vals.
     PRIVATE METHOD intColumn(REFERENCE String name, REFERENCE int64[] vals, REFERENCE boolean[] present) RETURNS IColumn {
         mda::Column[int64] backing := CREATE mda::Column[int64](vals, packMask(present))
         mda::TextColumn none = EMPTY
@@ -437,6 +567,13 @@ CLASS GroupBy {
         RETURN (col)
     }
 
+    /// A derived FLOAT column named name (no source text).
+    ///
+    /// Cell i is vals[i] when present[i], else null.
+    ///
+    /// Expects: vals.length == present.length.
+    /// Cost:    O(n), n = vals.length.
+    /// Fails:   ASSERT! aborts when the mask packed from present does not fit vals.
     PRIVATE METHOD floatColumn(REFERENCE String name, REFERENCE float64[] vals, REFERENCE boolean[] present) RETURNS IColumn {
         mda::Column[float64] backing := CREATE mda::Column[float64](vals, packMask(present))
         mda::TextColumn none = EMPTY
@@ -445,6 +582,9 @@ CLASS GroupBy {
     }
 
     /// Bit-pack a per-row presence list into an Arrow validity mask (LSB first).
+    ///
+    /// Cost:    O(n), n = present.length.
+    /// Fails:   never.
     PRIVATE METHOD packMask(REFERENCE boolean[] present) RETURNS uint8[] {
         int64 kept = present.length
         uint8[] mask

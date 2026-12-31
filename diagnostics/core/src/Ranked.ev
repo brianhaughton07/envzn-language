@@ -1,0 +1,23 @@
+// diagnostics / core / src/Ranked.ev — ported from smokes_archived/nestedBaseArgSmoke/Ranked.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Ranked IMPLEMENTS Ranker {
+    PRIVATE int32 score
+
+    INIT(int32 s) {
+        .score = s
+    }
+
+    METHOD rank() RETURNS int32 {
+        RETURN (.score)
+    }
+
+    METHOD isLessThan(REFERENCE NestedBaseArgCrate[Tag[int32]] other) RETURNS boolean {
+        RETURN (.score < other->heft())
+    }
+}

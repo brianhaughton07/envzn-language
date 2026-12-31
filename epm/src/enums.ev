@@ -1,4 +1,4 @@
-// enums.ev
+// enums.ev — epm's enumerations: commands, package formats, emitters, build words, runtime kinds.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -9,7 +9,7 @@ MODULE epm
 /// epm's commands. Each case is a command word: the `epm` prefix dropped and the
 /// rest lower-cased (`epmBUILD` is `epm build`); the prefix keeps the cases clear
 /// of the language's keywords. The manifest's `entrypoint.commands` lists the same
-/// words, and the compiler holds the two to each other (program-entry design §3b).
+/// words, and the compiler holds the two to each other.
 ENUM EpmCommand {
     epmBUILD,
     epmPLAN,
@@ -28,19 +28,19 @@ ENUM EpmCommand {
     epmSELFTEST
 }
 
-/// What `epm package --format` makes (design §13). P1b builds `tarball`; `oci`
-/// is P5 (Linux only) and `source` P3, and both are refused until then.
+/// What `epm package --format` makes. Only `tarball` is built today; `oci`
+/// (planned for Linux only), `source` and `all` are refused.
 ENUM PackageFormat { tarball, oci, source, all }
 
-/// Which emitter renders the EvIR: the C++ backend (`compiler/cxx_emit/`) or the LLVM one. Spelled as evc spells it (`--emit=cxx|llvm`); design §19, §23.7 E2.
+/// Which emitter renders the EvIR, spelled as evc spells it (`--emit=cxx|llvm`).
 ENUM EmitTarget { cxx, llvm }
 
-/// What one `build`/`clean` word names (design §20.2), decided in this order:
+/// What one `build`/`clean` word names, decided in this order:
 /// a path (contains `/` or starts with `.`), `test`/`tests`, ambiguous (both a
 /// folder here and a `<word>-workspace.json` up the tree: refused, exit 2), a
 /// workspace, otherwise a module folder (or `.ev` file).
 ENUM WordKind { wordPATH, wordTEST, wordAMBIGUOUS, wordWORKSPACE, wordMODULE }
 
-/// What one library an image links is, to a package (RuntimeCheck, design §10.1):
+/// What one library an image links is, to a package (RuntimeCheck):
 /// in the package's lib/, part of the OS, or a declared Homebrew formula.
 ENUM RuntimeKind { runtimeSHIPPED, runtimeSYSTEM, runtimeDECLARED }

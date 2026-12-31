@@ -1,0 +1,35 @@
+// diagnostics / core / src (ported from smokes_archived/iterRefSmoke) / Vault.ev — Bug #33 REFERENCE-on-return-type regression.
+//
+// `reference()` returns a non-owning handle (`REFERENCE Payload`) into the
+// vault's owned field. The structural source for the RETURN is SELF's
+// owning field `.guarded` — Condition 1 (ownership-reachable from SELF).
+//
+// Reading through the referenced handle is the L-8 limitation closed by
+// this bug; for the MVP smoke we only construct + bind, mirroring
+// refSmoke's "construct + run, don't read through the handle" pattern.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Vault {
+    INTERNAL Payload guarded
+
+    INIT(int32 m) {
+        .guarded := CREATE Payload(m)
+    }
+
+    METHOD reference() RETURNS REFERENCE Payload {
+        RETURN (.guarded)
+    }
+
+    // Pipe-XOR variant: RETURNS (REFERENCE Payload | STATUS). The
+    // `handle` slot is bound (`=@`) from SELF's owning field `.guarded`
+    // — Condition 1 (ownership-reachable from SELF) — then returned.
+    METHOD referenceWithStatus() RETURNS (REFERENCE Payload handle | STATUS status) {
+        handle =@ .guarded
+        RETURN (handle)
+    }
+}

@@ -11,6 +11,7 @@ ALIAS Networking::WebSocketOptions
 ALIAS Networking::HttpRequest
 ALIAS Networking::HttpHeader
 ALIAS Networking::HttpMethod
+ALIAS Networking::HttpResponse
 
 // Unit tests for the server side of the opening handshake (RFC 6455 §4.2):
 // the accept key against RFC 6455's sample, and validate()'s answer for a
@@ -31,6 +32,13 @@ CLASS WebSocketHandshakeTest {
         testAnOriginNotAllowedIs403(r)
         testAnAllowedOriginIsAccepted(r)
         testPostIs400(r)
+        r->beginSection("WebSocket handshake: the client's request")
+        testAGoodClientRequestIsWritten(r)
+        testACrLfInTheClientPathIsRefused(r)
+        testACrLfInTheOriginIsRefused(r)
+        r->beginSection("WebSocket handshake: the server's answer")
+        testAMatchingAcceptIsTaken(r)
+        testAnEmptyAcceptIsRefused(r)
     }
 
     // ── helpers ──────────────────────────────────────────────────────────
@@ -76,8 +84,31 @@ CLASS WebSocketHandshakeTest {
     // ── the accept key ───────────────────────────────────────────────────
 
     METHOD testTheAcceptKeyMatchesRfc6455(MUTABLE REFERENCE evTest::TestRunner r) {
-        String accept := WebSocketHandshake.acceptKey(sampleKey())
+        String accept := "failed"
+        IF WebSocketHandshake.acceptKey(sampleKey()) THEN { accept := $RETURNED }
+        ELSE { accept := $ERR_MESSAGE }
         r->expectString("RFC 6455's sample key accepts as s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    }
+
+    // A 101 with Upgrade and Connection and the given Sec-WebSocket-Accept.
+    METHOD switching(REFERENCE String accept) RETURNS HttpResponse {
+        Array[HttpHeader] h := CREATE Array[HttpHeader]()
+        h->append(CREATE HttpHeader("Upgrade", "websocket"))
+        h->append(CREATE HttpHeader("Connection", "Upgrade"))
+        h->append(CREATE HttpHeader("Sec-WebSocket-Accept", accept))
+        HttpResponse response := CREATE HttpResponse(101, "Switching Protocols", h, CREATE ByteBuffer())
+        RETURN (response)
+    }
+
+    METHOD testAMatchingAcceptIsTaken(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse response := switching("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        r->expectStatusSuccess("a 101 whose accept matches RFC 6455's sample key is taken", WebSocketHandshake.checkResponse(response, sampleKey()))
+    }
+
+    METHOD testAnEmptyAcceptIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse response := switching("")
+        STATUS checked = WebSocketHandshake.checkResponse(response, sampleKey())
+        r->expectBool("a 101 with an empty Sec-WebSocket-Accept is refused", checked IS FAILURE, TRUE)
     }
 
     // ── validate ─────────────────────────────────────────────────────────
@@ -120,5 +151,27 @@ CLASS WebSocketHandshakeTest {
     METHOD testPostIs400(MUTABLE REFERENCE evTest::TestRunner r) {
         int64 v = verdict(HttpMethod.POST, "/chat", headers("websocket", "13", sampleKey(), ""), "")
         r->expectInt("a POST upgrade is 400", v, 400)
+    }
+
+    // ── the client's request ─────────────────────────────────────────────
+
+    // clientRequest's refusal, or "" when it writes the request.
+    METHOD clientRefusal(REFERENCE String path, REFERENCE String origin) RETURNS String {
+        IF WebSocketHandshake.clientRequest("127.0.0.1", path, sampleKey(), origin) THEN { RETURN ("") }
+        ELSE { RETURN ($ERR_MESSAGE) }
+    }
+
+    METHOD testAGoodClientRequestIsWritten(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectString("a plain path and Origin are written", clientRefusal("/chat", "https://ok.example"), "")
+    }
+
+    METHOD testACrLfInTheClientPathIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String why := clientRefusal("/chat HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET /x", "")
+        r->expectBool(("a CR LF in the path is refused ($1)")->format(why), why->contains("path"), TRUE)
+    }
+
+    METHOD testACrLfInTheOriginIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String why := clientRefusal("/chat", "https://ok.example\r\nX-Injected: 1")
+        r->expectBool(("a CR LF in the Origin is refused, naming it ($1)")->format(why), why->contains("Origin"), TRUE)
     }
 }

@@ -1,25 +1,62 @@
-// structs.ev
+// structs.ev — the module's value structs: endpoints, route matches and URL parts.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// One end of a TCP connection as text (design §4.2): the numeric host
-// ("127.0.0.1") and the port. Read back through getnameinfo, so an IPv4 peer
-// is reported and an IPv6 peer reads as unknown (F5).
+/// One end of a TCP connection as text: the numeric host ("127.0.0.1") and
+/// the port. Read back through getnameinfo, so an IPv4 peer is reported and
+/// an IPv6 peer reads as unknown.
 STRUCT Endpoint {
+    // The numeric host, as getnameinfo reports it.
     String host
+    // The port number.
     int32 port
 }
 
-// What Router.lookup found for a method and path: status 200 with the
-// route's pattern ("/hello", "/static/*"), 404 when no route has the path,
-// or 405 when routes have the path but not the method — `allow` then lists
-// the methods they do have, as the Allow header spells it ("GET, POST").
+/// What Router.lookup found for a method and path: status 200 with the
+/// route's pattern ("/hello", "/static/*"), 404 when no route has the path,
+/// or 405 when routes have the path but not the method — `allow` then lists
+/// the methods they do have, as the Allow header spells it ("GET, POST").
 STRUCT RouteMatch {
+    // 200 for a match, 404 for no route, 405 for a wrong method.
     int32 status
+    // The matched route's pattern; meaningful only with status 200.
     String pattern
+    // The methods the path does have, Allow-header style; set with 405.
     String allow
+}
+
+/// A URL or a reference split by the grammar of RFC 3986 (Appendix B), with
+/// nothing checked yet: the scheme without its colon ("" when there is none);
+/// whether an authority ("//…") is present, and its text; the path, which may
+/// be ""; and the query with its leading "?" ("" when there is none). The
+/// fragment is not kept — it is never sent.
+STRUCT UrlParts {
+    // The scheme without its colon; "" when there is none.
+    String scheme
+    // TRUE when an authority ("//…") is present.
+    boolean hasAuthority
+    // The authority text, without the leading "//".
+    String authority
+    // The path; may be "".
+    String path
+    // The query with its leading "?"; "" when there is none.
+    String query
+}
+
+/// An https URL that HttpClient can request: the host (an IPv6 literal
+/// without its brackets), the port (443 when the URL names none), the path
+/// ("/" when the URL has none) and the query with its leading "?" ("" when
+/// there is none).
+STRUCT HttpsUrl {
+    // The host; an IPv6 literal without its brackets.
+    String host
+    // The port; 443 when the URL names none.
+    int32 port
+    // The path; "/" when the URL has none.
+    String path
+    // The query with its leading "?"; "" when there is none.
+    String query
 }

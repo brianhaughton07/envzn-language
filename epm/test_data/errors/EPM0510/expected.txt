@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0510] extern:framework-unnamed: a framework link names no framework
+  in m0510/m0510.json, "external-dependencies"[0], "framework"
+  'accelerate'
+
+  Example:    { "package": "accelerate", "link": "framework", "headers": ["Accelerate/Accelerate.h"] }
+  Corrected:  add "framework": "Accelerate"
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

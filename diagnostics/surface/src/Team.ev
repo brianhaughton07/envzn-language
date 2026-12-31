@@ -1,0 +1,49 @@
+// Team.ev — a type the surf_I_K_iv_cloneSmoke case uses, ported from smokes/cloneSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// cloneSmoke / Team.ev — class with a class-typed array field. The
+// AUTO clone() body emits a per-element ClonePerson->clone() loop into the
+// fresh Team's vector — Bug #23's array-of-class cascade in action.
+//
+// `.members->append(p)` exercises the self-field-method-call statement
+// form (`.field->method(args)`). Pre-fix the parser dispatched any
+// statement starting with `.` to parse_self_assign which only accepted
+// = / := / =@. Post-fix: `.field` followed by `->` routes to ExprStmt
+// and the standard expression parser handles the call.
+
+MODULE surface
+
+CLASS Team IMPLEMENTS Cloneable {
+    INTERNAL String teamName
+    INTERNAL Array[ClonePerson] members
+
+    INIT() {
+        .teamName = ""
+        .members := CREATE Array[ClonePerson]()
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD setName(REFERENCE String n) { .teamName := DUPLICATE n }
+
+    MODIFY METHOD addMember(REFERENCE ClonePerson p) {
+        .members->append(DUPLICATE p)
+    }
+
+    METHOD size() RETURNS int64 {
+        RETURN (.members->size())
+    }
+
+    METHOD memberName(int32 idx) RETURNS String {
+        // Array subscript is a pipe-XOR (REFERENCE ClonePerson | STATUS) in
+        // 2.0 — the pipe-IF narrows it; `$=` reads the REFERENCE slot.
+        IF .members[idx] THEN {
+            REFERENCE ClonePerson got =@ $=
+            RETURN (got->getName())
+        }
+        RETURN ("")
+    }
+}

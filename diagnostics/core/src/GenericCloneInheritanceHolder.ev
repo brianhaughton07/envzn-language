@@ -1,0 +1,31 @@
+// genericCloneInheritanceSmoke — Cloneable inherited through a GENERIC parent.
+//
+// THE GAP THIS CLOSES. Eight clone smokes existed, `cloneInheritanceSmoke`
+// among them, and not one extended a parent that declares type parameters.
+// That is the only shape that broke: the parser records a generic parent in its
+// TEMPLATED form (`GenericCloneInheritanceHolder<T>`), while the cloneable closure is keyed on BARE
+// names, so the lookup missed and the chain stopped at the first generic hop.
+// Every class extending a generic parent silently failed to inherit Cloneable,
+// and declaring the `clone()` its parent obliges was then reported as E2068
+// ("declares clone() but not IMPLEMENTS Cloneable") — against correct source.
+//
+// A non-generic parent never reproduces it, which is why the corpus missed it.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+TEMPLATE: GIVEN TYPE T IS PRIMITIVE (EXCEPT boolean):
+CLASS GenericCloneInheritanceHolder[T] IMPLEMENTS Cloneable {
+    INTERNAL T value
+
+    INIT(T v) { .value = v }
+
+    METHOD get() RETURNS T { RETURN (.value) }
+
+    METHOD clone() RETURNS GenericCloneInheritanceHolder[T] {
+        GenericCloneInheritanceHolder[T] copy := CREATE GenericCloneInheritanceHolder[T](.value)
+        RETURN (copy)
+    }
+}

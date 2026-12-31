@@ -1,0 +1,25 @@
+// Limits.ev — a type the surf_I_D_x_namespaceBindSmoke case uses, ported from smokes/namespaceBindSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// namespaceBindSmoke / Limits.ev — a NAMESPACE may hold FOREIGN BIND CONSTANT
+// members (I.K.ii.d, 2026-09-08): the C limit keeps its C name, is read once
+// into a member spelled `_ev_fbc_<NAME>` INSIDE the namespace, and is reached
+// as `Limits.INT8_MIN`. The member belongs to its declarer: a second namespace
+// binding the same C name (below) is a second member, not a redefinition —
+// which is what a module-scope definition made it.
+
+MODULE surface
+
+NAMESPACE Limits {
+    FOREIGN BIND CONSTANT int8 INT8_MIN
+    FOREIGN BIND CONSTANT int64 INT64_MAX
+    FOREIGN BIND CONSTANT uint8 UINT8_MAX
+    // No C macro exists for the 128-bit pair; these are ordinary constants, and
+    // INT128_MIN pins the emitter's (-MAX - 1) form for the one value that
+    // cannot be written as a negated positive literal.
+    CONSTANT int128 INT128_MIN = -170141183460469231731687303715884105728
+    CONSTANT int128 INT128_MAX = 170141183460469231731687303715884105727
+}

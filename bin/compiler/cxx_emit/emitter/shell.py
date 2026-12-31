@@ -170,6 +170,11 @@ class IrEmitter(
         self._rep_n = 0  # _rep_N (REPEAT)
         self._inl_n = 0  # _inl_N_ (inline splice)
         self._task_n = 0  # task-N (PARALLEL)
+        self._join_guard_n = 0  # __ev_jg_N (a CONCURRENT body's join guard, gh #753)
+        self._recover_guard_n = 0  # __ev_rt_N / __ev_rg_N (a TRY's recover-type table)
+        # [exit label, used] of the innermost PARALLEL body being emitted, or None
+        # (outside a task, or in a lambda inside one): where a task's RETURN goes.
+        self._task_exit: list | None = None
         self._scope_stack = []  # innermost enclosing CONCURRENT scope var (PARALLEL → spawn)
         self._class_names = None  # lazily-built set of declared class names
         self._module_class_names_cache = None  # lazily-built set of root-module class names
@@ -712,8 +717,13 @@ class IrEmitter(
                  each reporting through an IrReportUncaught. module_ns: the module namespace, or
                  "".
         Returns: the function's C++ text. A TaskStarterWithOptions entry (`takes_options`) builds
-                 the `String[]` argument array at argc and returns `entryRun(&args)`; a plain
-                 entry returns 0 when `start()` succeeds, else 1. Either failure handler returns 1.
+                 the `String[]` argument array at argc and keeps `entryRun(&args)` as its code;
+                 a plain entry keeps 0 when `start()` succeeds, else 1. Either failure handler
+                 records the failure as the stop's reason (a ProgramStop only begins stopping)
+                 and keeps 1. After the try, main returns `ev_stop_main_finish(code)`: the code
+                 itself when the program is not stopping; otherwise, once the kernel threads
+                 have ended (or the stop deadline passed), the first reason is written once and
+                 its exit code returned (graceful-exit design, P8).
         Mutates: nothing of its own.
         Fails:   never.
         Errors:  AssertionError when the body is not that shape: a compiler bug, never a user
@@ -754,7 +764,7 @@ class IrEmitter(
                 f"        {cls_ref} m;",
                 "        ENVZN::_ev_stamp_classname(&m);",
                 "        _ev_init(&m);",
-                f"        return {self._call_by_name(entry_class, 'entryRun', 'm', '.', '&args', 1)};",
+                f"        __ev_rc = {self._call_by_name(entry_class, 'entryRun', 'm', '.', '&args', 1)};",
             ]
         else:
             run = [
@@ -768,7 +778,7 @@ class IrEmitter(
                 # on a level its INIT never built.
                 "        _ev_init(&m);",
                 f"        _EvStatus s = {self._call_by_name(entry_class, 'start', 'm', '.', '', 0)};",
-                "        return s.kind == _EvStatus::StatusKind::SUCCESS ? 0 : 1;",
+                "        __ev_rc = s.kind == _EvStatus::StatusKind::SUCCESS ? 0 : 1;",
             ]
         # C has no static constructors. Every SINGLETON of the
         # world is built by an explicit INIT before the entry runs, a dependency's
@@ -785,20 +795,57 @@ class IrEmitter(
             [
                 "int main(int argc, char* argv[]) {",
                 f"    ev_stack_main_enter({main.stack_bytes});",
+                "    int __ev_rc = 1;",
                 "    try {",
                 *singleton_inits,
                 *run,
                 "    } catch (ENVZN::EvRaised& __ev_raised) {",
-                "        const Error& e = *static_cast<const Error*>(__ev_raised.obj);   // the Error lens (X26)",
-                self._s_IrReportUncaught(error_report, 8),
-                "        return 1;",
+                "        // A ProgramStop is a consequence of a stop, never a reason; any other",
+                "        // failure is recorded as the stop's reason, and main reports it once, at its end.",
+                "        if (::ev_is(::ev_tag_of(__ev_raised.obj), &ENVZN::ProgramStop::_ev_type)) {",
+                "            ::ev_stop_begin();",
+                "        } else {",
+                "            const Error& e = *static_cast<const Error*>(__ev_raised.obj);   // the Error lens (X26)",
+                self._s_record_uncaught(error_report, 1, 12),
+                "        }",
+                "        __ev_rc = 1;",
                 "    } catch (...) {",
-                self._s_IrReportUncaught(other_report, 8),
-                "        return 1;",
+                self._s_record_uncaught(other_report, 1, 8),
+                "        __ev_rc = 1;",
                 "    }",
+                "    // After the entry object is gone: when stopping, wait for the kernel threads (to",
+                "    // the stop deadline), write the first reason once, and return its exit code.",
+                "    return ::ev_stop_main_finish(__ev_rc);",
                 "}",
             ]
         )
+
+    def _s_record_uncaught(self, s: "ir.IrReportUncaught", exit_code: int, indent: int) -> str:
+        """Does:    emits an entry frame's uncaught-failure report as the stop's recorded reason:
+                 the text, then, for an Error, its message, stored by `ev_stop_supply` /
+                 `ev_stop_supply_msg` (EV_stop.h) rather than written.
+        When:    _emit_main and emit_thread_entry, in their handlers.
+        Expects: s: the IrReportUncaught. exit_code: the code main returns when this is the
+                 first reason. indent: the column.
+        Returns: the statement's C++ text. The bound error is a `const Error&` in the handler,
+                 so its message is a member read.
+        Mutates: nothing.
+        Fails:   AssertionError when `message` is not a field read of the bound local.
+        Errors:  never.
+
+        It only supplies the text: the raise already began the stop and counted the failure
+        (`_ev_raise`), so the entry frame's copy is stored only when no reason is stored yet,
+        and never counts as one more. main writes the reason once, in `ev_stop_main_finish`.
+        """
+        pad = " " * indent
+        if s.message is None:
+            return f"{pad}::ev_stop_supply({_c_str(s.text)}, {exit_code});"
+        m = s.message
+        # The handler binds `const Error& e`, so the field read is a member read; the field's
+        # name is the node's, never spelled here.
+        assert isinstance(m, ir.IrFieldRead) and isinstance(m.obj, ir.IrVarRef)
+        msg = f"{nm.cxx_spelling(m.obj)}.{m.field}"
+        return f"{pad}::ev_stop_supply_msg({_c_str(s.text)}, &({msg}).store, {exit_code});"
 
     def emit_thread_entry(self, te: ir.IrThreadEntry) -> str:
         """Does:    emits the kernel's `EV_thread_entry.cpp`: `extern "C" void ev_thread_entry
@@ -808,8 +855,10 @@ class IrEmitter(
                  with an Error catch and a catch-all each reporting through an
                  IrReportUncaught.
         Returns: the file's text. The function calls the kernel's `ThreadEntry.run(id)` inside
-                 the two handlers and exits with the node's code after either, so a panic never
-                 unwinds into pthread's C frame.
+                 the two handlers, so a panic never unwinds into pthread's C frame. A thread
+                 frame never ends the process: a ProgramStop ends the thread quietly, and any
+                 other failure is recorded as the stop's reason with the node's exit code
+                 (main returns it), and the thread ends (graceful-exit design, P2).
         Mutates: nothing of its own.
         Fails:   never.
         Errors:  AssertionError when the body is not that shape: a compiler bug, never a user
@@ -839,12 +888,14 @@ class IrEmitter(
                 "    try {",
                 f"        {self.emit_expr(run_stmt.expr)};",
                 "    } catch (ENVZN::EvRaised& __ev_raised) {",
+                "        // A thread frame never ends the process. A ProgramStop ends the thread quietly;",
+                "        // any other failure is recorded as the stop's reason (main writes it once),",
+                "        // and the thread ends.",
+                "        if (::ev_is(::ev_tag_of(__ev_raised.obj), &ProgramStop::_ev_type)) return;",
                 "        const Error& e = *static_cast<const Error*>(__ev_raised.obj);   // the Error lens (X26)",
-                self._s_IrReportUncaught(error_report, 8),
-                f"        std::exit({te.exit_code});",
+                self._s_record_uncaught(error_report, te.exit_code, 8),
                 "    } catch (...) {",
-                self._s_IrReportUncaught(other_report, 8),
-                f"        std::exit({te.exit_code});",
+                self._s_record_uncaught(other_report, te.exit_code, 8),
                 "    }",
                 "}",
                 "",
@@ -856,25 +907,26 @@ class IrEmitter(
     def _s_IrReportUncaught(self, s: "ir.IrReportUncaught", indent: int) -> str:
         """Does:    emits an entry's uncaught-failure report on stderr: the text, then, for an
                  Error, its message and a newline.
-        When:    _emit_main and emit_thread_entry, in their handlers; statement emit, through
-                 node_lowering's IrReportUncaught entry.
+        When:    statement emit, through node_lowering's IrReportUncaught entry. The entry
+                 frames (_emit_main, emit_thread_entry) record the report instead, through
+                 _s_record_uncaught.
         Expects: s: the IrReportUncaught. indent: the column.
         Returns: the statements' C++ text. The bound error is a `const Error&` in the handler, so
                  its message is a member read, written by the C floor's writer (EV_cstr.h).
         Mutates: nothing.
-        Fails:   never.
+        Fails:   AssertionError when `message` is not a field read of the bound local.
         Errors:  none of its own; an exception from lowering the error expression propagates.
         """
         pad = " " * indent
         lines = [f"{pad}ENVZN::_ev_eputs({_c_str(s.text)});"]
-        if s.error is not None:
-            err = (
-                nm.cxx_spelling(s.error)
-                if isinstance(s.error, ir.IrVarRef)
-                else self.emit_expr(s.error)
-            )
+        if s.message is not None:
+            m = s.message
+            # The handler binds `const Error& e`, so the field read is a member read; the
+            # field's name is the node's, never spelled here.
+            assert isinstance(m, ir.IrFieldRead) and isinstance(m.obj, ir.IrVarRef)
+            msg = f"{nm.cxx_spelling(m.obj)}.{m.field}"
             # The C floor's writer (EV_cstr.h), byte-for-byte `_ev_eputs_u32`'s output.
-            lines.append(f"{pad}::ev_write_utf32_as_utf8(2, &({err}.msg).store);")
+            lines.append(f"{pad}::ev_write_utf32_as_utf8(2, &({msg}).store);")
             lines.append(f"{pad}ENVZN::_ev_eputs({_c_str(chr(10))});")
         return "\n".join(lines)
 
@@ -1044,15 +1096,24 @@ class IrEmitter(
         return _re.sub(rf"(?<!_){_re.escape(name)}::", f"_{name}::", body)
 
     def _singleton_instance_decl(self, name: str) -> str:
-        """Does:    gives a singleton's global-instance line, `inline _Name Name;`.
+        """Does:    gives a singleton's global-instance lines: the instance held in never-
+                 destroyed storage, `inline ENVZN::_ev_forever<_Name> Name_storage{};`, and the
+                 name every use reads, `inline _Name& Name = Name_storage.v;`.
         When:    _emit_decls, and kernel_emit for a kernel singleton.
         Expects: name: the class name.
-        Returns: the line.
+        Returns: the two lines, joined by a newline.
         Mutates: nothing.
         Fails:   never.
         Errors:  never.
+
+        `_ev_forever` (EV_forever.hpp) keeps the instance from registering a destructor at
+        exit, where a thread still running could read it (gh #752). The reference is bound
+        to a static's member, a constant expression, so it needs no dynamic initialization,
+        and `Name.member` and `&Name` read exactly as they did on the object itself.
         """
-        return f"inline _{name} {name};"
+        # DEAD-CANDIDATE 2026-12-30 a plain inline instance registers its destructor at exit (gh #752):
+        #     return f"inline _{name} {name};"
+        return f"inline ENVZN::_ev_forever<_{name}> {name}_storage{{}};\ninline _{name}& {name} = {name}_storage.v;"
 
     def _topo_sort(self, classes):
         """Does:    orders classes so a base or used class precedes its user: Kahn's algorithm with
@@ -1398,8 +1459,8 @@ def render_static_values(statics: dict, *, namespaced: bool = True) -> list:
     Expects: statics: each key mapped to (C++ type, value text). namespaced: False omits the
              `namespace ENVZN` wrapper, for text already inside it (the kernel's headers).
     Returns: a comment line, then per key an `#ifndef EV_STATIC_<key>`-guarded `inline`
-             function returning a function-local `static const` by reference, then a blank
-             line; empty for no statics.
+             function returning, by reference, the value held in a function-local
+             `static const ENVZN::_ev_forever<T>`, then a blank line; empty for no statics.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -1409,7 +1470,8 @@ def render_static_values(statics: dict, *, namespaced: bool = True) -> list:
     one per image. `namespace ENVZN`, because both sides of a module boundary must name the
     same function, and its type is a kernel type. The function-local static is built on first
     call, thread-safe by the language, and clear of static-initialization order across the
-    kernel dylib.
+    kernel dylib. It is held in `_ev_forever` (EV_forever.hpp), so it is never destroyed and
+    registers no destructor at exit, where a thread still running could read it (gh #752).
     """
     if not statics:
         return []
@@ -1421,8 +1483,11 @@ def render_static_values(statics: dict, *, namespaced: bool = True) -> list:
             f"#ifndef EV_STATIC_{key}",
             f"#define EV_STATIC_{key}",
             f"inline const {cxx_type}& _ev_static_{key}() {{",
-            f"    static const {cxx_type} v = {value};",
-            "    return v;",
+            # DEAD-CANDIDATE 2026-12-30 a plain static registers its destructor at exit (gh #752):
+            #     f"    static const {cxx_type} v = {value};",
+            #     "    return v;",
+            f"    static const ENVZN::_ev_forever<{cxx_type}> v{{{value}}};",
+            "    return v.v;",
             "}",
             "#endif",
         ]

@@ -1,18 +1,21 @@
-// ProtocolFactory.ev
+// ProtocolFactory.ev — the interface that builds a Protocol for each accepted connection.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// Builds the Protocol for one connection. Called on the accept thread, once
-// per connection, by ProtocolServer's newProtocol. Not in the design doc: it
-// exists because another module cannot yet EXTENDS Networking::Server
-// (gh #516 / #519), so a developer supplies the protocol through this.
+/// Builds the Protocol for one connection. Called on the accept thread, once
+/// per connection, by ProtocolServer's newProtocol. It exists because another
+/// module cannot yet EXTENDS Networking::Server, so a developer supplies the
+/// protocol through this.
 INTERFACE ProtocolFactory {
-    // A fresh Protocol for the connection just admitted. Accept thread;
-    // non-MODIFY, so anything the protocols share is a SHARED reference the
-    // factory hands on, not a field it changes.
+    /// A fresh Protocol for the connection just admitted.
+    ///
+    /// Called on the accept thread. Non-MODIFY, so anything the protocols
+    /// share is a SHARED reference the factory hands on, not a field it
+    /// changes.
+    ///
+    /// Fails:   never by contract; there is no STATUS to report.
     METHOD newProtocol() RETURNS Protocol
 }

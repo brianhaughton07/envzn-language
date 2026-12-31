@@ -1,0 +1,537 @@
+// diagnostics / core / src/I_H_control.ev — Parts I.H.i–iii: conditional
+// headers, the conditional, and every loop form.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIH {
+    INIT() { }
+
+    METHOD classify(int32 n) RETURNS int32 {
+        IF n < 0 THEN {
+            RETURN (-1)
+        }
+        ELSE IF n == 0 THEN {
+            RETURN (0)
+        }
+        ELSE {
+            RETURN (1)
+        }
+    }
+
+    // An early RETURN leaves the loop and the method together.
+    METHOD firstOver(int32 limit) RETURNS int32 {
+        FOR (int32 i = 1; i <= 100; i++) {
+            IF i * i > limit THEN {
+                RETURN (i)
+            }
+        }
+        RETURN (-1)
+    }
+
+    // I.H.i(a)(b), I.H.ii(a) — IF / ELSE IF / ELSE takes exactly one branch;
+    // a parenthesized simple condition needs no marker.
+    METHOD core_I_H_ii_conditional(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.ii IF / ELSE IF / ELSE takes exactly one branch")
+        r->expectInt("the IF branch", classify(-5), -1)
+        r->expectInt("the ELSE IF branch", classify(0), 0)
+        r->expectInt("the ELSE branch", classify(8), 1)
+        int32 hits = 0
+        IF (hits == 0) { hits = 1 }
+        IF (hits == 1) AND (classify(3) == 1) THEN { hits = 2 }
+        r->expectInt("parenthesized and compound conditions", hits, 2)
+    }
+
+    // I.H.iii(b) — TO includes its bound, UNTIL stops before it, STEP strides.
+    METHOD core_I_H_iii_countedLoops(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii(b) TO includes its bound, UNTIL stops before it")
+        int64 toCount = 0
+        int64 toLast = 0
+        FOR i = 1 TO 6 {
+            toCount = toCount + 1
+            toLast = i
+        }
+        r->expectInt("FOR 1 TO 6 runs six times", toCount, 6)
+        r->expectInt("... and ends at 6", toLast, 6)
+        int64 untilCount = 0
+        FOR i = 1 UNTIL 6 {
+            untilCount = untilCount + 1
+        }
+        r->expectInt("FOR 1 UNTIL 6 runs five times", untilCount, 5)
+        int64 stepped = 0
+        FOR i = 0 TO 10 STEP 2 {
+            stepped = stepped + i
+        }
+        r->expectInt("STEP 2 over 0..10 sums the evens", stepped, 30)
+        // I.H.iii(b): a negative STEP counts DOWN (gh #400 — it ran zero times).
+        int64 down = 0
+        int64 downSum = 0
+        FOR i = 3 TO -3 STEP -2 {
+            down = down + 1
+            downSum = downSum + i
+        }
+        r->expectInt("FOR 3 TO -3 STEP -2 runs four times", down, 4)
+        r->expectInt("... over 3, 1, -1, -3", downSum, 0)
+        int64 downUntil = 0
+        FOR i = 3 UNTIL -3 STEP -2 {
+            downUntil = downUntil + 1
+        }
+        r->expectInt("FOR 3 UNTIL -3 STEP -2 stops before -3", downUntil, 3)
+        int32 back = -1
+        int64 varDown = 0
+        FOR i = 5 TO 1 STEP back {
+            varDown = varDown + 1
+        }
+        r->expectInt("a negative STEP held in a variable counts down too", varDown, 5)
+        int32 cSum = 0
+        FOR (int32 k = 0; k < 4; k++) {
+            cSum = cSum + k
+        }
+        r->expectInt("the C-style FOR", cSum, 6)
+    }
+
+    // I.H.iii(a)(c) — WHILE, UNTIL, the post-condition forms, REPEAT n and the
+    // bare REPEAT left by BREAK.
+    METHOD core_I_H_iii_conditionLoops(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii WHILE, UNTIL, DO and REPEAT")
+        int32 w = 0
+        WHILE w < 5 DO { w = w + 1 }
+        r->expectInt("WHILE runs while true", w, 5)
+        int32 u = 0
+        UNTIL u >= 3 DO { u = u + 1 }
+        r->expectInt("UNTIL runs until true", u, 3)
+        int32 once = 10
+        DO { once = once + 1 } WHILE once < 5
+        r->expectInt("DO … WHILE runs its body once before testing", once, 11)
+        int32 du = 0
+        DO { du = du + 2 } UNTIL du >= 6
+        r->expectInt("DO … UNTIL", du, 6)
+        int32 rep = 0
+        REPEAT 4 { rep = rep + 1 }
+        r->expectInt("REPEAT 4", rep, 4)
+        int32 forever = 0
+        REPEAT {
+            forever = forever + 1
+            IF forever == 7 THEN { BREAK }
+        }
+        r->expectInt("a bare REPEAT is left by BREAK", forever, 7)
+    }
+
+    // I.H.iii(a)(d) — FOR … IN visits each element in order; LOOP … WITH
+    // INDEX adds the position.
+    METHOD core_I_H_iii_collectionLoops(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii FOR … IN and LOOP … WITH INDEX")
+        int32[] xs
+        xs[xs.length] = 3
+        xs[xs.length] = 5
+        xs[xs.length] = 7
+        int32 order = 0
+        FOR x IN xs {
+            order = order * 10 + x
+        }
+        r->expectInt("FOR … IN visits in order", order, 357)
+        int64 weighted = 0
+        LOOP x IN xs WITH INDEX i {
+            weighted = weighted + x * i
+        }
+        r->expectInt("LOOP … WITH INDEX pairs element and position", weighted, 19)
+    }
+
+    // I.H.iii(e) — BREAK and CONTINUE act on the innermost loop; a LABEL
+    // lets them reach an outer one or leave a named block.
+    METHOD core_I_H_iii_breakContinueLabel(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii(e) BREAK, CONTINUE and LABEL")
+        int32 odds = 0
+        FOR i = 1 TO 10 {
+            IF i % 2 == 0 THEN { CONTINUE }
+            IF i > 7 THEN { BREAK }
+            odds = odds + 1
+        }
+        r->expectInt("CONTINUE skips, BREAK leaves", odds, 4)
+        int32 pairs = 0
+        LABEL outer FOR a = 1 TO 5 {
+            FOR b = 1 TO 5 {
+                IF b > a THEN { CONTINUE outer }
+                IF a == 4 THEN { BREAK outer }
+                pairs = pairs + 1
+            }
+        }
+        r->expectInt("CONTINUE outer / BREAK outer reach the outer loop", pairs, 6)
+        int32 reached = 0
+        LABEL namedBlock {
+            reached = 1
+            IF reached == 1 THEN { BREAK namedBlock }
+            reached = 2
+        }
+        r->expectInt("BREAK leaves a named block", reached, 1)
+    }
+
+    // I.H.iii — an early RETURN from inside a loop.
+    METHOD core_I_H_iii_earlyReturn(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii an early RETURN leaves the loop and the method")
+        r->expectInt("the first i with i*i > 50", firstOver(50), 8)
+        r->expectInt("no i reaches the limit", firstOver(1000000), -1)
+    }
+
+    // Ported from smokes_archived/labelExitSmoke (I.H.ii).
+    METHOD core_I_H_ii_labelExitSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.ii labelExitSmoke")
+        int32[] xs = [1, 2, 3]
+
+        r->beginSection("I.H.ii labelExitSmoke: rule 2 — BREAK leaves the NAMED block, not the innermost")
+        DynamicString a := CREATE DynamicString()
+        LABEL scan FOR x IN xs {
+            FOR y IN xs {
+                IF (x == 2) AND (y == 2) THEN { BREAK scan }
+                a->append((y INTO String))
+            }
+        }
+        // x=1 walks y=1,2,3; x=2 appends y=1 then breaks OUT OF BOTH loops.
+        // A plain BREAK would have left only the inner loop and continued x=3.
+        r->expectString("BREAK across two levels", a->toString(), "1231")
+
+        r->beginSection("I.H.ii labelExitSmoke: rule 2 — CONTINUE resumes the NAMED loop")
+        DynamicString b := CREATE DynamicString()
+        LABEL rows FOR x IN xs {
+            FOR y IN xs {
+                IF y == 2 THEN { CONTINUE rows }
+                b->append((y INTO String))
+            }
+            b->append("E")
+        }
+        // Every x reaches y=2 and jumps to the OUTER loop's next iteration, so
+        // the trailing "E" is never reached. A plain CONTINUE would have
+        // resumed the inner loop and appended "E" three times.
+        r->expectString("CONTINUE across two levels", b->toString(), "111")
+
+        r->beginSection("I.H.ii labelExitSmoke: three levels")
+        DynamicString c := CREATE DynamicString()
+        LABEL top FOR x IN xs {
+            FOR y IN xs {
+                FOR z IN xs {
+                    IF z == 2 THEN { BREAK top }
+                    c->append((z INTO String))
+                }
+            }
+        }
+        r->expectString("BREAK across three levels", c->toString(), "1")
+
+        r->beginSection("I.H.ii labelExitSmoke: rule 3 — the jump unwinds every scope it leaves")
+        // Two Guards constructed in the inner scope; the labelled BREAK crosses
+        // both plus the loop scopes. Their CLEANUPs must run, in reverse
+        // construction order, ON THE WAY OUT.
+        LABEL unwind FOR x IN xs {
+            Guard g1 := CREATE Guard(1)
+            Guard g2 := CREATE Guard(2)
+            BREAK unwind
+        }
+        printline("after-unwind")
+
+        r->beginSection("I.H.ii labelExitSmoke: labelled bare block — the early-exit ladder")
+        int32 n = 0
+        LABEL attempt {
+            n = n + 1
+            IF n == 1 THEN { BREAK attempt }
+            n = n + 100
+        }
+        r->expectInt("BREAK out of a labelled block skips the rest", n, 1)
+
+        r->beginSection("I.H.ii labelExitSmoke: rule 4 — FINALLY runs before the jump completes")
+        boolean finallyRan = FALSE
+        LABEL guarded FOR x IN xs {
+            TRY {
+                BREAK guarded
+            }
+            FINALLY {
+                finallyRan = TRUE
+            }
+        }
+        r->expectBool("FINALLY ran on the labelled-BREAK path", finallyRan, TRUE)
+
+        r->beginSection("I.H.ii labelExitSmoke: the bare infinite REPEAT")
+        int32 k = 0
+        REPEAT {
+            k = k + 1
+            IF k == 4 THEN { BREAK }
+        }
+        r->expectInt("REPEAT { } exits by BREAK", k, 4)
+    }
+
+    // Ported from smokes_archived/cStyleForSmoke (I.H.iii).
+    METHOD core_I_H_iii_cStyleForSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── 1) forward: literal init, increment step ──
+        r->beginSection("I.H.iii cStyleForSmoke: forward FOR i = 0; i < 5; i = i + 1")
+        int64 acc = 0
+        FOR int i = 0; i < 5; i = i + 1 { acc = acc + i }
+        r->expectInt("0+1+2+3+4", acc, 10)
+
+        // ── 2) reverse: computed init (xs.length - 1), decrement step ──
+        r->beginSection("I.H.iii cStyleForSmoke: reverse FOR j = xs.length - 1; j >= 0; j = j - 1")
+        int32[] xs
+        xs[0] = 7
+        xs[1] = 8
+        xs[2] = 9
+        int64 racc = 0
+        FOR int j = xs.length - 1; j >= 0; j = j - 1 { racc = racc + xs[j] }
+        r->expectInt("7+8+9 in reverse", racc, 24)
+
+        // ── 3) CONTINUE must still run the step (native-for, not while-rewrite) ──
+        r->beginSection("I.H.iii cStyleForSmoke: CONTINUE jumps to the step clause")
+        int64 cacc = 0
+        FOR int k = 0; k < 6; k = k + 1 {
+            IF (k == 2) OR (k == 4) THEN { CONTINUE }
+            cacc = cacc + k
+        }
+        r->expectInt("0+1+3+5 (2,4 skipped, no infinite loop)", cacc, 9)
+
+        // ── 4) BREAK exits early ──
+        r->beginSection("I.H.iii cStyleForSmoke: BREAK exits the C-style for")
+        int32 bcount = 0
+        FOR int m = 0; m < 100; m = m + 1 {
+            IF m == 4 THEN { BREAK }
+            bcount = bcount + 1
+        }
+        r->expectInt("counted 0..3 then broke", bcount, 4)
+
+        // ── 5) nested C-style for (loop vars are for-scoped, no clash) ──
+        r->beginSection("I.H.iii cStyleForSmoke: nested C-style for")
+        int32 cells = 0
+        FOR int a = 0; a < 3; a = a + 1 {
+            FOR int b = 0; b < 4; b = b + 1 { cells = cells + 1 }
+        }
+        r->expectInt("3 x 4 cells", cells, 12)
+
+        // ── 6) step by a stride other than 1 ──
+        r->beginSection("I.H.iii cStyleForSmoke: stride-2 step")
+        int32 evens = 0
+        FOR int p = 0; p < 10; p = p + 2 { evens = evens + 1 }
+        r->expectInt("0,2,4,6,8", evens, 5)
+    }
+
+    // 0 + 1 + … + (n-1), an int32 counter
+    METHOD cStyleLoopSumTo(int32 n) RETURNS int32 {
+        int32 total = 0
+        FOR (int32 i = 0; i < n; i++) {
+            total = total + i
+        }
+        RETURN (total)
+    }
+
+    // the same with an int64 counter
+    METHOD cStyleLoopSumTo64(int64 n) RETURNS int64 {
+        int64 total = 0
+        FOR (int64 i = 0; i < n; i++) {
+            total = total + i
+        }
+        RETURN (total)
+    }
+
+    // CONTINUE skips the add for i == 2 and must still run the step
+    METHOD cStyleLoopSumSkipping(int32 n) RETURNS int32 {
+        int32 total = 0
+        FOR (int32 i = 0; i < n; i++) {
+            IF i == 2 THEN {
+                CONTINUE
+            }
+            total = total + i
+        }
+        RETURN (total)
+    }
+
+    // Ported from smokes_archived/cStyleLoopSmoke (I.H.iii).
+    METHOD core_I_H_iii_cStyleLoopSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii cStyleLoopSmoke: C-style loop")
+        r->expectInt("int32 counter, 0..4", cStyleLoopSumTo(5), 10)
+        r->expectInt("int64 counter, 0..4", cStyleLoopSumTo64(5), 10)
+        r->expectInt("CONTINUE still runs the step (0+1+3+4)", cStyleLoopSumSkipping(5), 8)
+        r->expectInt("a loop whose condition fails at once never runs", cStyleLoopSumTo(0), 0)
+    }
+
+    // counts up until n is reached; runs once even when n <= 0
+    METHOD doLoopCountUntil(int32 n) RETURNS int32 {
+        int32 i = 0
+        DO {
+            i = i + 1
+        }
+        UNTIL i >= n
+        RETURN (i)
+    }
+
+    // the same loop as DO … WHILE, for the side-by-side
+    METHOD doLoopCountWhile(int32 n) RETURNS int32 {
+        int32 i = 0
+        DO {
+            i = i + 1
+        }
+        WHILE i < n
+        RETURN (i)
+    }
+
+    // Ported from smokes_archived/doLoopSmoke (I.H.iii).
+    METHOD core_I_H_iii_doLoopSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii doLoopSmoke: test-after loops")
+        r->expectInt("DO … UNTIL stops when the condition holds", doLoopCountUntil(4), 4)
+        r->expectInt("DO … UNTIL runs its body once even when already done", doLoopCountUntil(0), 1)
+        r->expectInt("DO … WHILE stops when the condition fails", doLoopCountWhile(4), 4)
+        r->expectInt("DO … WHILE runs its body once even when already done", doLoopCountWhile(0), 1)
+    }
+
+    // Ported from smokes_archived/forInRawArraySmoke (I.H.iii).
+    METHOD core_I_H_iii_forInRawArraySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii forInRawArraySmoke")
+        RawArrayForInTest t := CREATE RawArrayForInTest()
+        t->runAll(r)
+    }
+
+    // Ported from smokes_archived/forStepSmoke (I.H.iii).
+    METHOD core_I_H_iii_forStepSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii forStepSmoke: checks")
+
+        // STEP 2 over an inclusive TO bound: 0,2,4,6,8,10 -> 6 visits, sum 30.
+        int32 visits = 0
+        int64 sum = 0
+        FOR i = 0 TO 10 STEP 2 {
+            visits = visits + 1
+            sum = sum + i
+        }
+        r->expectBool("visits != 6", visits != 6, FALSE)
+        r->expectBool("sum != 30", sum != 30, FALSE)
+
+        // "STEP defaults to +1": the same range without it visits all 11.
+        int32 plain = 0
+        FOR j = 0 TO 10 {
+            plain = plain + 1
+        }
+        r->expectBool("plain != 11", plain != 11, FALSE)
+
+        // THE COUNTDOWN CANNOT BE ASSERTED YET. I.H.iii(b) says STEP "accepts a
+        // negative value for a countdown" and gives the example verbatim —
+        // `FOR i = 10 TO 0 STEP -1 { print(i) }  // negative STEP counts down`.
+        // It runs ZERO times: the loop condition is ascending regardless of the
+        // step's sign, so starting above the bound exits immediately. No
+        // diagnostic — the loop body is simply skipped. Filed as gh #165.
+        // Restore when it lands:
+        //     int32 down = 0
+        //     int32 last = 0 - 1
+        //     FOR k = 10 TO 0 STEP -1 { down = down + 1  last = k }
+        //     IF down != 11 THEN { ok = FALSE }
+        //     IF last != 0 THEN { ok = FALSE }
+
+        // UNTIL is the exclusive bound — one fewer visit than TO over the same
+        // endpoints. This is the clause STEP is most often paired with.
+        int32 excl = 0
+        FOR n = 0 UNTIL 10 {
+            excl = excl + 1
+        }
+        r->expectBool("excl != 10", excl != 10, FALSE)
+    }
+
+    // Ported from smokes_archived/loopFormsSmoke (I.H.iii).
+    METHOD core_I_H_iii_loopFormsSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii loopFormsSmoke: raw value-array — the index-loop lowering")
+        int32[] xs = [10, 20, 30, 40, 50]
+
+        int64 sumIdx = 0            // the index is int64 (2026-09-08), so is anything that holds it
+        LOOP v IN xs WITH INDEX i {
+            sumIdx = sumIdx + i
+        }
+        r->expectInt("index runs 0..n-1 (0+1+2+3+4)", sumIdx, 10)
+
+        // the element still binds exactly as FOR … IN does (locked rule 2)
+        int32 sumVal = 0
+        LOOP v IN xs WITH INDEX i {
+            sumVal = sumVal + v
+        }
+        r->expectInt("element binding unchanged from FOR/IN", sumVal, 150)
+
+        // rule 7 — CONTINUE does not stall the index
+        DynamicString seen := CREATE DynamicString()
+        LOOP v IN xs WITH INDEX i {
+            IF (i == 1) OR (i == 3) THEN { CONTINUE }
+            seen->append((i INTO String))
+        }
+        r->expectString("index advances across CONTINUE", seen->toString(), "024")
+
+        // rule 7 — BREAK leaves the index at the triggering element
+        int64 atBreak = 0 - 1
+        LOOP v IN xs WITH INDEX i {
+            IF v == 30 THEN {
+                atBreak = i
+                BREAK
+            }
+        }
+        r->expectInt("BREAK leaves the index at its element", atBreak, 2)
+
+        r->beginSection("I.H.iii loopFormsSmoke: class collection — the iterator-protocol lowering")
+        Array[int32] ys := CREATE Array[int32]()
+        ys->append(10)
+        ys->append(20)
+        ys->append(30)
+        ys->append(40)
+        ys->append(50)
+
+        int64 sumIdx2 = 0
+        LOOP w IN ys WITH INDEX j {
+            sumIdx2 = sumIdx2 + j
+        }
+        r->expectInt("index runs 0..n-1 over a class collection", sumIdx2, 10)
+
+        // the case a body-tail increment would get WRONG
+        DynamicString seen2 := CREATE DynamicString()
+        LOOP w IN ys WITH INDEX j {
+            IF (j == 1) OR (j == 3) THEN { CONTINUE }
+            seen2->append((j INTO String))
+        }
+        r->expectString("CONTINUE across the iterator lowering", seen2->toString(), "024")
+
+        r->beginSection("I.H.iii loopFormsSmoke: boundaries")
+        int32[] emptyArr = []
+        int32 ran = 0
+        LOOP v IN emptyArr WITH INDEX i {
+            ran = ran + 1
+        }
+        r->expectInt("empty collection never enters the body", ran, 0)
+
+        int32[] oneArr = [99]
+        int64 lastIdx = 0 - 1
+        LOOP v IN oneArr WITH INDEX i {
+            lastIdx = i
+        }
+        r->expectInt("single element binds index 0", lastIdx, 0)
+    }
+
+    // Ported from smokes_archived/objectIteratorSmoke (I.H.iii).
+    METHOD core_I_H_iii_objectIteratorSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.H.iii objectIteratorSmoke")
+        Frame frame := CREATE Frame(4)
+
+        // FOR row IN frame — row is a Row (heap class), yielded by REFERENCE.
+        r->beginSection("I.H.iii objectIteratorSmoke: FOR row IN frame — heap-class object iteration")
+        int32 sum := 0
+        int32 count := 0
+        int32 ordered := 1
+        int32 expect := 0
+        FOR row IN frame {
+            IF row->value() != expect THEN {
+                ordered = 0
+            }
+            sum = sum + row->value()
+            count = count + 1
+            expect = expect + 1
+        }
+        r->expectInt("iterated every position", count, 4)
+        r->expectInt("row->value() summed 0+1+2+3", sum, 6)
+        r->expectInt("rows yielded in index order", ordered, 1)
+
+        // A second pass proves iterator() hands back a fresh, independent walk.
+        r->beginSection("I.H.iii objectIteratorSmoke: re-iteration yields a fresh walk")
+        int32 count2 := 0
+        FOR row2 IN frame {
+            count2 = count2 + 1
+        }
+        r->expectInt("second iteration sees all positions", count2, 4)
+    }
+}

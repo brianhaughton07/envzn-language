@@ -7,7 +7,7 @@
 
 """Generate a module's C signature catalog: <module>/build/c-catalog.json.
 
-Design: docs/specifications-drafted/c-signature-catalog-design.md. The catalog records the C a
+The catalog records the C a
 module binds -- every `FOREIGN BIND` function and `FOREIGN BIND CONSTANT` its .ev sources name --
 resolved by clang against the system headers and the module's own C (native/*.c, native/*.h).
 
@@ -518,7 +518,10 @@ def generate(mdir, module, extra):
         warn(f"the module's buildFlags were not expanded ({first}); "
              f"the compiler reports it — names they would reveal stay unresolved")
         module_compile = []
-    extra = module_compile + _source_includes(mdir) + _external_includes(mdir) + list(extra)  # every clang call
+    # The staged lib/ last, after the module's own headers: a module may bind kernel C directly
+    # (Json binds EV_bytescan.h, json-codec-design.md §2.1), and lib/ is where the build finds it.
+    staged = ["-I", str(REPO / "lib")] if (REPO / "lib").is_dir() else []
+    extra = module_compile + _source_includes(mdir) + _external_includes(mdir) + list(extra) + staged  # every clang call
     base = base + inc + extra
 
     with tempfile.TemporaryDirectory() as td:
@@ -774,16 +777,21 @@ def generate(mdir, module, extra):
         # Envzn view and may skip fields, so only C can say where a field is. For a pointer binding
         # (`struct addrinfo *`) it is the struct pointed to. A field C does not have is dropped and
         # said, like any name that does not compile.
+        # EVERY BY-VALUE BINDING is laid out too, fields or not (`sigset_t`, `nfds_t`): a local held
+        # by value needs C's size and alignment for its slot, and they differ by platform (`sigset_t`
+        # is 4 bytes on Darwin, 128 on glibc). Its `fields` and `types` are empty
+        # (translate/REQUEST_foreign_type_layout.md). A pointer binding with no fields has none.
         layouts = {}
         fields_b = bound_type_fields(mdir)
-        if fields_b:
+        sized = list(fields_b) + sorted(t for t in types_b if not t.endswith("*") and t not in fields_b)
+        if sized:
             lc = tmp / "layouts.c"
             lx = tmp / "layouts"
 
             def pointee(t):
                 return t[:-1].strip() if t.endswith("*") else t
 
-            probes = [f"{t}\t" for t in fields_b] + [f"{t}\t{f}" for t, fs in fields_b.items() for f in fs]
+            probes = [f"{t}\t" for t in sized] + [f"{t}\t{f}" for t, fs in fields_b.items() for f in fs]
 
             def write_layouts(names):
                 lines = (includes + h_includes + "#include <stdio.h>\n#include <stddef.h>\n"
@@ -807,7 +815,8 @@ def generate(mdir, module, extra):
                 for line in run([str(lx)]).stdout.splitlines():
                     parts = line.split("\t")
                     t = parts[0]
-                    entry = layouts.setdefault(t, {"struct": pointee(t), "pointer": t.endswith("*"), "fields": {}})
+                    entry = layouts.setdefault(
+                        t, {"struct": pointee(t), "pointer": t.endswith("*"), "fields": {}, "types": {}})
                     if parts[1]:
                         entry["fields"][parts[1]] = int(parts[2])
                     else:

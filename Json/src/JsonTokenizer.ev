@@ -1,0 +1,1622 @@
+// JsonTokenizer.ev — the JSON grammar (RFC 8259), written once: every rule of JSON text is here.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Json
+
+/// A validating pull tokenizer over UTF-8 bytes held once. Each call to `next()` returns the
+/// next token, or a FAILURE that says what is wrong and where. It owns all of RFC 8259: the
+/// lexical rules (strings, escapes, surrogate pairs, the number grammar, literals, whitespace)
+/// and the structural ones (a colon after every key, a comma between members and elements and
+/// nowhere else, matching closes, one top-level value and nothing after it). This is the only
+/// file in the system that knows JSON syntax; `JsonReader` and `read(sink)` sit on top of it.
+///
+/// Errors read "Json parse error at line N, col M: <reason>". Line and column are worked out
+/// only when an error is reported, so the hot path never tracks them. Once `next()` has
+/// failed, every later call returns the same failure.
+///
+///     JsonTokenizer t := CREATE JsonTokenizer("{\"a\": [1, true]}")
+///     // next(): BEGIN_OBJECT, KEY, BEGIN_ARRAY, NUMBER, TRUE_LITERAL, END_ARRAY,
+///     //         END_OBJECT, END_OF_INPUT
+FINAL CLASS JsonTokenizer {
+    // The scanner over the input bytes.
+    INTERNAL ByteScanner scan    // the input, UTF-8, and the cursor (scan.scan.pos)
+    // The JSON whitespace set.
+    INTERNAL binary[] wsSet      // the four whitespace bytes, for scan.skipIn
+    // The bytes that stop a string scan.
+    INTERNAL binary[] stopSet    // `"` and `\`: where a string's run of plain bytes ends
+    // The start offset of the last token.
+    INTERNAL int64 tokStart      // where the last token began, for errors that point at it
+    // The state machine's current state.
+    INTERNAL int32 state         // what may come next (the S_ constants)
+    // The stack of open container kinds.
+    INTERNAL int32[] kinds       // per open container: K_OBJECT or K_ARRAY
+    // The nesting depth.
+    INTERNAL int64 open          // open containers
+    // The innermost container's closing byte.
+    INTERNAL binary closer       // the byte that closes the innermost container
+    // Whether the innermost container is an object.
+    INTERNAL boolean inObject    // whether the innermost container is an object
+    // Whether a peeked token is held.
+    INTERNAL boolean hasPeek     // a token was read ahead by peek()
+    // The token peek() read ahead.
+    INTERNAL JsonToken peeked    // that token
+    // Whether a failure is recorded.
+    INTERNAL boolean failed      // next() has failed; it keeps failing
+    // The recorded failure's message.
+    INTERNAL String failText     // the failure it keeps returning
+    // The sticky failure's parts, which every replay of failText carries again.
+    INTERNAL int64 failAt        // its byte offset
+    // The sticky failure's reason.
+    INTERNAL String failReason   // "unterminated object"
+    // Whether the current operation's failure has been recorded (clearError resets it).
+    INTERNAL boolean errSet      // a FAILURE-making site has set errAt / errReason
+    // The recorded failure's byte offset; -1 when it has no position.
+    INTERNAL int64 errAt
+    // The recorded failure's reason (the whole message when it has no position).
+    INTERNAL String errReason
+    // KEY / STRING payload: the decoded bytes of the last string with escapes (one without is a window into the input).
+    INTERNAL binary[] unesc
+    // KEY / STRING payload: where its bytes start, in the input or in `unesc`.
+    INTERNAL int64 strOff
+    // KEY / STRING payload: its length in UTF-8 bytes, escapes decoded.
+    INTERNAL int64 strLen
+    // KEY / STRING payload: whether it had escapes, so its bytes are in `unesc`.
+    INTERNAL boolean strDecoded
+    // NUMBER payload: the token's bytes [numStart, numEnd), already checked against the grammar.
+    INTERNAL int64 numStart
+    // NUMBER payload: where the token's bytes end (exclusive).
+    INTERNAL int64 numEnd
+    // NUMBER payload: whether it has a fraction or an exponent.
+    INTERNAL boolean numFloat
+    // NUMBER payload: the integer part's digit count.
+    INTERNAL int64 numDigits     // digits in the integer part
+
+    // What may come next.
+    PRIVATE CONSTANT int32 S_VALUE = 0          // the top-level value
+    // State: the first entry of an array.
+    PRIVATE CONSTANT int32 S_ARRAY_FIRST = 1    // after `[`: a value or `]`
+    // State: an array entry after a comma.
+    PRIVATE CONSTANT int32 S_ARRAY_NEXT = 2     // after `,` in an array: a value
+    // State: the first member of an object.
+    PRIVATE CONSTANT int32 S_OBJECT_FIRST = 3   // after `{`: a key or `}`
+    // State: an object member after a comma.
+    PRIVATE CONSTANT int32 S_OBJECT_NEXT = 4    // after `,` in an object: a key
+    // State: a member's value.
+    PRIVATE CONSTANT int32 S_MEMBER_VALUE = 5   // after a key and its `:`: a value
+    // State: between a container's entries.
+    PRIVATE CONSTANT int32 S_AFTER_VALUE = 6    // after a value in a container: `,` or the close
+    // State: the document is read.
+    PRIVATE CONSTANT int32 S_DONE = 7           // after the top-level value: only whitespace
+
+    // Container kind: an object.
+    PRIVATE CONSTANT int32 K_OBJECT = 1
+    // Container kind: an array.
+    PRIVATE CONSTANT int32 K_ARRAY = 2
+
+    // The byte ` ` (space).
+    PRIVATE CONSTANT binary SPACE = 0x20
+    // The byte HT (tab).
+    PRIVATE CONSTANT binary TAB = 0x09
+    // The byte LF (line feed).
+    PRIVATE CONSTANT binary LF = 0x0A
+    // The byte CR (carriage return).
+    PRIVATE CONSTANT binary CR = 0x0D
+    // The byte `"`.
+    PRIVATE CONSTANT binary QUOTE = 0x22
+    // The byte ``.
+    PRIVATE CONSTANT binary BACKSLASH = 0x5C
+    // The byte `/`.
+    PRIVATE CONSTANT binary SLASH = 0x2F
+    // The byte `{`.
+    PRIVATE CONSTANT binary LBRACE = 0x7B
+    // The byte `}`.
+    PRIVATE CONSTANT binary RBRACE = 0x7D
+    // The byte `[`.
+    PRIVATE CONSTANT binary LBRACKET = 0x5B
+    // The byte `]`.
+    PRIVATE CONSTANT binary RBRACKET = 0x5D
+    // The byte `,`.
+    PRIVATE CONSTANT binary COMMA = 0x2C
+    // The byte `:`.
+    PRIVATE CONSTANT binary COLON = 0x3A
+    // The byte `-`.
+    PRIVATE CONSTANT binary MINUS = 0x2D
+    // The byte `+`.
+    PRIVATE CONSTANT binary PLUS = 0x2B
+    // The byte `.`.
+    PRIVATE CONSTANT binary DOT = 0x2E
+    // The byte `e`.
+    PRIVATE CONSTANT binary LOWER_E = 0x65
+    // The byte `E`.
+    PRIVATE CONSTANT binary UPPER_E = 0x45
+    // The byte `0`.
+    PRIVATE CONSTANT binary DIGIT_0 = 0x30
+    // The byte `9`.
+    PRIVATE CONSTANT binary DIGIT_9 = 0x39
+    // The byte `t`.
+    PRIVATE CONSTANT binary LOWER_T = 0x74
+    // The byte `f`.
+    PRIVATE CONSTANT binary LOWER_F = 0x66
+    // The byte `n`.
+    PRIVATE CONSTANT binary LOWER_N = 0x6E
+    // The byte `r`.
+    PRIVATE CONSTANT binary LOWER_R = 0x72
+    // The byte `u`.
+    PRIVATE CONSTANT binary LOWER_U = 0x75
+    // The byte `a`.
+    PRIVATE CONSTANT binary LOWER_A = 0x61
+    // The byte `l`.
+    PRIVATE CONSTANT binary LOWER_L = 0x6C
+    // The byte `s`.
+    PRIVATE CONSTANT binary LOWER_S = 0x73
+    // The byte `b`.
+    PRIVATE CONSTANT binary LOWER_B = 0x62
+
+    /// Creates a tokenizer over source.
+    ///
+    /// The text is encoded to UTF-8 once.
+    ///
+    /// Cost:    O(n) in the length of source.
+    /// Fails:   never.
+    INIT(REFERENCE String source) {
+        ByteBuffer utf8 := source INTO ByteBuffer
+        binary[] bytes := CREATE(utf8->data())
+        .scan := CREATE ByteScanner(bytes)
+        .wsSet := whitespaceSet()
+        .stopSet := stringStopSet()
+        .tokStart = 0
+        .state = S_VALUE
+        .kinds := CREATE(16)
+        .open = 0
+        .closer = 0
+        .inObject = FALSE
+        .hasPeek = FALSE
+        .peeked = JsonToken.END_OF_INPUT
+        .failed = FALSE
+        .failText := ""
+        .failAt = 0
+        .failReason := ""
+        .errSet = FALSE
+        .errAt = -1
+        .errReason := ""
+        .unesc := CREATE(256)
+        .strOff = 0
+        .strLen = 0
+        .strDecoded = FALSE
+        .numStart = 0
+        .numEnd = 0
+        .numFloat = FALSE
+        .numDigits = 0
+    }
+
+    /// Creates a tokenizer over UTF-8 bytes.
+    ///
+    /// The bytes are MOVED in: no copy, no decode.
+    ///
+    /// Fails:   never.
+    INIT(binary[] utf8) {
+        .scan := CREATE ByteScanner(utf8)
+        .wsSet := whitespaceSet()
+        .stopSet := stringStopSet()
+        .tokStart = 0
+        .state = S_VALUE
+        .kinds := CREATE(16)
+        .open = 0
+        .closer = 0
+        .inObject = FALSE
+        .hasPeek = FALSE
+        .peeked = JsonToken.END_OF_INPUT
+        .failed = FALSE
+        .failText := ""
+        .failAt = 0
+        .failReason := ""
+        .errSet = FALSE
+        .errAt = -1
+        .errReason := ""
+        .unesc := CREATE(256)
+        .strOff = 0
+        .strLen = 0
+        .strDecoded = FALSE
+        .numStart = 0
+        .numEnd = 0
+        .numFloat = FALSE
+        .numDigits = 0
+    }
+
+    // ── tokens ──────────────────────────────────────────────────────────────
+    //
+    // The hot path returns plain values. A failure is recorded in `failed` / `failText`
+    // (fail()) and the caller checks `failed`; only the public next() and peek() turn that
+    // into a pipe. A STATUS carries a message buffer, so returning one through every layer
+    // of every token costs more than the token.
+
+    /// Reads the next token.
+    ///
+    /// A KEY or STRING carries its text (text(), textIs()); a NUMBER its value (int64Value() and
+    /// the rest), each until the next call.
+    ///
+    /// Cost:    O(length of the token, plus the whitespace and comma before it).
+    /// Fails:   STATUS FAILURE when the input is not JSON at this point, saying what was
+    ///          expected and where. Every later call returns the same FAILURE.
+    MODIFY METHOD next() RETURNS (JsonToken t | STATUS status) {
+        t = step()
+        IF .failed THEN {
+            status = replay()
+            RETURN (status)
+        }
+        RETURN (t)
+    }
+
+    /// The token next() will return, without consuming it.
+    ///
+    /// Fails:   STATUS FAILURE as next() does; the failure is kept, so next() returns it too.
+    MODIFY METHOD peek() RETURNS (JsonToken t | STATUS status) {
+        t = peekStep()
+        IF .failed THEN {
+            status = replay()
+            RETURN (status)
+        }
+        RETURN (t)
+    }
+
+    /// next() without the pipe.
+    ///
+    /// For the readers in this module: the token, or END_OF_INPUT with `failed` set (check
+    /// hasFailed()).
+    ///
+    /// Fails:   never; a failure is recorded in `failed`, not returned.
+    INTERNAL MODIFY METHOD step() RETURNS JsonToken {
+        IF .failed THEN { RETURN (JsonToken.END_OF_INPUT) }
+        IF .hasPeek THEN {
+            .hasPeek = FALSE
+            RETURN (.peeked)
+        }
+        RETURN (advance())
+    }
+
+    /// peek() without the pipe.
+    ///
+    /// As step() is next() without it.
+    ///
+    /// Fails:   never; a failure is recorded in `failed`, not returned.
+    INTERNAL MODIFY METHOD peekStep() RETURNS JsonToken {
+        JsonToken t = step()
+        IF NOT .failed THEN {
+            .peeked = t
+            .hasPeek = TRUE
+        }
+        RETURN (t)
+    }
+
+    /// Whether a step has failed.
+    ///
+    /// failure() is why.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD hasFailed() RETURNS boolean {
+        RETURN (.failed)
+    }
+
+    /// The failure a step recorded, as a STATUS.
+    ///
+    /// Expects: hasFailed() is TRUE; otherwise the FAILURE carries an empty message.
+    /// Fails:   never; the FAILURE is its value.
+    INTERNAL MODIFY METHOD failure() RETURNS STATUS {
+        RETURN (replay())
+    }
+
+    /// The number of containers open at the cursor.
+    ///
+    /// The push walker holds its nesting on the call stack, so this counts only the containers
+    /// opened by next() and peek().
+    ///
+    /// Returns: 0 before and after the top-level value.
+    /// Fails:   never.
+    METHOD depth() RETURNS int64 {
+        RETURN (.open)
+    }
+
+    /// Records a failure at the cursor.
+    ///
+    /// Returns: END_OF_INPUT, the token callers see with it.
+    /// Cost:    O(cursor), for the line and column.
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD fail(REFERENCE String message) RETURNS JsonToken {
+        .failed = TRUE
+        .failText := errorText(.scan.pos, message)
+        keepSticky(.scan.pos, message)
+        RETURN (JsonToken.END_OF_INPUT)
+    }
+
+    /// Records a failure at the cursor, for the scanners that answer whether they succeeded.
+    ///
+    /// Returns: FALSE.
+    /// Cost:    O(cursor), for the line and column.
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD failScan(REFERENCE String message) RETURNS boolean {
+        .failed = TRUE
+        .failText := errorText(.scan.pos, message)
+        keepSticky(.scan.pos, message)
+        RETURN (FALSE)
+    }
+
+    /// Reads the next token by the state machine.
+    ///
+    /// The only method that moves through the grammar.
+    ///
+    /// Expects: no token is peeked and no failure is recorded (step() checks both).
+    /// Returns: the token, or END_OF_INPUT with the failure recorded.
+    /// Fails:   never; a malformed input is recorded through fail().
+    PRIVATE MODIFY METHOD advance() RETURNS JsonToken {
+        skipWhitespace()
+        .tokStart = .scan.pos
+        int32 st = .state
+        // The common states first: a member's value, then what follows a value.
+        IF st == S_MEMBER_VALUE THEN {
+            IF .scan.pos >= .scan.data.length THEN { RETURN (fail("unexpected end of input")) }
+            RETURN (valueToken())
+        }
+        IF st == S_AFTER_VALUE THEN {
+            IF .scan.pos >= .scan.data.length THEN { RETURN (fail(("unterminated $1")->format(containerWord()))) }
+            binary sep = .scan.data[.scan.pos]
+            IF sep == .closer THEN { RETURN (closeContainer()) }
+            IF sep != COMMA THEN { RETURN (fail(("expected ',' in $1")->format(containerWord()))) }
+            .scan.pos = .scan.pos + 1
+            skipWhitespace()
+            .tokStart = .scan.pos
+            IF .inObject THEN { st = S_OBJECT_NEXT }
+            ELSE { st = S_ARRAY_NEXT }
+            .state = st
+        }
+        ELSE IF st == S_DONE THEN {
+            IF .scan.pos < .scan.data.length THEN { RETURN (fail("trailing content after JSON value")) }
+            RETURN (JsonToken.END_OF_INPUT)
+        }
+        ELSE IF st == S_VALUE THEN {
+            IF .scan.pos >= .scan.data.length THEN { RETURN (fail("unexpected end of input")) }
+            RETURN (valueToken())
+        }
+        // Inside a container, at its first entry or after a comma.
+        IF .scan.pos >= .scan.data.length THEN { RETURN (fail(("unterminated $1")->format(containerWord()))) }
+        binary c = .scan.data[.scan.pos]
+        IF c == .closer THEN {
+            IF (st == S_ARRAY_FIRST) OR (st == S_OBJECT_FIRST) THEN { RETURN (closeContainer()) }
+            RETURN (fail(("trailing ',' in $1")->format(containerWord())))
+        }
+        IF c == COMMA THEN { RETURN (fail(("unexpected ',' in $1")->format(containerWord()))) }
+        IF .inObject THEN { RETURN (keyToken()) }
+        RETURN (valueToken())
+    }
+
+    /// The value token starting at the cursor.
+    ///
+    /// Expects: the cursor is on the value's first byte, inside the input (the callers check
+    ///          the end first).
+    /// Returns: the token, or END_OF_INPUT with the failure recorded.
+    /// Fails:   never; a malformed value is recorded through fail().
+    PRIVATE MODIFY METHOD valueToken() RETURNS JsonToken {
+        binary c = .scan.data[.scan.pos]
+        IF c == LBRACE THEN {
+            openContainer(K_OBJECT)
+            .state = S_OBJECT_FIRST
+            RETURN (JsonToken.BEGIN_OBJECT)
+        }
+        IF c == LBRACKET THEN {
+            openContainer(K_ARRAY)
+            .state = S_ARRAY_FIRST
+            RETURN (JsonToken.BEGIN_ARRAY)
+        }
+        IF c == QUOTE THEN {
+            IF NOT scanString() THEN { RETURN (JsonToken.END_OF_INPUT) }
+            valueDone()
+            RETURN (JsonToken.STRING)
+        }
+        IF c == LOWER_T THEN {
+            IF NOT matchTrue() THEN { RETURN (fail("expected 'true'")) }
+            valueDone()
+            RETURN (JsonToken.TRUE_LITERAL)
+        }
+        IF c == LOWER_F THEN {
+            IF NOT matchFalse() THEN { RETURN (fail("expected 'false'")) }
+            valueDone()
+            RETURN (JsonToken.FALSE_LITERAL)
+        }
+        IF c == LOWER_N THEN {
+            IF NOT matchNull() THEN { RETURN (fail("expected 'null'")) }
+            valueDone()
+            RETURN (JsonToken.NULL_LITERAL)
+        }
+        IF (c == MINUS) OR ((c >= DIGIT_0) AND (c <= DIGIT_9)) THEN {
+            IF NOT scanNumber() THEN { RETURN (JsonToken.END_OF_INPUT) }
+            valueDone()
+            RETURN (JsonToken.NUMBER)
+        }
+        RETURN (fail("unexpected character"))
+    }
+
+    /// A member's key, and the colon after it.
+    ///
+    /// Expects: the cursor is inside the input, on a byte that should be the key's opening
+    ///          quote.
+    /// Returns: KEY, or END_OF_INPUT with the failure recorded.
+    /// Fails:   never; a bad key or a missing `:` is recorded through fail().
+    PRIVATE MODIFY METHOD keyToken() RETURNS JsonToken {
+        IF .scan.data[.scan.pos] != QUOTE THEN { RETURN (fail("expected string key")) }
+        IF NOT scanString() THEN { RETURN (JsonToken.END_OF_INPUT) }
+        skipWhitespace()
+        IF (.scan.pos >= .scan.data.length) OR (.scan.data[.scan.pos] != COLON) THEN { RETURN (fail("expected ':' after key")) }
+        .scan.pos = .scan.pos + 1
+        .state = S_MEMBER_VALUE
+        RETURN (JsonToken.KEY)
+    }
+
+    /// Steps past `{` or `[` and records the container it opens.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD openContainer(int32 kind) {
+        .scan.pos = .scan.pos + 1
+        IF .open < .kinds.length THEN { .kinds[.open] = kind }
+        ELSE { .kinds[.kinds.length] = kind }
+        .open = .open + 1
+        innermost(kind)
+    }
+
+    /// Records the innermost container's kind.
+    ///
+    /// So a token can be checked against it without reading the stack.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD innermost(int32 kind) {
+        IF kind == K_OBJECT THEN {
+            .inObject = TRUE
+            .closer = RBRACE
+        }
+        ELSE {
+            .inObject = FALSE
+            .closer = RBRACKET
+        }
+    }
+
+    /// Steps past the close of the innermost container.
+    ///
+    /// The cursor is on it.
+    ///
+    /// Returns: END_OBJECT or END_ARRAY.
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD closeContainer() RETURNS JsonToken {
+        .scan.pos = .scan.pos + 1
+        boolean wasObject = .inObject
+        .open = .open - 1
+        IF .open > 0 THEN { innermost(.kinds[.open - 1]) }
+        valueDone()
+        IF wasObject THEN { RETURN (JsonToken.END_OBJECT) }
+        RETURN (JsonToken.END_ARRAY)
+    }
+
+    /// Marks a value complete.
+    ///
+    /// What may follow it depends on whether a container is open.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD valueDone() {
+        IF .open == 0 THEN { .state = S_DONE }
+        ELSE { .state = S_AFTER_VALUE }
+    }
+
+    /// The innermost container's name, for error messages only.
+    ///
+    /// Returns: "object" or "array".
+    /// Fails:   never.
+    PRIVATE METHOD containerWord() RETURNS String {
+        IF .inObject THEN { RETURN ("object") }
+        RETURN ("array")
+    }
+
+    /// Whether t can start a value.
+    ///
+    /// Rather than close a container, name a member or end the input.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD startsValue(JsonToken t) RETURNS boolean {
+        RETURN ((t != JsonToken.END_OBJECT) AND (t != JsonToken.END_ARRAY) AND (t != JsonToken.KEY) AND (t != JsonToken.END_OF_INPUT))
+    }
+
+    /// Steps over one whole value, whatever it is, validating it as next() does.
+    ///
+    /// Used where a reader does not want a value (an unknown key's).
+    ///
+    /// Fails:   STATUS FAILURE when the value is malformed, or when no value comes next.
+    MODIFY METHOD skipValue() RETURNS STATUS {
+        JsonToken t = step()
+        IF .failed THEN { RETURN (replay()) }
+        IF NOT startsValue(t) THEN { RETURN (errorAtToken("expected a value")) }
+        IF (t == JsonToken.BEGIN_OBJECT) OR (t == JsonToken.BEGIN_ARRAY) THEN {
+            int64 outer = .open - 1
+            WHILE .open > outer DO {
+                t = step()
+                IF .failed THEN { RETURN (replay()) }
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Reads one whole value and pushes its events into sink.
+    ///
+    /// Keys and strings go as UTF-8 windows (putKeyBytes / putStringBytes), numbers as
+    /// putInt64 / putFloat64 where they fit and putNumber otherwise.
+    ///
+    /// Cost:    O(n) in the size of the value.
+    /// Fails:   STATUS FAILURE when the value is malformed, when no value comes next, or
+    ///          when sink refuses an event; a refused beginObject, beginArray or key reads
+    ///          "JsonReader: beginObject" / "JsonReader: beginArray" / "JsonReader: putKey",
+    ///          not the sink's reason.
+    MODIFY METHOD read(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        // A value that starts fresh (nothing peeked, at the top or as a member's value) goes through
+        // the walker, which pushes as it recognises; any other position takes the token loop below.
+        IF (NOT .failed) AND (NOT .hasPeek) AND ((.state == S_VALUE) OR (.state == S_MEMBER_VALUE)) THEN {
+            skipWhitespace()
+            .tokStart = .scan.pos
+            STATUS ws = walkValue(sink)
+            IF ws IS FAILURE THEN { RETURN (ws) }
+            valueDone()
+            RETURN (SUCCESS)
+        }
+        JsonToken t = step()
+        IF .failed THEN { RETURN (replay()) }
+        IF NOT startsValue(t) THEN { RETURN (errorAtToken("expected a value")) }
+        int64 outer = .open
+        IF (t == JsonToken.BEGIN_OBJECT) OR (t == JsonToken.BEGIN_ARRAY) THEN { outer = .open - 1 }
+        // Inside the value nothing has been peeked, so the loop calls advance() itself; a
+        // failure comes back as END_OF_INPUT, which a well-formed value never yields here.
+        REPEAT {
+            STATUS es = emit(t, sink)
+            IF es IS FAILURE THEN { RETURN (es) }
+            IF .open == outer THEN { BREAK }
+            t = advance()
+            IF t == JsonToken.END_OF_INPUT THEN { RETURN (replay()) }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Records a failure at the cursor for the walker.
+    ///
+    /// Returns: that failure, as a STATUS.
+    /// Cost:    O(cursor), for the line and column.
+    /// Fails:   never; the FAILURE is its value.
+    PRIVATE MODIFY METHOD walkFail(REFERENCE String message) RETURNS STATUS {
+        .failed = TRUE
+        .failText := errorText(.scan.pos, message)
+        keepSticky(.scan.pos, message)
+        RETURN (replay())
+    }
+
+    /// The walker: one whole value at the cursor, its events pushed into sink.
+    ///
+    /// Whitespace is already skipped; the events are pushed as the value is recognised.
+    /// Structure is held by the call stack, not `state`, so it stores nothing between tokens:
+    /// it recurses once per nesting level, with no depth limit. Its errors are the state
+    /// machine's, word for word.
+    ///
+    /// Fails:   STATUS FAILURE when the value is malformed (also recorded) or sink refuses an
+    ///          event.
+    PRIVATE MODIFY METHOD walkValue(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        IF .scan.pos >= .scan.data.length THEN { RETURN (walkFail("unexpected end of input")) }
+        binary c = .scan.data[.scan.pos]
+        IF c == QUOTE THEN {
+            IF NOT scanString() THEN { RETURN (replay()) }
+            IF .strDecoded THEN { RETURN (sink->putStringBytes(.unesc, .strOff, .strLen)) }
+            RETURN (sink->putStringBytes(.scan.data, .strOff, .strLen))
+        }
+        IF (c == MINUS) OR ((c >= DIGIT_0) AND (c <= DIGIT_9)) THEN {
+            IF NOT scanNumber() THEN { RETURN (replay()) }
+            RETURN (emit(JsonToken.NUMBER, sink))
+        }
+        IF c == LBRACE THEN { RETURN (walkObject(sink)) }
+        IF c == LBRACKET THEN { RETURN (walkArray(sink)) }
+        IF c == LOWER_T THEN {
+            IF NOT matchTrue() THEN { RETURN (walkFail("expected 'true'")) }
+            RETURN (sink->putBool(TRUE))
+        }
+        IF c == LOWER_F THEN {
+            IF NOT matchFalse() THEN { RETURN (walkFail("expected 'false'")) }
+            RETURN (sink->putBool(FALSE))
+        }
+        IF c == LOWER_N THEN {
+            IF NOT matchNull() THEN { RETURN (walkFail("expected 'null'")) }
+            RETURN (sink->putNull())
+        }
+        RETURN (walkFail("unexpected character"))
+    }
+
+    /// The walker's object.
+    ///
+    /// The cursor is on its `{`.
+    ///
+    /// Fails:   STATUS FAILURE when the object is malformed (also recorded), or when sink
+    ///          refuses an event; a refused beginObject or key reads "JsonReader: beginObject"
+    ///          / "JsonReader: putKey" and is not recorded.
+    PRIVATE MODIFY METHOD walkObject(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        .scan.pos = .scan.pos + 1
+        IF sink->beginObject() IS FAILURE THEN { RETURN (refused("JsonReader: beginObject")) }
+        skipWhitespace()
+        IF .scan.pos >= .scan.data.length THEN { RETURN (walkFail("unterminated object")) }
+        IF .scan.data[.scan.pos] == RBRACE THEN {
+            .scan.pos = .scan.pos + 1
+            RETURN (sink->endObject())
+        }
+        IF .scan.data[.scan.pos] == COMMA THEN { RETURN (walkFail("unexpected ',' in object")) }
+        REPEAT {
+            IF .scan.data[.scan.pos] != QUOTE THEN { RETURN (walkFail("expected string key")) }
+            IF NOT scanString() THEN { RETURN (replay()) }
+            STATUS ks = SUCCESS
+            IF .strDecoded THEN { ks = sink->putKeyBytes(.unesc, .strOff, .strLen) }
+            ELSE { ks = sink->putKeyBytes(.scan.data, .strOff, .strLen) }
+            IF ks IS FAILURE THEN { RETURN (refused("JsonReader: putKey")) }
+            skipWhitespace()
+            IF (.scan.pos >= .scan.data.length) OR (.scan.data[.scan.pos] != COLON) THEN { RETURN (walkFail("expected ':' after key")) }
+            .scan.pos = .scan.pos + 1
+            skipWhitespace()
+            STATUS vs = walkValue(sink)
+            IF vs IS FAILURE THEN { RETURN (vs) }
+            skipWhitespace()
+            IF .scan.pos >= .scan.data.length THEN { RETURN (walkFail("unterminated object")) }
+            binary sep = .scan.data[.scan.pos]
+            IF sep == RBRACE THEN {
+                .scan.pos = .scan.pos + 1
+                RETURN (sink->endObject())
+            }
+            IF sep != COMMA THEN { RETURN (walkFail("expected ',' in object")) }
+            .scan.pos = .scan.pos + 1
+            skipWhitespace()
+            IF .scan.pos >= .scan.data.length THEN { RETURN (walkFail("unterminated object")) }
+            IF .scan.data[.scan.pos] == RBRACE THEN { RETURN (walkFail("trailing ',' in object")) }
+            IF .scan.data[.scan.pos] == COMMA THEN { RETURN (walkFail("unexpected ',' in object")) }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// The walker's array.
+    ///
+    /// The cursor is on its `[`.
+    ///
+    /// Fails:   STATUS FAILURE when the array is malformed (also recorded), or when sink
+    ///          refuses an event; a refused beginArray reads "JsonReader: beginArray" and is
+    ///          not recorded.
+    PRIVATE MODIFY METHOD walkArray(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        .scan.pos = .scan.pos + 1
+        IF sink->beginArray() IS FAILURE THEN { RETURN (refused("JsonReader: beginArray")) }
+        skipWhitespace()
+        IF .scan.pos >= .scan.data.length THEN { RETURN (walkFail("unterminated array")) }
+        IF .scan.data[.scan.pos] == RBRACKET THEN {
+            .scan.pos = .scan.pos + 1
+            RETURN (sink->endArray())
+        }
+        IF .scan.data[.scan.pos] == COMMA THEN { RETURN (walkFail("unexpected ',' in array")) }
+        REPEAT {
+            STATUS vs = walkValue(sink)
+            IF vs IS FAILURE THEN { RETURN (vs) }
+            skipWhitespace()
+            IF .scan.pos >= .scan.data.length THEN { RETURN (walkFail("unterminated array")) }
+            binary sep = .scan.data[.scan.pos]
+            IF sep == RBRACKET THEN {
+                .scan.pos = .scan.pos + 1
+                RETURN (sink->endArray())
+            }
+            IF sep != COMMA THEN { RETURN (walkFail("expected ',' in array")) }
+            .scan.pos = .scan.pos + 1
+            skipWhitespace()
+            IF .scan.pos >= .scan.data.length THEN { RETURN (walkFail("unterminated array")) }
+            IF .scan.data[.scan.pos] == RBRACKET THEN { RETURN (walkFail("trailing ',' in array")) }
+            IF .scan.data[.scan.pos] == COMMA THEN { RETURN (walkFail("unexpected ',' in array")) }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Pushes one token's event into sink.
+    ///
+    /// Numbers go out typed where they can: putInt64 for an integer of at most 18 digits,
+    /// putFloat64 for a float on the fast path, putNumber otherwise.
+    ///
+    /// Expects: t is the token just read, so its payload is current; never END_OF_INPUT
+    ///          (it would push a null).
+    /// Fails:   STATUS FAILURE when sink refuses the event (a refused beginObject, beginArray
+    ///          or key reads "JsonReader: ..."), or when a number converts by no rule.
+    PRIVATE MODIFY METHOD emit(JsonToken t, MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        IF t == JsonToken.STRING THEN {
+            IF .strDecoded THEN { RETURN (sink->putStringBytes(.unesc, .strOff, .strLen)) }
+            RETURN (sink->putStringBytes(.scan.data, .strOff, .strLen))
+        }
+        IF t == JsonToken.KEY THEN {
+            STATUS ks = SUCCESS
+            IF .strDecoded THEN { ks = sink->putKeyBytes(.unesc, .strOff, .strLen) }
+            ELSE { ks = sink->putKeyBytes(.scan.data, .strOff, .strLen) }
+            IF ks IS FAILURE THEN { RETURN (refused("JsonReader: putKey")) }
+            RETURN (SUCCESS)
+        }
+        IF t == JsonToken.NUMBER THEN {
+            // The common cases go out typed, with no `number` built.
+            IF (NOT .numFloat) AND (.numDigits <= 18) THEN { RETURN (sink->putInt64(strtoll(.numStart, .numEnd))) }
+            IF .numFloat AND strtodFast(.numStart, .numEnd) THEN {
+                float64 fast = $=
+                RETURN (sink->putFloat64(fast))
+            }
+            IF numberAt(.numStart, .numEnd, .numFloat) THEN {
+                number n = $=
+                RETURN (sink->putNumber(n))
+            }
+            ELSE { RETURN (FAILURE($!)) }
+        }
+        IF t == JsonToken.BEGIN_OBJECT THEN {
+            IF sink->beginObject() IS FAILURE THEN { RETURN (refused("JsonReader: beginObject")) }
+            RETURN (SUCCESS)
+        }
+        IF t == JsonToken.END_OBJECT THEN { RETURN (sink->endObject()) }
+        IF t == JsonToken.BEGIN_ARRAY THEN {
+            IF sink->beginArray() IS FAILURE THEN { RETURN (refused("JsonReader: beginArray")) }
+            RETURN (SUCCESS)
+        }
+        IF t == JsonToken.END_ARRAY THEN { RETURN (sink->endArray()) }
+        IF t == JsonToken.TRUE_LITERAL THEN { RETURN (sink->putBool(TRUE)) }
+        IF t == JsonToken.FALSE_LITERAL THEN { RETURN (sink->putBool(FALSE)) }
+        RETURN (sink->putNull())
+    }
+
+    /// Demands the end of the input once the top-level value has been read.
+    ///
+    /// Fails:   STATUS FAILURE ("trailing content after JSON value") when anything but
+    ///          whitespace remains, or the value is not complete; the recorded failure
+    ///          when one is pending.
+    MODIFY METHOD expectEnd() RETURNS STATUS {
+        IF (.state != S_DONE) AND (NOT .failed) THEN {
+            skipWhitespace()
+            RETURN (errorAt("trailing content after JSON value"))
+        }
+        JsonToken t = step()
+        IF .failed THEN { RETURN (replay()) }
+        IF t == JsonToken.END_OF_INPUT THEN { RETURN (SUCCESS) }
+        RETURN (errorAtToken("trailing content after JSON value"))
+    }
+
+    /// Whether the cursor is past the last byte.
+    ///
+    /// Whitespace is not skipped first. A token read ahead by peek() counts as not yet read.
+    ///
+    /// Fails:   never.
+    METHOD atEnd() RETURNS boolean {
+        IF .hasPeek AND (.peeked != JsonToken.END_OF_INPUT) THEN { RETURN (FALSE) }
+        RETURN (.scan.pos >= .scan.data.length)
+    }
+
+    /// Reads the next KEY when its UTF-8 bytes are name[off, off + len), spelled without escapes.
+    ///
+    /// When so it reads the key and its colon and returns TRUE, as next() would have. Otherwise
+    /// it returns FALSE and moves nothing, so next() reads (or reports) whatever is there. This
+    /// is the fast path for keys that arrive in the order a reader expects them.
+    ///
+    /// Expects: name[off, off + len) lies within name.
+    /// Cost:    O(len).
+    /// Fails:   never; PANIC IndexOutOfBoundsError when the window runs past name.
+    MODIFY METHOD nextKeyIs(REFERENCE binary[] name, int64 off, int64 len) RETURNS boolean {
+        IF .failed OR .hasPeek OR (.open == 0) THEN { RETURN (FALSE) }
+        IF .kinds[.open - 1] != K_OBJECT THEN { RETURN (FALSE) }
+        IF (.state != S_OBJECT_FIRST) AND (.state != S_OBJECT_NEXT) AND (.state != S_AFTER_VALUE) THEN { RETURN (FALSE) }
+        int64 savedPos = .scan.pos
+        skipWhitespace()
+        IF .state == S_AFTER_VALUE THEN {
+            IF (.scan.pos >= .scan.data.length) OR (.scan.data[.scan.pos] != COMMA) THEN {
+                .scan.pos = savedPos
+                RETURN (FALSE)
+            }
+            .scan.pos = .scan.pos + 1
+            skipWhitespace()
+        }
+        int64 at = .scan.pos
+        int64 first = at + 1
+        int64 close = first + len
+        IF (close >= .scan.data.length) OR (.scan.data[at] != QUOTE) OR (.scan.data[close] != QUOTE) THEN {
+            .scan.pos = savedPos
+            RETURN (FALSE)
+        }
+        FOR j = 0 UNTIL len {
+            IF .scan.data[first + j] != name[off + j] THEN {
+                .scan.pos = savedPos
+                RETURN (FALSE)
+            }
+        }
+        .scan.pos = close + 1
+        skipWhitespace()
+        IF (.scan.pos >= .scan.data.length) OR (.scan.data[.scan.pos] != COLON) THEN {
+            .scan.pos = savedPos
+            RETURN (FALSE)
+        }
+        .scan.pos = .scan.pos + 1
+        .tokStart = at
+        .strOff = first
+        .strLen = len
+        .strDecoded = FALSE
+        .state = S_MEMBER_VALUE
+        RETURN (TRUE)
+    }
+
+    // ── whitespace and literals ────────────────────────────────────────────
+
+    /// Moves the cursor past spaces, tabs, line feeds and carriage returns.
+    ///
+    /// The byte at the cursor is checked first: between tokens there is usually no whitespace
+    /// at all, and a byte above the space cannot be any of the four, so the scanner is called
+    /// only for a run.
+    ///
+    /// Cost:    O(run length).
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD skipWhitespace() {
+        int64 p = .scan.pos
+        IF (p >= .scan.data.length) OR (.scan.data[p] > SPACE) THEN { RETURN }
+        int64 run = .scan->skipIn(.wsSet)
+    }
+
+    /// The four bytes JSON allows between tokens.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD whitespaceSet() RETURNS binary[] {
+        binary[] set := CREATE(4)
+        set[0] = SPACE
+        set[1] = TAB
+        set[2] = LF
+        set[3] = CR
+        RETURN (set)
+    }
+
+    /// The bytes that end a string's run of plain bytes.
+    ///
+    /// Its closing quote and an escape.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD stringStopSet() RETURNS binary[] {
+        binary[] set := CREATE(2)
+        set[0] = QUOTE
+        set[1] = BACKSLASH
+        RETURN (set)
+    }
+
+    /// Whether `true` is at the cursor.
+    ///
+    /// Steps past it when so. Bytes 1 to 3 are compared; the caller has checked byte 0.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD matchTrue() RETURNS boolean {
+        IF (.scan.pos + 4) > .scan.data.length THEN { RETURN (FALSE) }
+        IF (.scan.data[.scan.pos + 1] != LOWER_R) OR (.scan.data[.scan.pos + 2] != LOWER_U) OR (.scan.data[.scan.pos + 3] != LOWER_E) THEN { RETURN (FALSE) }
+        .scan.pos = .scan.pos + 4
+        RETURN (TRUE)
+    }
+
+    /// Whether `false` is at the cursor.
+    ///
+    /// Steps past it when so. Bytes 1 to 4 are compared; the caller has checked byte 0.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD matchFalse() RETURNS boolean {
+        IF (.scan.pos + 5) > .scan.data.length THEN { RETURN (FALSE) }
+        IF (.scan.data[.scan.pos + 1] != LOWER_A) OR (.scan.data[.scan.pos + 2] != LOWER_L) OR (.scan.data[.scan.pos + 3] != LOWER_S) OR (.scan.data[.scan.pos + 4] != LOWER_E) THEN { RETURN (FALSE) }
+        .scan.pos = .scan.pos + 5
+        RETURN (TRUE)
+    }
+
+    /// Whether `null` is at the cursor.
+    ///
+    /// Steps past it when so. Bytes 1 to 3 are compared; the caller has checked byte 0.
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD matchNull() RETURNS boolean {
+        IF (.scan.pos + 4) > .scan.data.length THEN { RETURN (FALSE) }
+        IF (.scan.data[.scan.pos + 1] != LOWER_U) OR (.scan.data[.scan.pos + 2] != LOWER_L) OR (.scan.data[.scan.pos + 3] != LOWER_L) THEN { RETURN (FALSE) }
+        .scan.pos = .scan.pos + 4
+        RETURN (TRUE)
+    }
+
+    // ── numbers: scanned and converted on the bytes ───────────────────────
+
+    /// Scans the number at the cursor by the RFC 8259 grammar.
+    ///
+    /// The grammar is `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`. It leaves the cursor
+    /// after the number and records it as the NUMBER payload. Every number goes through here, so
+    /// the converters behind it only ever see an optional leading `-`, digits, and at most one
+    /// `.` and one exponent.
+    ///
+    /// Returns: TRUE with the payload recorded.
+    /// Cost:    O(length of the number).
+    /// Fails:   FALSE, the failure recorded at the offending byte: no digit after the `-`; a `.` or
+    ///          exponent with no digit after it; a number that runs on into a byte only a
+    ///          number could hold (`007`, `1.5.5`, `1-2`).
+    PRIVATE MODIFY METHOD scanNumber() RETURNS boolean {
+        int64 start = .scan.pos
+        int64 p = .scan.pos
+        int64 n = .scan.data.length
+        IF (p < n) AND (.scan.data[p] == MINUS) THEN { p = p + 1 }
+        int64 intStart = p
+        IF (p >= n) OR (NOT isDigit(.scan.data[p])) THEN {
+            .scan.pos = p
+            RETURN (failScan("expected digit in number"))
+        }
+        // A leading 0 is the whole integer part; any digit after it is refused below.
+        IF .scan.data[p] == DIGIT_0 THEN { p = p + 1 }
+        ELSE { p = skipDigits(p) }
+        int64 intDigits = p - intStart
+        boolean isFlt = FALSE
+        IF (p < n) AND (.scan.data[p] == DOT) THEN {
+            isFlt = TRUE
+            int64 frac = skipDigits(p + 1)
+            IF frac == (p + 1) THEN {
+                .scan.pos = frac
+                RETURN (failScan("expected digit after '.' in number"))
+            }
+            p = frac
+        }
+        IF (p < n) AND ((.scan.data[p] == LOWER_E) OR (.scan.data[p] == UPPER_E)) THEN {
+            isFlt = TRUE
+            p = p + 1
+            IF (p < n) AND ((.scan.data[p] == PLUS) OR (.scan.data[p] == MINUS)) THEN { p = p + 1 }
+            int64 exp = skipDigits(p)
+            IF exp == p THEN {
+                .scan.pos = p
+                RETURN (failScan("expected digit in exponent"))
+            }
+            p = exp
+        }
+        .scan.pos = p
+        IF p < n THEN {
+            binary c = .scan.data[p]
+            IF isDigit(c) OR (c == DOT) OR (c == LOWER_E) OR (c == UPPER_E) OR (c == PLUS) OR (c == MINUS) THEN {
+                RETURN (failScan("malformed number"))
+            }
+        }
+        .numStart = start
+        .numEnd = p
+        .numFloat = isFlt
+        .numDigits = intDigits
+        RETURN (TRUE)
+    }
+
+    /// Whether c is an ASCII decimal digit.
+    ///
+    /// Fails:   never.
+    PRIVATE METHOD isDigit(binary c) RETURNS boolean {
+        RETURN ((c >= DIGIT_0) AND (c <= DIGIT_9))
+    }
+
+    /// The index of the first byte at or after from that is not a decimal digit.
+    ///
+    /// Leaves the cursor there.
+    ///
+    /// Cost:    O(digits passed).
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD skipDigits(int64 from) RETURNS int64 {
+        .scan->moveTo(from)
+        int64 run = .scan->takeDigits()
+        RETURN (.scan.pos)
+    }
+
+    /// Whether the NUMBER just read is an integer of at most 18 digits.
+    ///
+    /// Such an integer always fits an int64: smallInt() reads it with no conversion that can fail.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD isSmallInt() RETURNS boolean {
+        RETURN ((NOT .numFloat) AND (.numDigits <= 18))
+    }
+
+    /// The NUMBER just read, as an int64.
+    ///
+    /// Expects: a NUMBER was just read and isSmallInt() is TRUE.
+    /// Fails:   never.
+    INTERNAL METHOD smallInt() RETURNS int64 {
+        RETURN (strtoll(.numStart, .numEnd))
+    }
+
+    /// Whether the NUMBER just read has a fraction or an exponent.
+    ///
+    /// Fails:   never.
+    METHOD numberIsFloat() RETURNS boolean {
+        RETURN (.numFloat)
+    }
+
+    /// The NUMBER just read, as an int64.
+    ///
+    /// Expects: a NUMBER was just read.
+    /// Fails:   STATUS FAILURE when it has a fraction or an exponent, or is outside int64.
+    MODIFY METHOD int64Value() RETURNS (int64 v | STATUS status) {
+        IF .numFloat THEN {
+            status = errorAt("expected an integer, got a float")
+            RETURN (status)
+        }
+        // Up to 18 digits cannot overflow an int64.
+        IF .numDigits <= 18 THEN {
+            v = strtoll(.numStart, .numEnd)
+            RETURN (v)
+        }
+        String txt := numberText(.numStart, .numEnd)
+        IF (txt INTO int64) THEN {
+            v = $=
+            RETURN (v)
+        }
+        status = errorAt("integer out of int64 range")
+        RETURN (status)
+    }
+
+    /// The NUMBER just read, as a uint64.
+    ///
+    /// Expects: a NUMBER was just read.
+    /// Fails:   STATUS FAILURE when it is negative (`-0` included), has a fraction or an
+    ///          exponent, or is outside uint64.
+    MODIFY METHOD uint64Value() RETURNS (uint64 v | STATUS status) {
+        IF .scan.data[.numStart] == MINUS THEN {
+            status = errorAtToken("expected a uint64")
+            RETURN (status)
+        }
+        IF .numFloat THEN {
+            status = errorAt("expected an integer, got a float")
+            RETURN (status)
+        }
+        String txt := numberText(.numStart, .numEnd)
+        IF (txt INTO uint64) THEN {
+            v = $=
+            RETURN (v)
+        }
+        status = errorAt("integer out of uint64 range")
+        RETURN (status)
+    }
+
+    /// The NUMBER just read, as a float64.
+    ///
+    /// An integer is converted too.
+    ///
+    /// Expects: a NUMBER was just read.
+    /// Fails:   STATUS FAILURE when no conversion accepts it.
+    MODIFY METHOD float64Value() RETURNS (float64 v | STATUS status) {
+        IF strtodFast(.numStart, .numEnd) THEN {
+            v = $=
+            RETURN (v)
+        }
+        IF slowFloat(.numStart, .numEnd) THEN {
+            v = $=
+            RETURN (v)
+        }
+        status = errorAt("invalid number")
+        RETURN (status)
+    }
+
+    /// The NUMBER just read, as a `number`.
+    ///
+    /// An int64 when it fits, otherwise the kernel's ladder (uint64, then float64).
+    ///
+    /// Expects: a NUMBER was just read.
+    /// Fails:   STATUS FAILURE when no conversion accepts it.
+    MODIFY METHOD numberValue() RETURNS (number v | STATUS status) {
+        IF (NOT .numFloat) AND (.numDigits <= 18) THEN {
+            int64 i = strtoll(.numStart, .numEnd)
+            v = i
+            RETURN (v)
+        }
+        IF numberAt(.numStart, .numEnd, .numFloat) THEN {
+            v = $=
+            RETURN (v)
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+    }
+
+    /// The token [from, to) as a `number`.
+    ///
+    /// An integer of 18 digits or fewer always fits int64, and the callers take that case
+    /// before calling here. An integer takes the kernel's ladder (int64 → uint64 → float64);
+    /// a float goes straight to the float conversions (the fast path, then the kernel's).
+    ///
+    /// Expects: [from, to) is a number scanNumber has checked, and isFlt says whether it has a
+    ///          fraction or an exponent.
+    /// Fails:   STATUS FAILURE ("invalid number") when no conversion accepts the token.
+    PRIVATE MODIFY METHOD numberAt(int64 from, int64 to, boolean isFlt) RETURNS (number value | STATUS status) {
+        IF NOT isFlt THEN {
+            String txt := numberText(from, to)
+            IF (txt INTO int64) THEN {
+                int64 i = $=
+                value = i
+                RETURN (value)
+            }
+            IF (txt INTO uint64) THEN {
+                uint64 u = $=
+                value = u
+                RETURN (value)
+            }
+        }
+        IF strtodFast(from, to) THEN {
+            float64 d = $=
+            value = d
+            RETURN (value)
+        }
+        IF slowFloat(from, to) THEN {
+            float64 d = $=
+            value = d
+            RETURN (value)
+        }
+        status = errorAt("invalid number")
+        RETURN (status)
+    }
+
+    /// The token [from, to) as an int64.
+    ///
+    /// An optional `-`, then every byte read as a digit.
+    ///
+    /// Expects: the token is an optional `-` and 1 to 18 decimal digits (scanNumber has
+    ///          checked it).
+    /// Fails:   never when Expects holds; PANIC MathError for a longer token that leaves
+    ///          int64.
+    PRIVATE METHOD strtoll(int64 from, int64 to) RETURNS int64 {
+        int64 i = from
+        boolean neg = FALSE
+        IF .scan.data[i] == MINUS THEN {
+            neg = TRUE
+            i = i + 1
+        }
+        int64 v = 0
+        WHILE i < to DO {
+            v = (v * 10) + ((.scan.data[i] - DIGIT_0) INTO int64)
+            i = i + 1
+        }
+        IF neg THEN { v = -v }
+        RETURN (v)
+    }
+
+    /// Clinger's fast path: the token [from, to) as a float64.
+    ///
+    /// <= 15 significant digits and |exp10| <= 22 are both exact in binary64, so one IEEE
+    /// multiply or divide is correctly rounded. Every digit counts toward the 15, leading
+    /// zeros included.
+    ///
+    /// Expects: [from, to) is a number scanNumber has checked.
+    /// Fails:   STATUS FAILURE ("outside the fast path") when the token has more than 15
+    ///          digits or |exp10| > 22; it means "outside the fast path", not "malformed".
+    PRIVATE METHOD strtodFast(int64 from, int64 to) RETURNS (float64 value | STATUS status) {
+        int64 i = from
+        boolean neg = FALSE
+        IF .scan.data[i] == MINUS THEN {
+            neg = TRUE
+            i = i + 1
+        }
+        int64 mant = 0
+        int32 digits = 0
+        int32 exp10 = 0
+        WHILE (i < to) AND (.scan.data[i] >= DIGIT_0) AND (.scan.data[i] <= DIGIT_9) DO {
+            IF digits < 18 THEN { mant = (mant * 10) + ((.scan.data[i] - DIGIT_0) INTO int64) }
+            digits = digits + 1
+            i = i + 1
+        }
+        IF (i < to) AND (.scan.data[i] == DOT) THEN {
+            i = i + 1
+            WHILE (i < to) AND (.scan.data[i] >= DIGIT_0) AND (.scan.data[i] <= DIGIT_9) DO {
+                IF digits < 18 THEN { mant = (mant * 10) + ((.scan.data[i] - DIGIT_0) INTO int64) }
+                digits = digits + 1
+                exp10 = exp10 - 1
+                i = i + 1
+            }
+        }
+        IF (i < to) AND ((.scan.data[i] == LOWER_E) OR (.scan.data[i] == UPPER_E)) THEN {
+            i = i + 1
+            boolean expNeg = FALSE
+            IF (i < to) AND (.scan.data[i] == MINUS) THEN {
+                expNeg = TRUE
+                i = i + 1
+            }
+            ELSE IF (i < to) AND (.scan.data[i] == PLUS) THEN { i = i + 1 }
+            int32 e = 0
+            WHILE i < to DO {
+                IF e < 100000 THEN { e = (e * 10) + ((.scan.data[i] - DIGIT_0) INTO int32) }
+                i = i + 1
+            }
+            IF expNeg THEN { e = -e }
+            exp10 = exp10 + e
+        }
+        IF (digits > 15) OR (exp10 < -22) OR (exp10 > 22) THEN {
+            status = FAILURE("outside the fast path")
+            RETURN (status)
+        }
+        float64 d = mant INTO float64
+        float64 scale = 1.0
+        int32 mag = exp10
+        IF mag < 0 THEN { mag = -mag }
+        FOR (int32 k = 0; k < mag; k++) { scale = scale * 10.0 }
+        IF exp10 < 0 THEN { d = d / scale }
+        ELSE { d = d * scale }
+        IF neg THEN { d = -d }
+        value = d
+        RETURN (value)
+    }
+
+    /// The number's bytes as text, for the kernel's full conversions.
+    ///
+    /// Rare: only > 15-digit floats, |exp| > 22, and > 18-digit integers come here.
+    ///
+    /// Cost:    O(to - from).
+    /// Fails:   never.
+    PRIVATE METHOD numberText(int64 from, int64 to) RETURNS String {
+        DynamicString t := CREATE DynamicString()
+        FOR (int64 j = from; j < to; j++) {
+            binary b = .scan.data[j]
+            char32 c = b INTO char32
+            $? = t->append(c)
+        }
+        RETURN (t->toString())
+    }
+
+    /// The token [from, to) as a float64 through the kernel's full text conversion.
+    ///
+    /// Fails:   STATUS FAILURE ("invalid number") when the conversion refuses the text.
+    PRIVATE MODIFY METHOD slowFloat(int64 from, int64 to) RETURNS (float64 value | STATUS status) {
+        String txt := numberText(from, to)
+        IF (txt INTO float64) THEN {
+            value = $=
+            RETURN (value)
+        }
+        status = errorAt("invalid number")
+        RETURN (status)
+    }
+
+    // ── strings ─────────────────────────────────────────────────────────────
+
+    /// Scans the string at the cursor and records it as the KEY / STRING payload.
+    ///
+    /// The cursor is on its opening quote and is left after its closing quote. The payload is
+    /// a window into the input when it has no escape, or its decoded bytes in `unesc` (valid
+    /// until the next string).
+    ///
+    /// Cost:    O(length of the string).
+    /// Fails:   FALSE, the failure recorded, when the string is unterminated, holds a raw
+    ///          control byte (below 0x20), or an escape is bad.
+    PRIVATE MODIFY METHOD scanString() RETURNS boolean {
+        int64 start = .scan.pos + 1                                 // past the opening quote
+        int64 n = .scan.data.length
+        int64 p = start
+        boolean plain = TRUE
+        // One scanner call per run of plain bytes: it stops at the closing quote, a backslash,
+        // or a raw control byte (RFC 8259: U+0000 to U+001F appear in a string only escaped).
+        REPEAT {
+            .scan.pos = p
+            int64 run = .scan->scanTo(.stopSet, SPACE)
+            p = .scan.pos
+            IF p >= n THEN { BREAK }
+            binary c = .scan.data[p]
+            IF c == QUOTE THEN { BREAK }
+            IF c < SPACE THEN { RETURN (failScan("control character in string")) }
+            // A backslash: the byte after it is escaped (decodeInto checks which escape), but a
+            // raw control byte is refused there too.
+            plain = FALSE
+            IF ((p + 1) < n) AND (.scan.data[p + 1] < SPACE) THEN {
+                .scan.pos = p + 1
+                RETURN (failScan("control character in string"))
+            }
+            p = p + 2
+            IF p >= n THEN {
+                p = n
+                BREAK
+            }
+        }
+        .scan.pos = p
+        IF .scan.pos >= .scan.data.length THEN { RETURN (failScan("unterminated string")) }
+        int64 end = .scan.pos
+        .scan.pos = .scan.pos + 1                                             // closing quote
+        IF plain THEN {
+            .strOff = start
+            .strLen = end - start
+            .strDecoded = FALSE
+            RETURN (TRUE)
+        }
+        IF NOT decodeInto(start, end) THEN { RETURN (FALSE) }
+        .strOff = 0
+        .strLen = .unesc.length
+        .strDecoded = TRUE
+        RETURN (TRUE)
+    }
+
+    /// Decodes the escapes of [from, to) into UTF-8 bytes in `unesc`.
+    ///
+    /// \uXXXX is encoded, and surrogate pairs are joined into one scalar.
+    ///
+    /// Cost:    O(to - from).
+    /// Fails:   FALSE, the failure recorded, on a dangling `\`, a `\u` without four hex digits, an
+    ///          unknown escape letter, or an unpaired surrogate: a high `\uD800`–`\uDBFF`
+    ///          not followed by a low `\uDC00`–`\uDFFF`, or a low one on its own.
+    PRIVATE MODIFY METHOD decodeInto(int64 from, int64 to) RETURNS boolean {
+        .unesc->clear()
+        int64 i = from
+        WHILE i < to DO {
+            binary c = .scan.data[i]
+            IF c != BACKSLASH THEN {
+                .unesc[.unesc.length] = c
+                i = i + 1
+            }
+            ELSE {
+                IF (i + 1) >= to THEN { RETURN (failScan("dangling escape")) }
+                binary e = .scan.data[i + 1]
+                i = i + 2
+                IF (e == QUOTE) OR (e == BACKSLASH) OR (e == SLASH) THEN { .unesc[.unesc.length] = e }
+                ELSE IF e == LOWER_B THEN { .unesc[.unesc.length] = 0x08 }
+                ELSE IF e == LOWER_F THEN { .unesc[.unesc.length] = 0x0C }
+                ELSE IF e == LOWER_N THEN { .unesc[.unesc.length] = 0x0A }
+                ELSE IF e == LOWER_R THEN { .unesc[.unesc.length] = 0x0D }
+                ELSE IF e == LOWER_T THEN { .unesc[.unesc.length] = 0x09 }
+                ELSE IF e == LOWER_U THEN {
+                    int32 cp = hex4(i, to)
+                    IF cp < 0 THEN { RETURN (failScan("bad \\u escape")) }
+                    i = i + 4
+                    // A surrogate is half of a scalar: a high one must be followed by a low
+                    // one, and a low one never stands first. The error points at the escape.
+                    IF (cp >= 0xDC00) AND (cp <= 0xDFFF) THEN {
+                        .scan.pos = i - 6
+                        RETURN (failScan("unpaired surrogate in \\u escape"))
+                    }
+                    IF (cp >= 0xD800) AND (cp <= 0xDBFF) THEN {
+                        int32 lo = -1
+                        IF ((i + 6) <= to) AND (.scan.data[i] == BACKSLASH) AND (.scan.data[i + 1] == LOWER_U) THEN { lo = hex4(i + 2, to) }
+                        IF (lo < 0xDC00) OR (lo > 0xDFFF) THEN {
+                            .scan.pos = i - 6
+                            RETURN (failScan("unpaired surrogate in \\u escape"))
+                        }
+                        cp = 0x10000 + ((cp - 0xD800) * 1024) + (lo - 0xDC00)
+                        i = i + 6
+                    }
+                    UTFCodec.appendScalarUTF8(.unesc, cp INTO char32)
+                }
+                ELSE { RETURN (failScan("unknown escape")) }
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    /// Four hex digits at [at, at + 4) as a code unit.
+    ///
+    /// Returns: -1 if any is not hex or the four do not fit before to.
+    /// Fails:   never.
+    PRIVATE METHOD hex4(int64 at, int64 to) RETURNS int32 {
+        IF (at + 4) > to THEN { RETURN (-1) }
+        int32 v = 0
+        FOR (int64 k = 0; k < 4; k++) {
+            binary h = .scan.data[at + k]
+            int32 d = h INTO int32
+            IF (d >= 48) AND (d <= 57) THEN { d = d - 48 }
+            ELSE IF (d >= 97) AND (d <= 102) THEN { d = d - 87 }
+            ELSE IF (d >= 65) AND (d <= 70) THEN { d = d - 55 }
+            ELSE { RETURN (-1) }
+            v = (v * 16) + d
+        }
+        RETURN (v)
+    }
+
+    /// The KEY or STRING just read, escapes decoded, as a String.
+    ///
+    /// Expects: a KEY or STRING was just read.
+    /// Cost:    O(n) in the length of the string.
+    /// Fails:   STATUS FAILURE when it is not valid UTF-8 text.
+    MODIFY METHOD text() RETURNS (String v | STATUS status) {
+        IF .strDecoded THEN {
+            IF utf8Text(.unesc, .strOff, .strLen) THEN {
+                v := $=
+                RETURN (v)
+            }
+        }
+        ELSE {
+            IF utf8Text(.scan.data, .strOff, .strLen) THEN {
+                v := $=
+                RETURN (v)
+            }
+        }
+        status = errorAt("string is not valid UTF-8 text")
+        RETURN (status)
+    }
+
+    /// The length in UTF-8 bytes of the KEY or STRING just read, escapes decoded.
+    ///
+    /// Fails:   never.
+    METHOD textLength() RETURNS int64 {
+        RETURN (.strLen)
+    }
+
+    /// Whether the KEY or STRING just read spells s.
+    ///
+    /// Compared in place: no String is built.
+    ///
+    /// Cost:    O(length of s).
+    /// Fails:   never.
+    METHOD textIs(REFERENCE String s) RETURNS boolean {
+        IF .strDecoded THEN { RETURN (spells(.unesc, .strOff, .strLen, s)) }
+        RETURN (spells(.scan.data, .strOff, .strLen, s))
+    }
+
+    /// Whether the UTF-8 window [off, off + len) spells `name`.
+    ///
+    /// ASCII names compare code point against byte in place; a non-ASCII name is encoded once
+    /// and compared byte for byte.
+    ///
+    /// Expects: the window lies within src.
+    /// Cost:    O(length of name), plus O(len) to encode a non-ASCII name.
+    /// Fails:   never.
+    PRIVATE METHOD spells(REFERENCE binary[] src, int64 off, int64 len, REFERENCE String name) RETURNS boolean {
+        int64 n = name->length()
+        // A code point is at least one byte, so a name longer than the key cannot spell it.
+        IF n > len THEN { RETURN (FALSE) }
+        FOR (int64 i = 0; i < n; i++) {
+            char32 ch = name[i]
+            int64 c = ch INTO int64
+            IF c >= 128 THEN {
+                ByteBuffer utf8 := name INTO ByteBuffer
+                IF utf8->length() != len THEN { RETURN (FALSE) }
+                FOR (int64 j = 0; j < len; j++) {
+                    IF utf8[j] != src[off + j] THEN { RETURN (FALSE) }
+                }
+                RETURN (TRUE)
+            }
+            IF i >= len THEN { RETURN (FALSE) }
+            IF (src[off + i] INTO int64) != c THEN { RETURN (FALSE) }
+        }
+        RETURN (n == len)
+    }
+
+    /// A UTF-8 window as a String, in one pass.
+    ///
+    /// Every byte widens into a char32[], and the lowest and highest byte are kept as it goes
+    /// (two reductions, which vectorize). A highest byte under 0x80 means the window was ASCII;
+    /// a lowest byte at or above 0x20 and a highest below 0x7F mean it holds no control byte
+    /// and no DEL, so every byte is a code point the Tier-1 text rule admits and the array is
+    /// adopted as the String. Any other window — non-ASCII, or ASCII carrying a control byte
+    /// (tab and newline included, which the rule allows) — is decoded by the kernel's UTF-8
+    /// engine and held to the full rule (UTFCodec.decodeUTF8). A window that is not UTF-8 text
+    /// is a FAILURE, never "".
+    ///
+    /// Expects: the window lies within src.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE ("string is not valid UTF-8 text") when the window is not UTF-8
+    ///          text.
+    PRIVATE METHOD utf8Text(REFERENCE binary[] src, int64 off, int64 n) RETURNS (String v | STATUS status) {
+        char32[] cps := CREATE(n)
+        binary low = 0xFF
+        binary high = 0x00
+        FOR i = 0 UNTIL n {
+            binary b = src[off + i]
+            IF b < low THEN { low = b }
+            IF b > high THEN { high = b }
+            cps[cps.length] = b INTO char32
+        }
+        IF (n == 0) OR ((high < 0x7F) AND (low >= 0x20)) THEN {
+            v := CREATE String(cps, n)
+            RETURN (v)
+        }
+        IF UTFCodec.decodeUTF8(src, off, n) THEN {
+            char32[] wide := $=
+            int64 m = wide.length
+            v := CREATE String(wide, m)
+            RETURN (v)
+        }
+        status = FAILURE("string is not valid UTF-8 text")
+        RETURN (status)
+    }
+
+    // ── errors ─────────────────────────────────────────────────────────────
+
+    /// A FAILURE at the start of the last token.
+    ///
+    /// For a token of the wrong kind.
+    ///
+    /// Cost:    O(position), for the line and column.
+    /// Fails:   never; the FAILURE is its value.
+    MODIFY METHOD errorAtToken(REFERENCE String message) RETURNS STATUS {
+        RETURN (errorAtOffset(.tokStart, message))
+    }
+
+    /// A FAILURE at the cursor.
+    ///
+    /// For a byte that does not belong there.
+    ///
+    /// Cost:    O(cursor), for the line and column.
+    /// Fails:   never; the FAILURE is its value.
+    MODIFY METHOD errorAt(REFERENCE String message) RETURNS STATUS {
+        RETURN (errorAtOffset(.scan.pos, message))
+    }
+
+    /// A FAILURE for the byte at `at`.
+    ///
+    /// It reads "Json parse error at line N, col M: <message>". Line and column come from
+    /// ByteScanner.lineAndColumn, which works them out only now, so no advance ever tracks them.
+    ///
+    /// Cost:    O(at).
+    /// Fails:   never; the FAILURE is its value.
+    PRIVATE MODIFY METHOD errorAtOffset(int64 at, REFERENCE String message) RETURNS STATUS {
+        RETURN (FAILURE(errorText(at, message)))
+    }
+
+    /// The text of errorAtOffset's FAILURE, and the record of its parts.
+    ///
+    /// Every positioned failure's text is made here, so this is where its parts are recorded
+    /// as the current failure: the byte offset and the reason. Line and column are worked out
+    /// from the offset only when the text is made and when the parts are asked for (errorParts)
+    /// — never per token.
+    ///
+    /// Cost:    O(at).
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD errorText(int64 at, REFERENCE String message) RETURNS String {
+        DynamicString msg := CREATE DynamicString()
+        $? = msg->append("Json parse error at ")
+        $? = msg->append(.scan->lineAndColumn(at))
+        $? = msg->append(": ")
+        $? = msg->append(message)
+        .errSet = TRUE
+        .errAt = at
+        .errReason := DUPLICATE message
+        RETURN (msg->toString())
+    }
+
+    /// Keeps the parts of the failure that every later call replays (failText's parts).
+    ///
+    /// Fails:   never.
+    PRIVATE MODIFY METHOD keepSticky(int64 at, REFERENCE String message) {
+        .failAt = at
+        .failReason := DUPLICATE message
+    }
+
+    /// The sticky failure again, as a STATUS, with its parts recorded as the current failure.
+    ///
+    /// Fails:   never; the FAILURE is its value.
+    PRIVATE MODIFY METHOD replay() RETURNS STATUS {
+        .errSet = TRUE
+        .errAt = .failAt
+        .errReason := DUPLICATE .failReason
+        RETURN (FAILURE(.failText))
+    }
+
+    /// A FAILURE with no position (the sink refused an event), recorded as the current failure.
+    ///
+    /// Fails:   never; the FAILURE is its value.
+    PRIVATE MODIFY METHOD refused(REFERENCE String message) RETURNS STATUS {
+        .errSet = TRUE
+        .errAt = -1
+        .errReason := DUPLICATE message
+        RETURN (FAILURE(message))
+    }
+
+    /// Forgets the current failure's record, so the next one recorded is this operation's.
+    ///
+    /// The reader calls it as each of its methods that can fail begins.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD clearError() {
+        .errSet = FALSE
+    }
+
+    /// The parts of `failure`, a FAILURE the current operation is returning.
+    ///
+    /// The recorded parts when a site in this tokenizer made it. When none did since
+    /// clearError(), it came from outside — the sink's own FAILURE, passed through — so it has
+    /// no position: line 0, column 0, its message as the reason, recorded as the current
+    /// failure here.
+    ///
+    /// Cost:    O(position of the failure), for the line and column.
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD errorParts(STATUS failure) RETURNS JsonError {
+        IF NOT .errSet THEN {
+            MATCH failure {
+                WHEN SUCCESS: { .errReason := "" }
+                WHEN PARTIAL_SUCCESS(msg): { .errReason := DUPLICATE msg }
+                WHEN FAILURE(msg): { .errReason := DUPLICATE msg }
+            }
+            .errSet = TRUE
+            .errAt = -1
+        }
+        IF .errAt < 0 THEN {
+            JsonError unplaced := CREATE JsonError(0, 0, .errReason)
+            RETURN (unplaced)
+        }
+        JsonError placed := CREATE JsonError(.scan->lineAt(.errAt), .scan->columnAt(.errAt), .errReason)
+        RETURN (placed)
+    }
+}

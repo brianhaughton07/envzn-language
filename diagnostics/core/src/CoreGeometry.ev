@@ -1,0 +1,14 @@
+// diagnostics / core / src/CoreGeometry.ev — a NAMESPACE, reached with '.'
+// (I.F.i(a)).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+NAMESPACE CoreGeometry {
+    METHOD square(int32 v) RETURNS int32 {
+        RETURN (v * v)
+    }
+}

@@ -695,10 +695,13 @@ def _check_recover_catch_type(clause, tstmt, src: str, symbols) -> bool:
              line. src: the source file. symbols: the symbol tables.
     Returns: True when the type resolves and extends Error.
     Mutates: nothing.
-    Fails:   returns False for a clause with no catch type, and for the base `Error`, which E4016
-             (catch-too-broad) judges.
-    Errors:  E2103 when the type resolves to nothing (naming the dependency when qualified); E4027
-             when it does not EXTENDS Error. Each is fatal, so the build fails (through _fire).
+    Fails:   returns False for a clause with no catch type, and for a type that resolves to the
+             kernel's base `Error` or to `ProgramStop`, which E4016 (catch-too-broad) judges.
+    Errors:  E4016, fatal and never skipped by a `.evrc` answer, when the type resolves to the
+             kernel's base Error (any spelling but the bare one, which the parser reports) or to
+             ProgramStop, however spelled. E2103 when the type resolves to nothing (naming the
+             dependency when qualified); E4027 when it does not EXTENDS Error. Each is fatal, so
+             the build fails (through _fire).
     """
     from compiler.analyze.undefined_type_diagnostics import name_resolves
 
@@ -708,10 +711,36 @@ def _check_recover_catch_type(clause, tstmt, src: str, symbols) -> bool:
     # The parser stores the `Module::` qualifier apart.
     ns = getattr(clause, "error_type_namespace", None)
     raw = clause.qualified_error_type
+    node = clause if getattr(clause, "line", 0) else tstmt
+    # E4016 by RESOLVED type (gh #754): a clause whose type resolves to the kernel's base
+    # Error, or to ProgramStop, is refused however it is spelled (`ENVZN::Error`, an
+    # unqualified `ProgramStop`, ...). Base Error catches everything, ProgramStop included,
+    # and ProgramStop is the stop's own unwinding, which only the entry frames handle. The
+    # bare `Error` spelling is reported by the parser (parse_try), so not twice here.
+    # report_fatal, so no `.evrc` answer skips it. A class that EXTENDS ProgramStop is a
+    # different class and stays allowed (Brian's ruling).
+    decl = symbols.lookup_class((name, ns) if ns else name)
+    if decl is not None:
+        program_stop = symbols.lookup_class(("ProgramStop", "ENVZN"))
+        base_error = symbols.lookup_class(("Error", "ENVZN"))
+        is_stop = program_stop is not None and decl is program_stop
+        if is_stop or (base_error is not None and decl is base_error):
+            if not (name == "Error" and ns is None) and ces._ces:
+                ces._ces.report_fatal(
+                    4016,
+                    src,
+                    getattr(node, "line", 0) or 0,
+                    detail=(
+                        f"RECOVER ({raw} ...) catches ProgramStop, which only the entry frames handle"
+                        if is_stop
+                        else f"RECOVER ({raw} ...) names the kernel's base Error"
+                    ),
+                    at=node,
+                )
+            return False
     # Base `Error` is owned by E4016 (catch-too-broad) — don't double-report.
     if name == "Error":
         return False
-    node = clause if getattr(clause, "line", 0) else tstmt
     if not name_resolves(name, ns, symbols):
         _fire(
             2103,

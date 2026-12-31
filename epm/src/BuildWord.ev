@@ -1,8 +1,12 @@
 // BuildWord.ev — what a word on `epm build` / `epm clean` names.
 //
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
 // A workspace has a name, so the name is the target: `epm build envzn` builds
-// every member of envzn-workspace.json, and `--all`/`--workspace` are gone
-// (design §20.1–20.2, ruling W1). The five rules, in order:
+// every member of envzn-workspace.json, and `--all`/`--workspace` are gone.
+// The five rules, in order:
 //
 //     1. contains `/` or starts with `.`   → a path (unchanged)
 //     2. `test` / `tests`                   → ./tests (unchanged)
@@ -14,18 +18,21 @@
 //
 // One classifier serves `build`, `clean` and `selftest build-words`, so the
 // three can never disagree about a word.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
 
 MODULE epm
 
+/// The one classifier for the words given to `epm build`, `epm clean` and
+/// `epm selftest build-words`.
 NAMESPACE BuildWord {
 
     /// The `<name>-workspace.json` found walking up from `startDir`, or "" when
-    /// there is none. The walk itself is `Workspace.find`, so build and clean
-    /// share it rather than each carrying one.
+    /// there is none.
+    ///
+    /// The walk itself is `Workspace.find`, so build and clean share it rather
+    /// than each carrying one.
+    ///
+    /// Cost:    one file probe per folder from startDir up, at most 24 levels.
+    /// Fails:   never.
     METHOD findWorkspaceFile(REFERENCE String name, REFERENCE String startDir) RETURNS (String path) {
         path = ""
         Workspace ws := CREATE()
@@ -33,11 +40,17 @@ NAMESPACE BuildWord {
         RETURN (path)
     }
 
-    /// Classify one word, relative to `startDir` (the current directory for a
-    /// real build; a fixture folder for `selftest build-words`).
+    /// Classifies one build-target word by the five rules above.
+    ///
+    /// Classifies one word, relative to `startDir` (the current directory for a
+    /// real build; a fixture folder for `selftest build-words`), by the five
+    /// rules above.
+    ///
+    /// Cost:    at most one workspace walk and one directory probe.
+    /// Fails:   never.
     METHOD classify(REFERENCE String word, REFERENCE String startDir) RETURNS (WordKind kind) {
         kind = WordKind.wordMODULE
-        IF word->contains("/") OR word->startsWith(".") THEN {
+        IF isPath(word) THEN {
             kind = WordKind.wordPATH
             RETURN (kind)
         }
@@ -56,9 +69,50 @@ NAMESPACE BuildWord {
         RETURN (kind)
     }
 
-    /// The exit-2 refusal for rule 3. The folder has a second spelling
-    /// (`./<word>`); the workspace has only its name, so the way out is a rename.
-    METHOD ambiguityMessage(REFERENCE String command, REFERENCE String word) RETURNS String {
-        RETURN (("epm $1$: '$2' is both a folder here and $2-workspace.json; epm will not guess\n  epm $1 ./$2    # the folder\n  a workspace is named only by its name, so rename the folder or the workspace file")->format(command, word))
+    /// Whether a word is a path by rule 1: it contains `/` or starts with `.`.
+    ///
+    /// Fails:   never.
+    METHOD isPath(REFERENCE String word) RETURNS boolean {
+        RETURN (word->contains("/") OR word->startsWith("."))
+    }
+
+    /// The name closest to a word that names neither a module folder nor a
+    /// workspace, and whether that name is a workspace's.
+    ///
+    /// One match over both kinds of name (ruled 2026-12-18), so `envzm` finds the
+    /// workspace `envzn` as readily as `Netwrking` finds the folder `Networking`.
+    /// `folders` are the module folders beside the word; the workspaces are the
+    /// `<name>-workspace.json` files from `startDir` up. A name that is both is
+    /// counted once, and reads as a workspace.
+    ///
+    /// Returns: the closest name ("" when none is close, or two tie) and whether
+    ///          it is a workspace's.
+    /// Cost:    one directory listing per level above startDir, then
+    ///          `TextMatch.closest` over the names.
+    /// Fails:   never.
+    METHOD closestTarget(REFERENCE String word, REFERENCE String startDir, REFERENCE String[] folders)
+                         RETURNS (String best, boolean isWorkspace) {
+        isWorkspace = FALSE
+        Workspace ws := CREATE()
+        String[] workspaces := ws->namesUpFrom(startDir)
+        String[] names
+        FOR folder IN folders { names[names.length] := DUPLICATE folder }
+        FOR name IN workspaces {
+            IF NOT contains(folders, name) THEN { names[names.length] := DUPLICATE name }
+        }
+        best := TextMatch.closest(word, names)
+        isWorkspace = (best->length() > 0) AND contains(workspaces, best)
+        RETURN (best, isWorkspace)
+    }
+
+    /// Whether `names` holds `name`.
+    ///
+    /// Cost:    O(n) in the names.
+    /// Fails:   never.
+    PRIVATE METHOD contains(REFERENCE String[] names, REFERENCE String name) RETURNS boolean {
+        FOR one IN names {
+            IF one->equals(name) THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
     }
 }

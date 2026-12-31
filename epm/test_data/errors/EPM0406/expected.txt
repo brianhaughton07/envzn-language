@@ -1,0 +1,7 @@
+exit: 1
+error [EPM0406] build:empty-workspace: the workspace lists no members
+  in demo-workspace.json, "members"
+
+  Example:    { "members": [] } in demo-workspace.json
+  Corrected:  { "members": ["Json", "Data"] }
+  See: epm/README.md §Examples

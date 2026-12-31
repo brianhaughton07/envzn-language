@@ -1,0 +1,24 @@
+// diagnostics / core / src/Collector.ev — ported from smokes_archived/groupOfGroupsSmoke/Collector.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// Constrained by a KERNEL group of groups — `GROUP Collectable
+/// { Numeric, Text, Collectors }`, which sat commented out in
+/// `bootstrap/envznKernel/interfaces.ev` from the day it was written because
+/// nothing computed a closure. Uncommenting it is the acceptance test for #14,
+/// and this class is what proves it resolves across a module boundary: the
+/// group is declared in the kernel and read here from `ENVZN.headers`.
+///
+/// `Collectors` names BARE GENERIC HEADS (`Array`, not `Array[T]`), so
+/// `Array[int32]` matches on the head — every instantiation, including ones
+/// that do not exist yet, with no enumeration and no opt-in.
+TEMPLATE: GIVEN TYPE T IS Collectable:
+CLASS Collector OF T {
+    PRIVATE int32 n
+    INIT() { .n = 11 }
+    METHOD tag() RETURNS int32 { RETURN (.n) }
+}

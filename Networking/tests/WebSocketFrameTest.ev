@@ -33,6 +33,8 @@ CLASS WebSocketFrameTest {
         r->beginSection("WebSocket frames: the writer")
         testTheServerWriterMatchesTheUnmaskedVector(r)
         testTheClientWriterMasksAndRoundTrips(r)
+        testACloseReasonIsCutBeforeASplitTwoByteCharacter(r)
+        testACloseReasonIsCutBeforeASplitFourByteCharacter(r)
         r->beginSection("WebSocket frames: refusals")
         testAnUnmaskedFrameToAServerIs1002(r)
         testAMaskedFrameToAClientIs1002(r)
@@ -158,6 +160,54 @@ CLASS WebSocketFrameTest {
         IF wire->size() >= 2 THEN { masked = (wire[1] BAND 0x80) == 0x80 }
         r->expectBool("the client's frame has the mask bit set", masked, TRUE)
         r->expectString("and a server-role reader reads Hello", firstOf(WebSocketRole.SERVER, 1048576, wire), "Hello")
+    }
+
+    // A text made of n copies of piece.
+    METHOD repeated(REFERENCE String piece, int32 n) RETURNS String {
+        DynamicString d := CREATE()
+        REPEAT n { d->append(piece) }
+        RETURN (d->toString())
+    }
+
+    // What a client-role reader makes of a server writer's close(code, reason):
+    // "close <code>, <n> bytes: <reason>", or "failed <code>" / "no event".
+    METHOD closeRoundTrip(int32 code, REFERENCE String reason) RETURNS String {
+        WebSocketFrameWriter w := CREATE WebSocketFrameWriter(WebSocketRole.SERVER)
+        ByteBuffer wire := w->encodeClose(code, reason)
+        WebSocketFrameReader rd := CREATE WebSocketFrameReader(WebSocketRole.CLIENT, 1048576)
+        rd->feed(wire)
+        IF rd->hasFailed() THEN { RETURN (("failed $1")->format(rd->failureCode())) }
+        IF rd->takeEvent() THEN {
+            WebSocketEvent e := $RETURNED
+            String said := e->closeReason()
+            ByteBuffer saidBytes := said INTO ByteBuffer
+            DynamicString out := CREATE()
+            out->append(("close $1, $2 bytes")->format(e->closeCode(), saidBytes->size()))
+            out->append(": ")
+            out->append(said)
+            RETURN (out->toString())
+        }
+        RETURN ("no event")
+    }
+
+    // 122 ASCII bytes and a two-byte é: byte 123 is inside the é, so it is left out whole.
+    METHOD testACloseReasonIsCutBeforeASplitTwoByteCharacter(MUTABLE REFERENCE evTest::TestRunner r) {
+        String ascii := repeated("a", 122)
+        DynamicString reason := CREATE()
+        reason->append(ascii)
+        reason->append("é")
+        DynamicString want := CREATE()
+        want->append("close 1000, 122 bytes: ")
+        want->append(ascii)
+        r->expectString("a 124-byte reason ending in é reads as close 1000 cut to 122 bytes, not 1007", closeRoundTrip(1000, reason->toString()), want->toString())
+    }
+
+    // 40 four-byte emoji (160 bytes): the cut at 123 falls inside the 31st, so 30 remain.
+    METHOD testACloseReasonIsCutBeforeASplitFourByteCharacter(MUTABLE REFERENCE evTest::TestRunner r) {
+        DynamicString want := CREATE()
+        want->append("close 1000, 120 bytes: ")
+        want->append(repeated("😀", 30))
+        r->expectString("a reason of 40 emoji reads as close 1000 cut to 30 of them (120 bytes)", closeRoundTrip(1000, repeated("😀", 40)), want->toString())
     }
 
     // ── refusals ─────────────────────────────────────────────────────────

@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0305] deps:repo-not-found: no repository at that URL
+  at the command line: epm add https://github.com/envzn-no-such-owner-x9/no-such-repo@1.0.0
+  https://api.github.com/repos/envzn-no-such-owner-x9/no-such-repo/tags?per_page=100 answered HTTP 404
+
+  Example:    epm add https://github.com/owner/no-such-repo@1.0.0
+  Corrected:  epm add https://github.com/<owner>/<repo>@1.0.0  (the URL as it appears on GitHub)
+  See: epm/docs/DESIGN.md §§7 — Distribution & fetch (V1)

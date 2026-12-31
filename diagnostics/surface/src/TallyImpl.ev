@@ -1,0 +1,25 @@
+// TallyImpl.ev — a type the surf_I_N_hiddenClassSmoke case uses, ported from smokes/hiddenClassSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// TallyImpl.ev — a HIDDEN implementation class.
+//
+// This is the kernel's own pattern: I.J.ii(a) describes `Dictionary` as an
+// "interface; pluggable hasher `H`; pure-Envzn HIDDEN impls behind it
+// (ChainedHashDictionary …)". The concrete type is an implementation detail;
+// callers hold the interface.
+MODULE surface
+
+HIDDEN CLASS TallyImpl IMPLEMENTS HiddenClassCounter {
+    PRIVATE int32 running
+
+    INIT() { .running = 0 }
+
+    MODIFY METHOD bump(int32 by) {
+        .running = .running + by
+    }
+
+    METHOD total() RETURNS int32 { RETURN (.running) }
+}

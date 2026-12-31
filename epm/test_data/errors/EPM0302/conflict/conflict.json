@@ -1,0 +1,17 @@
+{
+  "name": "conflict",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [
+    {
+      "name": "A",
+      "version": "^1.0.0",
+      "path": "../A"
+    },
+    {
+      "name": "B",
+      "version": "1.0.0",
+      "path": "../B"
+    }
+  ]
+}

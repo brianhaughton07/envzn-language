@@ -1,23 +1,31 @@
-// PlainTransport.ev
+// PlainTransport.ev — the plain-TCP Transport.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The plain-TCP transport: a Socket becomes a PlainConnection, with nothing
-// to negotiate.
+/// The plain-TCP transport: a Socket becomes a PlainConnection, with nothing
+/// to negotiate.
 CLASS PlainTransport IMPLEMENTS Transport {
+    /// Creates the transport; it holds no state.
+    ///
+    /// Fails:   never.
     INIT() { }
 
-    // Any thread, no I/O: a PlainConnection that owns the socket.
+    /// Wraps s in a PlainConnection that owns it.
+    ///
+    /// Any thread; no I/O.
+    ///
+    /// Fails:   never.
     METHOD prepare(Socket s) RETURNS Connection {
         Connection c := CREATE PlainConnection(s)
         RETURN (c)
     }
 
-    // FALSE: plain TCP.
+    /// Always FALSE: plain TCP.
+    ///
+    /// Fails:   never.
     METHOD isSecure() RETURNS boolean {
         RETURN (FALSE)
     }

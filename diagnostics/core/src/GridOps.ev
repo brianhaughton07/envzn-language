@@ -1,0 +1,77 @@
+// diagnostics / core / src/GridOps.ev — ported from smokes_archived/ndParamMatrixSmoke/GridOps.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+// The methods under test. Each column of the matrix is a PARAMETER shape; each
+// row is whether the method may change its own object (MODIFY). A MODIFY method
+// bumps `.calls`, so the row is a real MODIFY and not a label.
+//
+//                       REFERENCE (borrow)              owned handle (plain)
+//   non-MODIFY          read*   REFERENCE T[,]          show*   T[,] → T[,]     
+//   MODIFY              write*  MUTABLE REFERENCE T[,]  change* T[,] → T[,]     
+//
+// A plain `T[,] m` parameter is the read-only borrow form (it lowers to
+// `const&`); writing through it is E6071 — see negatives/readOnlyArrayWrite.
+CLASS GridOps {
+    INTERNAL int32 calls
+    INIT() { .calls = 0 }
+    METHOD callCount() RETURNS int32 { RETURN (.calls) }
+
+    // ── int32[,] — the value N-D array (_NdArray) ──────────────────────────
+    METHOD readInts(REFERENCE int32[,] m) RETURNS int32 {
+        printline(("  readInts: [0,0]=$1 [1,1]=$2")->format(m[0, 0], m[1, 1]))
+        RETURN (m[0, 0] + m[1, 1])
+    }
+    METHOD plainInts(REFERENCE int32[,] m) RETURNS int32 {
+        printline(("  plainInts: [0,0]=$1 [1,1]=$2")->format(m[0, 0], m[1, 1]))
+        RETURN (m[0, 0] + m[1, 1])
+    }
+    MODIFY METHOD writeInts(MUTABLE REFERENCE int32[,] m) {
+        .calls = .calls + 1
+        m[0, 1] = 50
+        m[1, 0] = 60
+    }
+    METHOD showInts(int32[,] m) RETURNS int32[,] {
+        printline(("  showInts: [0,0]=$1 [1,1]=$2")->format(m[0, 0], m[1, 1]))
+        RETURN (m)
+    }
+    MODIFY METHOD changeInts(int32[,] m) RETURNS int32[,] {
+        .calls = .calls + 1
+        m[0, 1] = 70
+        m[1, 0] = 80
+        RETURN (m)
+    }
+
+    // ── String[,] — the object N-D array (_NdObjectArray) ──────────────────
+    METHOD readStrings(REFERENCE String[,] m) RETURNS String {
+        REFERENCE String a =@ m[0, 0]
+        REFERENCE String d =@ m[1, 1]
+        printline(("  readStrings: [0,0]=$1 [1,1]=$2")->format(a, d))
+        RETURN (DUPLICATE m[1, 1])
+    }
+    METHOD plainStrings(REFERENCE String[,] m) RETURNS String {
+        REFERENCE String a =@ m[0, 0]
+        printline(("  plainStrings: [0,0]=$1")->format(a))
+        RETURN (DUPLICATE m[0, 0])
+    }
+    MODIFY METHOD writeStrings(MUTABLE REFERENCE String[,] m) {
+        .calls = .calls + 1
+        m[0, 1] := "bravo"
+        m[1, 0] := "charlie"
+    }
+    METHOD showStrings(String[,] m) RETURNS String[,] {
+        REFERENCE String a =@ m[0, 0]
+        printline(("  showStrings: [0,0]=$1")->format(a))
+        RETURN (m)
+    }
+    MODIFY METHOD changeStrings(String[,] m) RETURNS String[,] {
+        .calls = .calls + 1
+        m[0, 1] := "echo"
+        m[1, 0] := "foxtrot"
+        RETURN (m)
+    }
+}

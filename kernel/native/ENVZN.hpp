@@ -122,13 +122,24 @@
 // and the code that increments it is inside `namespace ENVZN`.
 #include "EV_clonecount_native.hpp"
 
+// `_ev_forever<T>`: storage that lives until the process ends, so no static
+// registers a destructor that would run while a thread still reads it (gh #752).
+// It opens namespace ENVZN itself, and it precedes EV_debug_borrow.hpp, which
+// uses it; every emitted static and singleton is written in it.
+#include "EV_forever.hpp"
+
 // The -debug run-time borrow table. Header-only and inline: a build that
 // creates no `ENVZN::_debug_borrow::Guard` instantiates none of it.
 #include "EV_debug_borrow.hpp"
 
 // The substring-search accelerator behind StringView.find's long-haystack fast
 // path. StringView.find keeps a complete search of its own, in Envzn.
-#include "EV_strfind_native.hpp"
+#include "EV_strfind_native.h"
+
+// The first byte in, or not in, a small set, behind ByteBufferView.find_first_of /
+// find_first_not_of. Json binds it too (ByteScanner.ev), so it is a published
+// contract between the kernel and Json: see the header.
+#include "EV_bytescan.h"
 
 // The shell-out behind Process.run: fork, execvp, drain both pipes, waitpid.
 #include "EV_process_native.hpp"
@@ -219,6 +230,12 @@
 // ev_thread_start (called by `_ev_thread`). Global scope: its `_Thread_local`
 // and `extern "C"` must not be read inside namespace ENVZN.
 #include "EV_stack_checker.h"
+
+// The stop state: the stopping flag, the first reason, the live kernel-thread
+// count, the stop deadline and the drop depth (graceful-exit design, P2-P8).
+// C linkage, so it is at global scope; EV_handles.hpp and EV_task_native.hpp
+// call it as `::ev_*`.
+#include "EV_stop.h"
 
 namespace ENVZN {
 

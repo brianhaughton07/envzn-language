@@ -1,0 +1,55 @@
+// diagnostics / surface / src/I_D_literals_unicode.ev — Section I.D parts ii and iii: literal forms and Unicode.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIDLiterals {
+    INIT() { }
+
+    // charLiteralWidthSmoke — a char LITERAL takes the width of the slot or
+    // operand that asks for it, by CODE-POINT RANGE. `'a'` (U+0061) fits one UTF-8 unit
+    // so a char8 slot takes it; `'ç'` (U+00E7) is two UTF-8 bytes but one UTF-16 unit, so
+    // char16 is the narrowest that holds it whole; a wider slot always still wins.
+    //
+    // The boundary is 0x7F, NOT 0xFF — char8 is a UTF-8 CODE UNIT, not a small integer.
+    // Reading the ladder as a bit-width test would hand U+00E7 (231, "fits a byte") to
+    // char8 and produce a lone invalid UTF-8 byte.
+    //
+    // With NO context a char literal stays char32: the literal's type is what selects an
+    // overload, so defaulting narrow would re-point `r->append('0')` off `append(char32)`.
+    //
+    // Ported from smokes/charLiteralWidthSmoke.
+    METHOD surf_I_D_ii_charLiteralWidthSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("charLiteralWidthSmoke")
+
+        // ── the slot rule: an indexed assignment threads its ELEMENT type ──────
+        char8[] bytes
+        bytes[0] = 'a'
+        bytes[1] = 'x'
+        r->expectBool("bytes.length != 2", bytes.length != 2, FALSE)
+
+        // ── the slot rule: a declaration ──────────────────────────────────────
+        char8 low = 'a'
+        char16 mid = 'ç'
+        char32 wide = '0'          // a WIDER slot wins — no narrowing to char8
+
+        // ── the operand rule: a literal adopts the operand it is compared to ──
+        r->expectBool("bytes[0] != 'a'", bytes[0] != 'a', FALSE)
+        r->expectBool("bytes[1] != 'x'", bytes[1] != 'x', FALSE)
+        r->expectBool("bytes[0] == 'x'", bytes[0] == 'x', FALSE)
+        r->expectBool("low != 'a'", low != 'a', FALSE)
+        r->expectBool("mid != 'ç'", mid != 'ç', FALSE)
+        r->expectBool("wide != '0'", wide != '0', FALSE)
+
+        // ── the value survives the width, in both directions ──────────────────
+        int64 lowCode = low INTO int64
+        int64 midCode = mid INTO int64
+        int64 wideCode = wide INTO int64
+        r->expectBool("lowCode != 97", lowCode != 97, FALSE)   // U+0061
+        r->expectBool("midCode != 231", midCode != 231, FALSE)   // U+00E7
+        r->expectBool("wideCode != 48", wideCode != 48, FALSE)   // U+0030
+    }
+}

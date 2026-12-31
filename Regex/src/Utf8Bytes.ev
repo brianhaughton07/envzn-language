@@ -1,4 +1,4 @@
-// Utf8Bytes.ev
+// Utf8Bytes.ev — the bridge between character indexes and UTF-8 byte offsets.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -13,6 +13,9 @@ MODULE Regex
 NAMESPACE Utf8Bytes {
 
     /// The UTF-8 bytes of `s`, as the `binary[]` a FOREIGN call takes.
+    ///
+    /// Cost:    O(n), n the byte length.
+    /// Fails:   never.
     METHOD bytesOf(REFERENCE String s) RETURNS (binary[] out) {
         ByteBuffer encoded := s INTO ByteBuffer
         out = CREATE(encoded->length())
@@ -24,14 +27,21 @@ NAMESPACE Utf8Bytes {
 
     /// The UTF-8 bytes of `s` followed by a NUL, for a C call that reads a
     /// NUL-terminated string.
+    ///
+    /// Cost:    O(n), n the byte length.
+    /// Fails:   never.
     METHOD cStringOf(REFERENCE String s) RETURNS (binary[] out) {
         out = bytesOf(s)
         out[out.length] = 0x00
         RETURN (out)
     }
 
-    /// The text in `bytes` (the copy a `LOAD binary[]` call filled), or "" if
-    /// it is not valid UTF-8.
+    /// The text in `bytes`, or "" if it is not valid UTF-8.
+    ///
+    /// `bytes` is typically the copy a `LOAD binary[]` call filled.
+    ///
+    /// Cost:    O(n), n the byte length.
+    /// Fails:   never; invalid UTF-8 gives "".
     METHOD decode(REFERENCE binary[] bytes) RETURNS (String text) {
         text := ""
         ByteBuffer raw := CREATE ByteBuffer(bytes)
@@ -42,13 +52,23 @@ NAMESPACE Utf8Bytes {
     }
 
     /// TRUE for the second, third or fourth byte of an encoded character.
+    ///
+    /// Fails:   never.
     METHOD isContinuation(binary b) RETURNS boolean {
         RETURN ((b BAND 0xC0) == 0x80)
     }
 
-    /// The character index of byte offset `toByte`, counted forward from a
-    /// known pair (`fromByte`, `fromChar`) at or before it. Callers walking a
-    /// subject left to right keep the pair, so a whole walk costs O(n).
+    /// The character index of byte offset `toByte`.
+    ///
+    /// Counted forward from a known pair (`fromByte`, `fromChar`) at or before
+    /// it. Callers walking a subject left to right keep the pair, so a whole
+    /// walk costs O(n).
+    ///
+    /// Expects: 0 <= fromByte <= toByte <= bytes.length, and fromChar is the
+    ///          character index of fromByte.
+    /// Cost:    O(toByte - fromByte).
+    /// Fails:   PANIC IndexOutOfBoundsError when fromByte is negative or toByte
+    ///          is past bytes.length (and the range is not empty).
     METHOD charIndex(REFERENCE binary[] bytes, int64 fromByte, int64 fromChar, int64 toByte) RETURNS (int64 index) {
         index = fromChar
         FOR b = fromByte UNTIL toByte {
@@ -59,8 +79,13 @@ NAMESPACE Utf8Bytes {
         RETURN (index)
     }
 
-    /// The byte offset where character `charIdx` begins (or the end of
-    /// `bytes`, for an index at or past the last character).
+    /// The byte offset where character `charIdx` begins.
+    ///
+    /// An index at or past the last character gives the end of `bytes`; a
+    /// negative charIdx gives 0.
+    ///
+    /// Cost:    O(offset).
+    /// Fails:   never.
     METHOD byteIndex(REFERENCE binary[] bytes, int64 charIdx) RETURNS (int64 offset) {
         offset = 0
         int64 seen = 0

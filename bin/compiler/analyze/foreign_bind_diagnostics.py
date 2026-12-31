@@ -20,7 +20,7 @@
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
 #   Codes raised — E1143, E2090, E2091, E2092, E2093, E2094, E2095, E2096,
-#   E2097, E2101, E2143, E2154, E2159, E2160, E2174, the C-catalog
+#   E2097, E2101, E2143, E2154, E2159, E2160, E2174, E2184, the C-catalog
 #   findings E2161–E2167, and the warning W2146. The boundary-type
 #   predicate `_is_boundary_type` knows
 #   the four classes that legitimately cross a C boundary: the scalar
@@ -93,6 +93,7 @@ analyze/cross_module_diagnostics._validate_all_foreigns):
   E2097  conflicting `FOREIGN BIND` redeclaration across files
   E2101  LOAD parameter modifier on an ineligible type (V1: DynamicByteBuffer only)
   E2154  a 1-D native array parameter C has no way to find the end of
+  E2184  a struct returned by value: an Envzn STRUCT, or a FOREIGN_TYPE aggregate (I.N(h.x))
 
 Also E1143 (a moded return or parameter), E2143 (a C-ABI type outside FOREIGN),
 E2159 / E2160 (a `count` return), E2161–E2167 (C-catalog findings), E2174 (an
@@ -379,6 +380,48 @@ def _is_boundary_type(
             for f in module_structs[name].fields
         )
     return False
+
+
+def _struct_by_value(t, struct_names) -> bool:
+    """Does:    tests whether a FOREIGN BIND result slot is a struct held by value (I.N(h.x)).
+    When:    validate_foreign_bind_decls (an Envzn STRUCT) and check_against_c_catalog (a
+             FOREIGN_TYPE the catalog finds is an aggregate), for E2184.
+    Expects: t: a return slot's TypeRef, or None. struct_names: the names to refuse.
+    Returns: True when t names one of them bare: not an array, a fixed array or an N-D array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return (
+        t is not None
+        and t.name in struct_names
+        and not getattr(t, "is_array", False)
+        and not t.fixed_dims
+        and not getattr(t, "is_ndarray", False)
+    )
+
+
+def _refuse_struct_returns(fd, struct_names, src: str) -> None:
+    """Does:    refuses a binding whose return, or a pipe return's success value, is a struct by
+             value: E2184 (I.N(h.x)). How C returns one is each platform's calling convention, so
+             the result comes back through an out-parameter instead.
+    When:    validate_foreign_bind_decls and check_against_c_catalog, for each FOREIGN BIND.
+    Expects: fd: a FOREIGN BIND declaration. struct_names: the struct names to refuse. src: the file.
+    Returns: nothing when no slot is one.
+    Mutates: nothing.
+    Fails:   never returns on a refusal.
+    Errors:  E2184, fatal, at the slot's type.
+    """
+    slots = [(fd.return_type, fd.return_type)] + [(er.type, er) for er in fd.extra_returns]
+    for t, node in slots:
+        if not _is_own_element(fd, t) and _struct_by_value(t, struct_names):
+            _report(
+                2184,
+                src,
+                getattr(t, "line", 0) or getattr(fd, "line", 0),
+                getattr(t, "col", 0) or getattr(node, "col", 0) or 0,
+                at=node,
+            )
 
 
 def _classify_fail(
@@ -701,6 +744,8 @@ def validate_foreign_bind_decls(
                 _report(
                     2160, src, getattr(rt, "line", 0) or line, getattr(rt, "col", 0) or 0, at=rt
                 )
+        # An Envzn STRUCT never comes back by value (I.N(h.x)), whatever its fields.
+        _refuse_struct_returns(fd, module_structs, src)
         if rt is not None and rt.name != "void" and not _is_own_element(fd, rt):
             # (a generic bind's own `T` returns as a borrow or a trailing out)
             code = _classify_fail(rt, "return", module_structs, opaque_names, enum_names)
@@ -993,6 +1038,19 @@ def check_against_c_catalog(programs, ev_paths, manifest) -> None:
             # rules all read this stamp.
             if tb.kind == "concrete" and tb.cpp_type is not None:
                 tb.category = c_catalog.classify_foreign(tb.cpp_type, catalog)
+    # A FOREIGN_TYPE the catalog finds is a struct, union or array held by value never comes
+    # back by value either (I.N(h.x)); the category is known only from here on.
+    by_value = frozenset(
+        tb.name
+        for p in programs
+        for tb in getattr(p, "foreign_type_binds", [])
+        if getattr(tb, "category", None) == "aggregate"
+    )
+    if by_value:
+        for p, path in zip(programs, ev_paths):
+            for fd in p.foreigns:
+                if getattr(fd, "is_bind", False):
+                    _refuse_struct_returns(fd, by_value, str(path))
     enum_names = frozenset(e.name for p in programs for e in (getattr(p, "enums", None) or []))
     # This module's STRUCTs and UNIONs, as the C aggregates its header defines. A
     # dependency's is not here, and a binding lending one stays unchecked.

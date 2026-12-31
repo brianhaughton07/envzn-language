@@ -1,0 +1,45 @@
+// Codec.ev — a type the surf_I_K_viii_nestedTypeSmoke case uses, ported from smokes/nestedTypeSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// nestedTypeSmoke / Codec.ev — class that owns PRIVATE nested ENUM /
+// STRUCT declarations and self-tests them.
+
+MODULE surface
+
+CLASS Codec {
+    PRIVATE ENUM Stage {
+        BEGIN,                      // implicit → 1
+        MIDDLE,                     // implicit → 2
+        END                         // implicit → 3
+    }
+
+    PRIVATE ENUM Tag {
+        ASCII = 10,                 // explicit → 10
+        UTF8,                       // implicit → 11
+        UTF16                       // implicit → 12
+    }
+
+    PRIVATE STRUCT Frame {
+        int32 length
+        Stage stage
+    }
+
+    METHOD selfTest() RETURNS boolean {
+        boolean ok = TRUE
+
+        Stage s = Stage.BEGIN
+        IF s != Stage.BEGIN THEN { ok = FALSE }
+
+        Tag t = Tag.ASCII
+        IF t != Tag.ASCII THEN { ok = FALSE }
+
+        Frame f := CREATE Frame(42, Stage.MIDDLE)
+        IF f.length != 42 THEN { ok = FALSE }
+        IF f.stage != Stage.MIDDLE THEN { ok = FALSE }
+
+        RETURN (ok)
+    }
+}

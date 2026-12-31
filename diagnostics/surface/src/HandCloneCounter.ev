@@ -1,0 +1,38 @@
+// HandCloneCounter.ev — a type the surf_I_K_iv_handCloneSmoke case uses, ported from smokes/handCloneSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// handCloneSmoke / HandCloneCounter.ev — class with a HAND-WRITTEN clone()
+// (not AUTO). Phase 2 of the Cloneable polymorphism fix verifies
+// that hand-written clone() bodies whose RETURN expression is a
+// unique_ptr-typed local correctly emit `return result.release();`
+// to transfer ownership into the raw-pointer return slot.
+//
+// HandCloneCounter is non-parametric so clang actually instantiates and
+// type-checks the body — the LinkedList kernel preview's
+// hand-written clone() is parametric (template) and never gets
+// type-checked by clang unless instantiated.
+
+MODULE surface
+
+CLASS HandCloneCounter IMPLEMENTS Cloneable {
+    INTERNAL int32 n
+
+    INIT() { .n = 0 }
+
+    MODIFY METHOD bump() { .n = .n + 1 }
+    METHOD value() RETURNS int32 { RETURN (.n) }
+    MODIFY METHOD setValue(int32 v) { .n = v }
+
+    // Hand-written clone — common pattern: build the new instance,
+    // populate, return the unique_ptr-typed local. RETURN must
+    // transfer ownership out (.release()) to satisfy the C++-level
+    // raw-pointer return signature.
+    METHOD clone() RETURNS HandCloneCounter {
+        HandCloneCounter result := CREATE HandCloneCounter()
+        result->setValue(.n)
+        RETURN (result)
+    }
+}

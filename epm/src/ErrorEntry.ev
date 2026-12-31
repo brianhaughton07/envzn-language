@@ -1,0 +1,76 @@
+// ErrorEntry.ev — one epm error as the catalog holds it.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// The compiler's ErrorMessage, field for field (CES): a headline, the teaching
+// pair (Example / Corrected), and the doc that explains the rule. What happened
+// THIS time — where, and the facts of it — is not here; that is an EpmError,
+// which a fire site builds and ErrorReport renders against this entry.
+//
+// A CLASS, not a STRUCT (design D2): a Dictionary value must be Cloneable and
+// Equatable, and a STRUCT gets no derived equality yet.
+
+MODULE epm
+
+/// One epm error as the catalog holds it — the compiler's ErrorMessage, field for field (CES).
+CLASS ErrorEntry IMPLEMENTS Cloneable, Equatable OF ErrorEntry {
+    // "area:slug" — deps:not-found
+    String category
+    // The headline: under 11 words for 90%, 12 at most (R7)
+    String message
+    // The mistake: a command or manifest fragment
+    String example
+    // The one fix … (exactly one of corrected / options, D5)
+    String corrected
+    // … or two-plus fixes by intent, rendered as a numbered list. INTERNAL
+    // because an array field may not be public (E2064); the module reads it.
+    INTERNAL String[] options
+    // A doc reference that resolves to a real heading
+    String see
+    // Whether a "did you mean" can appear (§6)
+    boolean suggests
+
+    /// Creates an entry holding copies of every argument.
+    ///
+    /// Cost:    O(n) in the number of options.
+    /// Fails:   never.
+    INIT(REFERENCE String category, REFERENCE String message, REFERENCE String example, REFERENCE String corrected,
+         REFERENCE String[] options, REFERENCE String see, boolean suggests) {
+        .category := DUPLICATE category
+        .message := DUPLICATE message
+        .example := DUPLICATE example
+        .corrected := DUPLICATE corrected
+        FOR i = 0 UNTIL options.length { .options[.options.length] := options[i]->clone() }
+        .see := DUPLICATE see
+        .suggests = suggests
+    }
+
+    /// Returns a copy that shares no storage with this one.
+    ///
+    /// Cost:    O(n) in the number of options.
+    /// Fails:   never.
+    METHOD clone() RETURNS ErrorEntry {
+        ErrorEntry c := CREATE(.category, .message, .example, .corrected, .options, .see, .suggests)
+        RETURN (c)
+    }
+
+    /// Whether other holds the same text in every field.
+    ///
+    /// Cost:    O(n) in the total text length.
+    /// Fails:   never.
+    METHOD equals(REFERENCE ErrorEntry other) RETURNS boolean {
+        IF NOT .category->equals(other.category) THEN { RETURN (FALSE) }
+        IF NOT .message->equals(other.message) THEN { RETURN (FALSE) }
+        IF NOT .example->equals(other.example) THEN { RETURN (FALSE) }
+        IF NOT .corrected->equals(other.corrected) THEN { RETURN (FALSE) }
+        IF NOT .see->equals(other.see) THEN { RETURN (FALSE) }
+        IF .suggests != other.suggests THEN { RETURN (FALSE) }
+        IF .options.length != other.options.length THEN { RETURN (FALSE) }
+        FOR i = 0 UNTIL .options.length {
+            IF NOT .options[i]->equals(other.options[i]) THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+}

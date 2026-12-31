@@ -1,0 +1,90 @@
+/*
+ TextMatch.ev — the TextMatch namespace, finds the known name closest to a mistyped one.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// Finds the known name closest to a mistyped one, for "did you mean?".
+NAMESPACE TextMatch {
+
+    /// The one candidate closest to word, or "" when none is close enough or two tie.
+    /// Close enough: at most 2 edits, and at most a third of word's length; ASCII case is
+    /// ignored, and swapping two neighbouring letters counts as one edit.
+    ///
+    /// Cost:    O(n·m) per candidate.
+    /// Fails:   never.
+    METHOD closest(REFERENCE String word, REFERENCE String[] candidates) RETURNS String {
+        String best := ""
+        IF word->isEmpty() THEN {
+            RETURN (best)
+        }
+        String lowered := word->toLower()
+        char32[] a := lowered->view(0, lowered->length())->copy()
+        int64 bestDistance = 3
+        boolean tied = FALSE
+        FOR candidate IN candidates {
+            String other := candidate->toLower()
+            char32[] b := other->view(0, other->length())->copy()
+            int64 d = distance(a, b)
+            IF (d <= 2) AND ((d * 3) <= a.length) THEN {
+                IF d < bestDistance THEN {
+                    bestDistance = d
+                    best := DUPLICATE candidate
+                    tied = FALSE
+                }
+                ELSE IF d == bestDistance THEN {
+                    tied = TRUE
+                }
+            }
+        }
+        IF tied THEN {
+            best := ""
+        }
+        RETURN (best)
+    }
+
+    /// The optimal-string-alignment distance from a to b: insert, delete, substitute and
+    /// swapping two neighbours each cost one edit. Keeps three rows of the table.
+    PRIVATE METHOD distance(REFERENCE char32[] a, REFERENCE char32[] b) RETURNS int64 {
+        int64 width = b.length + 1
+        int64[] twoBack := CREATE(width)
+        int64[] previous := CREATE(width)
+        int64[] current := CREATE(width)
+        FOR j = 0 UNTIL width {
+            twoBack[twoBack.length] = 0
+            previous[previous.length] = j
+            current[current.length] = 0
+        }
+        FOR i = 1 UNTIL a.length + 1 {
+            current[0] = i
+            FOR j = 1 UNTIL width {
+                int64 cost = 1
+                IF a[i - 1] == b[j - 1] THEN {
+                    cost = 0
+                }
+                int64 best = previous[j] + 1
+                IF current[j - 1] + 1 < best THEN {
+                    best = current[j - 1] + 1
+                }
+                IF previous[j - 1] + cost < best THEN {
+                    best = previous[j - 1] + cost
+                }
+                IF (i > 1) AND (j > 1) THEN {
+                    IF (a[i - 1] == b[j - 2]) AND (a[i - 2] == b[j - 1]) AND (twoBack[j - 2] + 1 < best) THEN {
+                        best = twoBack[j - 2] + 1
+                    }
+                }
+                current[j] = best
+            }
+            FOR j = 0 UNTIL width {
+                twoBack[j] = previous[j]
+                previous[j] = current[j]
+            }
+        }
+        RETURN (previous[b.length])
+    }
+}

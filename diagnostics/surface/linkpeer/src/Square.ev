@@ -1,0 +1,25 @@
+// Square.ev — a PUBLIC class: the default visibility, reachable as linkpeer::Square.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE linkpeer
+
+CLASS Square IMPLEMENTS Figure {
+    PRIVATE int64 side
+
+    INIT(int64 side) {
+        .side = side
+    }
+
+    METHOD area() RETURNS int64 {
+        RETURN (.side * .side)
+    }
+
+    // Reaches the INTERNAL class from inside its own module, which I.N allows.
+    METHOD audited() RETURNS int64 {
+        Ledger l := CREATE Ledger()
+        RETURN (l->record(area()))
+    }
+}

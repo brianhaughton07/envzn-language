@@ -1,0 +1,68 @@
+// CText.ev — a type the surf_I_D_x_foreignNativeArraySmoke case uses, ported from smokes/foreignNativeArraySmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// CText.ev — `char8[]` as C text (gh #412). A read `char8[]` with no length is
+// a C STRING: it must hold a '\0' within its length, checked before C reads
+// it. A `LOAD char8[]` buffer is bounded by its `size` against its capacity.
+// `printf` and `snprintf` are variadic: the catalog checks their fixed prefix, and
+// a `char8[]` or `int64` tail argument is one C does not promote (I.N (h.vii)).
+
+MODULE surface
+
+FOREIGN BIND puts(char8[] s) RETURNS int32
+FOREIGN BIND printf(char8[] fmt, char8[] s) RETURNS int32
+// `snprintf` returns the characters it wrote, so its return is named `count`: the
+// buffer's length is then that count, clamped to `size` (I.N (h.iii)).
+FOREIGN BIND snprintf(LOAD char8[] buf, C.size_t size, char8[] fmt, int64 v) RETURNS (int32 count)
+FOREIGN BIND strlen(char8[] s) RETURNS C.size_t
+// `fflush(NULL)` flushes every C stream, so the lines `puts`/`printf` buffered
+// reach stdout before the smoke's own `ok` line rather than at exit.
+FOREIGN_TYPE BIND (FILE *) CStream
+FOREIGN BIND fflush(CStream stream) RETURNS int32
+
+CLASS CText {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("char8[] as C text")
+        char8[] line = ['c', 'h', 'a', 'r', '8', ' ', 'o', 'k', '\0']
+        int32 put = FOREIGN::puts(line)
+        r->expectBool("puts wrote the line", put >= 0, TRUE)
+        char8[] fmt = ['[', '%', 's', ']', '\n', '\0']
+        int32 printed = FOREIGN::printf(fmt, line)
+        r->expectInt("printf wrote 11 bytes", printed, 11)
+        r->expectBool("strlen stops at the NUL", FOREIGN::strlen(line) == 8, TRUE)
+        CStream everyStream
+        int32 flushed = FOREIGN::fflush(everyStream)
+        r->expectInt("fflush(NULL) flushes the C streams", flushed, 0)
+
+        char8[] buf := CREATE(16)
+        char8[] vfmt = ['v', '=', '%', 'l', 'l', 'd', '\0']
+        int32 n = FOREIGN::snprintf(buf, 16, vfmt, 42)
+        r->expectInt("snprintf reports 4 characters", n, 4)
+        r->expectInt("snprintf filled 4 elements", buf.length, 4)
+        r->expectBool("snprintf wrote v=42",
+                      buf[0] == 'v' AND buf[1] == '=' AND buf[2] == '4' AND buf[3] == '2', TRUE)
+
+        boolean nulRaised = FALSE
+        TRY {
+            char8[] open = ['n', 'o', ' ', 'n', 'u', 'l']
+            uint64 never = FOREIGN::strlen(open)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            nulRaised = TRUE
+        }
+        r->expectBool("an unterminated C string raises", nulRaised, TRUE)
+        boolean sizeRaised = FALSE
+        TRY {
+            int32 never = FOREIGN::snprintf(buf, 4096, vfmt, 42)
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            sizeRaised = TRUE
+        }
+        r->expectBool("a size past the buffer's capacity raises", sizeRaised, TRUE)
+    }
+}

@@ -1,0 +1,79 @@
+// diagnostics / core / src/RawArrayForInTest.ev — ported from smokes_archived/forInRawArraySmoke/RawArrayForInTest.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+// Regression for FOR/IN over a RAW `T[]` array (NOT the Array[T] wrapper class):
+//   Bug #264 — value-array PARAM mis-emitted `xs->iterator()` (arrow on a value).
+//   Bug #294 — object-array (String[]) copy-constructed the move-only element.
+// A raw array's iterator is a value protocol, and the loop var must be a borrow
+// pointer into the buffer — a value/struct element by `&data()[i]`, a class/String
+// element by `data()[i].get()`. Both param and local forms, value + class elements.
+CLASS RawArrayForInTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("FOR/IN over raw T[] arrays (Bug #264 / #294)")
+        testValueParam(r)
+        testValueLocal(r)
+        testObjectLocal(r)
+        testObjectParam(r)
+    }
+
+    // --- value element (int32[]) ---
+    METHOD sumViaParam(REFERENCE int32[] xs) RETURNS int32 {
+        int32 total = 0
+        FOR x IN xs { total = total + x }
+        RETURN (total)
+    }
+
+    METHOD testValueParam(MUTABLE REFERENCE evTest::TestRunner r) {
+        int32[] xs
+        xs[0] = 3
+        xs[1] = 4
+        xs[2] = 5
+        r->expectInt("FOR/IN int32[] PARAM (Bug #264)", sumViaParam(xs), 12)
+    }
+
+    METHOD testValueLocal(MUTABLE REFERENCE evTest::TestRunner r) {
+        int32[] ys
+        ys[0] = 10
+        ys[1] = 20
+        int32 total = 0
+        FOR y IN ys { total = total + y }
+        r->expectInt("FOR/IN int32[] local", total, 30)
+    }
+
+    // --- class element (String[]) ---
+    METHOD countHits(REFERENCE String[] parts, REFERENCE String target) RETURNS int32 {
+        int32 hits = 0
+        FOR s IN parts {
+            IF s->equals(target) THEN { hits = hits + 1 }
+        }
+        RETURN (hits)
+    }
+
+    METHOD testObjectLocal(MUTABLE REFERENCE evTest::TestRunner r) {
+        String[] parts
+        parts[0] := "x"
+        parts[1] := "y"
+        parts[2] := "x"
+        int32 hits = 0
+        FOR s IN parts {
+            IF s->equals("x") THEN { hits = hits + 1 }
+        }
+        r->expectInt("FOR/IN String[] local (Bug #294)", hits, 2)
+    }
+
+    METHOD testObjectParam(MUTABLE REFERENCE evTest::TestRunner r) {
+        String[] parts
+        parts[0] := "a"
+        parts[1] := "b"
+        parts[2] := "a"
+        parts[3] := "a"
+        r->expectInt("FOR/IN String[] PARAM", countHits(parts, "a"), 3)
+    }
+}

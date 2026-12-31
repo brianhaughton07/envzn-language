@@ -732,9 +732,23 @@ class CallCoreMixin(_MixinBase):
                 # A generic bind's plain `T v`: the value is moved into raw
                 # storage, where no destructor runs on it, and C takes its bytes.
                 tname = f"_mv_{i}"
-                mv_specs.append(
-                    (tname, self._foreign_elem_cpp(e), self.emit_expr(self._peel_coerce(a)))
-                )
+                av = self._peel_coerce(a)
+                v = self.emit_expr(av)
+                # A VALUE CLASS element from an adopted call result arrives as the
+                # `_ev_unique<T>` the call was adopted into, and `T(std::move(handle))`
+                # is ambiguous (the handle converts to both `T&&` and `const T&`).
+                # Move the object out of it, as _argop_materialize does for a by-value
+                # parameter. Hidden while elementCopy was inlined; `--no-inline` shows it
+                # (NativeArray[FormatArgument].appendAll).
+                et = e.type_args[0] if e.type_args else None
+                if (
+                    et is not None
+                    and et.kind is TypeKind.VALUE_CLASS
+                    and isinstance(av, ir.IrCall)
+                    and self._call_result_is_adopted(av)
+                ):
+                    v = f"*{v}"
+                mv_specs.append((tname, self._foreign_elem_cpp(e), v))
                 fargs_list.append(f"static_cast<const void*>({tname})")
             elif kind is ir.ForeignArg.OPAQUE_ARRAY:
                 # An `opaque` (void*) param receiving a char-family value-array
@@ -945,15 +959,18 @@ class CallCoreMixin(_MixinBase):
                 f"{self._free_c_string_array(fb)}}} "
                 f"return _out; }}())"
             )
-        # Dictionary[String, String, H] return: a NULL-terminated `const char**`
-        # of alternating key,value,...,NULL → a Dictionary handle (the
-        # dictionary-at-the-boundary form). Build a ChainedHashDictionary and
-        # insert each decoded pair; the concrete handle upcasts to the
-        # Dictionary interface return type.
-        if rkind is ir.ForeignReturn.CSTRING_DICT and rt is not None and fb is not None:
-            return self._emit_foreign_dict_return(
-                rt, fb.marshal_impl, call, self._free_c_string_array(fb)
-            )
+        # DEAD-CANDIDATE 2026-12-12 — a FOREIGN Dictionary return is expanded into ordinary
+        # statements by analyze/foreign_marshal.py (I.N(h.xi)), so `marshal_impl` is never
+        # stamped; remove after a clean full-suite run.
+        # # Dictionary[String, String, H] return: a NULL-terminated `const char**`
+        # # of alternating key,value,...,NULL → a Dictionary handle (the
+        # # dictionary-at-the-boundary form). Build a ChainedHashDictionary and
+        # # insert each decoded pair; the concrete handle upcasts to the
+        # # Dictionary interface return type.
+        # if rkind is ir.ForeignReturn.CSTRING_DICT and rt is not None and fb is not None:
+        #     return self._emit_foreign_dict_return(
+        #         rt, fb.marshal_impl, call, self._free_c_string_array(fb)
+        #     )
         if rt_is_c_abi:
             return _c_abi_checked(call, _c_abi_canon(self._ty(rt)), "C-ABI return value")
         # A bind declaring `RETURNS binary` receives a C `uint8_t` — C has no
@@ -1677,43 +1694,46 @@ class CallCoreMixin(_MixinBase):
         freer = "::free" if fb.owned_return == "free" else fb.owned_return
         return f"for (int _j = 0; _r[_j]; ++_j) {{ {freer}((void*)_r[_j]); }} {freer}((void*)_r); "
 
-    def _emit_foreign_dict_return(self, rt, impl, call, frees=""):
-        """Does:    marshals a NULL-terminated alternating key,value,...,NULL `const char**`
-                 FOREIGN return into a `Dictionary[String,String,H]` handle (the
-                 dictionary-at-the-boundary form).
-        When:    _emit_foreign_call, for a CSTRING_DICT return.
-        Expects: rt: the return's ResolvedType. impl: the concrete class the analyzer
-                 stamped (`analyze/foreign_marshal.py`). call: the C call's text.
-                 frees: the frees to run after the copy, or "".
-        Returns: a lambda that builds the concrete dictionary, inserts each decoded
-                 pair, and returns it upcast to the Dictionary return type; a NULL
-                 result gives an empty dictionary.
-        Mutates: nothing.
-        Fails:   never.
-        Errors:  never.
+    # DEAD-CANDIDATE 2026-12-12 — a FOREIGN Dictionary return is expanded into ordinary
+    # statements by analyze/foreign_marshal.py (I.N(h.xi)), so `marshal_impl` is never
+    # stamped; remove after a clean full-suite run.
+    # def _emit_foreign_dict_return(self, rt, impl, call, frees=""):
+    #     """Does:    marshals a NULL-terminated alternating key,value,...,NULL `const char**`
+    #              FOREIGN return into a `Dictionary[String,String,H]` handle (the
+    #              dictionary-at-the-boundary form).
+    #     When:    _emit_foreign_call, for a CSTRING_DICT return.
+    #     Expects: rt: the return's ResolvedType. impl: the concrete class the analyzer
+    #              stamped (`analyze/foreign_marshal.py`). call: the C call's text.
+    #              frees: the frees to run after the copy, or "".
+    #     Returns: a lambda that builds the concrete dictionary, inserts each decoded
+    #              pair, and returns it upcast to the Dictionary return type; a NULL
+    #              result gives an empty dictionary.
+    #     Mutates: nothing.
+    #     Fails:   never.
+    #     Errors:  never.
 
-        The concrete class is the analyzer's (only for the String/String shape the
-        boundary admits) — an instance when monomorphized, never rebuilt by name.
-        """
-        dict_ty = self._ty(rt)  # _ev_unique<Dictionary<...>>
-        construct = f"{dict_ty}(make_ev_unique<{tl.lower_class_name(impl, self.u)}>().release())"
-        # A method is a free function, never a C++ member: insert is the interface's
-        # dispatcher, called on `_ev_self(_out)`.
-        insert = self._call_by_name(
-            rt.decl,
-            "insert",
-            "_out",
-            "->",
-            "ENVZN::_string_from_utf8(_r[_i]), ENVZN::_string_from_utf8(_r[_i + 1])",
-            2,
-        )
-        return (
-            f"([&]() -> {dict_ty} {{ const char** _r = {call}; "
-            f"auto _out = {construct}; "
-            f"if (_r) {{ for (int _i = 0; _r[_i] && _r[_i + 1]; _i += 2) {{ "
-            f"{insert}; }} {frees}}} "
-            f"return _out; }}())"
-        )
+    #     The concrete class is the analyzer's (only for the String/String shape the
+    #     boundary admits) — an instance when monomorphized, never rebuilt by name.
+    #     """
+    #     dict_ty = self._ty(rt)  # _ev_unique<Dictionary<...>>
+    #     construct = f"{dict_ty}(make_ev_unique<{tl.lower_class_name(impl, self.u)}>().release())"
+    #     # A method is a free function, never a C++ member: insert is the interface's
+    #     # dispatcher, called on `_ev_self(_out)`.
+    #     insert = self._call_by_name(
+    #         rt.decl,
+    #         "insert",
+    #         "_out",
+    #         "->",
+    #         "ENVZN::_string_from_utf8(_r[_i]), ENVZN::_string_from_utf8(_r[_i + 1])",
+    #         2,
+    #     )
+    #     return (
+    #         f"([&]() -> {dict_ty} {{ const char** _r = {call}; "
+    #         f"auto _out = {construct}; "
+    #         f"if (_r) {{ for (int _i = 0; _r[_i] && _r[_i + 1]; _i += 2) {{ "
+    #         f"{insert}; }} {frees}}} "
+    #         f"return _out; }}())"
+    #     )
 
     def _call_result_is_adopted(self, e) -> bool:
         """Does:    tests whether a class-shaped call result comes back as a raw `T*` that

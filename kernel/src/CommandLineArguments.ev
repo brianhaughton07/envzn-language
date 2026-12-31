@@ -26,7 +26,7 @@ MODULE ENVZN
 ///     args->addTextOption("output", "o", "", "where to write the result")
 ///     args->require("output")
 ///     args->addPositional("input", "the file to read")
-///     IF args->parse() THEN { ... read the values ... } ELSE { ... print $ERR_MESSAGE and args->usage() ... }
+///     IF args->parse() THEN { ... read the values ... } ELSE { ... print $ERR_MESSAGE, or args->problem() ... }
 ///     IF args->helpRequested() THEN { Stdio->printline(args->usage()) ... }
 ///     int64 jobs = args->integerValue("jobs")
 ///     String input := args->positional("input")
@@ -77,11 +77,20 @@ CLASS CommandLineArguments {
 
     PRIVATE boolean helpAsked
 
+    PRIVATE String problemWhat              // the last parse()'s problem: its headline …
+    PRIVATE String problemDetail            // … the specific facts …
+    PRIVATE String problemFix               // … a command to type instead …
+    PRIVATE String problemSuggestion        // … and the closest known name, or ""
+
     /// Creates a parser over argv as the program received it; argv[0] names the program in usage().
     INIT(REFERENCE String[] argv) {
         .program := ""
         .declaring = GLOBAL
         .chosen = GLOBAL
+        .problemWhat := ""
+        .problemDetail := ""
+        .problemFix := ""
+        .problemSuggestion := ""
         IF argv.length > 0 THEN {
             .program := DUPLICATE argv[0]
         }
@@ -224,6 +233,10 @@ CLASS CommandLineArguments {
     ///          option of another command, a missing or ill-typed value, an extra word, or a
     ///          missing required option, positional or command.
     MODIFY METHOD parse() RETURNS (boolean ok | STATUS s) {
+        .problemWhat := ""
+        .problemDetail := ""
+        .problemFix := ""
+        .problemSuggestion := ""
         boolean optionsEnded = FALSE
         int64 i = 0
         WHILE i < .words.length DO {
@@ -235,7 +248,10 @@ CLASS CommandLineArguments {
                 IF (.commandNames.length > 0) AND (.chosen == GLOBAL) THEN {
                     int64 c = commandNamed(word)
                     IF c == NOT_FOUND THEN {
-                        s = FAILURE(("unknown command '$1'; the commands are $2")->format(word, commandList()))
+                        String unknownCommand := ("unknown command '$1'")->format(word)
+                        noteProblem("not a command", unknownCommand, ("$1 --help")->format(programName()),
+                                    TextMatch.closest(word, .commandNames))
+                        s = FAILURE(unknownCommand)
                         RETURN (s)
                     }
                     .chosen = c
@@ -250,7 +266,9 @@ CLASS CommandLineArguments {
                         .rest[.rest.length] := DUPLICATE word
                     }
                     ELSE {
-                        s = FAILURE(("unexpected argument '$1'")->format(word))
+                        String unexpected := ("unexpected argument '$1'")->format(word)
+                        noteProblem("argument not expected here", unexpected, ("$1 --help")->format(invocation()), "")
+                        s = FAILURE(unexpected)
                         RETURN (s)
                     }
                 }
@@ -290,7 +308,9 @@ CLASS CommandLineArguments {
 
                 IF .kinds[k] == KIND_FLAG THEN {
                     IF hasInline THEN {
-                        s = FAILURE(("option --$1 takes no value")->format(.names[k]))
+                        String noValue := ("option --$1 takes no value")->format(.names[k])
+                        noteProblem("option takes no value", noValue, ("$1 --$2")->format(invocation(), .names[k]), "")
+                        s = FAILURE(noValue)
                         RETURN (s)
                     }
                     .seen[k] = 1
@@ -300,7 +320,9 @@ CLASS CommandLineArguments {
                     String text := inlineValue
                     IF NOT hasInline THEN {
                         IF (i + 1) >= .words.length THEN {
-                            s = FAILURE(("option --$1 needs a value")->format(.names[k]))
+                            String needsValue := ("option --$1 needs a value")->format(.names[k])
+                            noteProblem("option needs a value", needsValue, ("$1 --$2 <value>")->format(invocation(), .names[k]), "")
+                            s = FAILURE(needsValue)
                             RETURN (s)
                         }
                         i++
@@ -312,7 +334,9 @@ CLASS CommandLineArguments {
                             .integers[k] = got
                         }
                         ELSE {
-                            s = FAILURE(("option --$1 expects a whole number, not '$2'")->format(.names[k], text))
+                            String notWhole := ("option --$1 expects a whole number, not '$2'")->format(.names[k], text)
+                            noteProblem("option needs a whole number", notWhole, ("$1 --$2 4")->format(invocation(), .names[k]), "")
+                            s = FAILURE(notWhole)
                             RETURN (s)
                         }
                     }
@@ -322,7 +346,9 @@ CLASS CommandLineArguments {
                             .floats[k] = got2
                         }
                         ELSE {
-                            s = FAILURE(("option --$1 expects a number, not '$2'")->format(.names[k], text))
+                            String notNumber := ("option --$1 expects a number, not '$2'")->format(.names[k], text)
+                            noteProblem("option needs a number", notNumber, ("$1 --$2 0.5")->format(invocation(), .names[k]), "")
+                            s = FAILURE(notNumber)
                             RETURN (s)
                         }
                     }
@@ -339,18 +365,24 @@ CLASS CommandLineArguments {
             RETURN (ok)
         }
         IF (.commandNames.length > 0) AND (.chosen == GLOBAL) THEN {
-            s = FAILURE(("missing command: one of $1")->format(commandList()))
+            noteProblem("a command is needed", ("the commands are $1")->format(commandList()),
+                        ("$1 --help")->format(programName()), "")
+            s = FAILURE("missing command")
             RETURN (s)
         }
         FOR k = 0 UNTIL .names.length {
             IF (.required[k] == 1) AND (.seen[k] == 0) AND visible(.scopes[k]) THEN {
-                s = FAILURE(("missing required option --$1")->format(.names[k]))
+                String missingOption := ("missing required option --$1")->format(.names[k])
+                noteProblem("required option missing", missingOption, ("$1 --$2 <value>")->format(invocation(), .names[k]), "")
+                s = FAILURE(missingOption)
                 RETURN (s)
             }
         }
         FOR j = 0 UNTIL .positionalNames.length {
             IF visible(.positionalScopes[j]) AND (.positionalOptional[j] == 0) AND (.positionalFilled[j] == 0) THEN {
-                s = FAILURE(("missing argument <$1>")->format(.positionalNames[j]))
+                String missingArgument := ("missing argument <$1>")->format(.positionalNames[j])
+                noteProblem("required argument missing", missingArgument, ("$1 <$2>")->format(invocation(), .positionalNames[j]), "")
+                s = FAILURE(missingArgument)
                 RETURN (s)
             }
         }
@@ -405,6 +437,33 @@ CLASS CommandLineArguments {
     /// Fails:   never.
     METHOD helpRequested() RETURNS boolean {
         RETURN (.helpAsked)
+    }
+
+    /// The problem the last parse() found, in four parts; every part is "" when parse() succeeded.
+    /// what is the headline; detail the specific facts; fix a command to type; suggestion the
+    /// closest known name to a mistyped one, or "".
+    ///
+    /// Fails:   never.
+    METHOD problem() RETURNS (String what, String detail, String fix, String suggestion) {
+        what := DUPLICATE .problemWhat
+        detail := DUPLICATE .problemDetail
+        fix := DUPLICATE .problemFix
+        suggestion := DUPLICATE .problemSuggestion
+        RETURN (what, detail, fix, suggestion)
+    }
+
+    /// The command line as the user typed it, the program shortened to its file name: `epm bild`.
+    ///
+    /// Fails:   never.
+    METHOD commandLine() RETURNS String {
+        DynamicString out := CREATE DynamicString()
+        $? := out->append(programName())
+        FOR word IN .words {
+            $? := out->append(" ")
+            $? := out->append(word)
+        }
+        String result := out->toString()
+        RETURN (result)
     }
 
     /// Whether the flag or option appeared on the command line.
@@ -683,16 +742,66 @@ CLASS CommandLineArguments {
         RETURN ((NOT .shortNames[k]->isEmpty()) AND .shortNames[k]->equals(key))
     }
 
-    /// The failure message for an option word that applies to nothing here.
-    PRIVATE METHOD misplacedOrUnknown(REFERENCE String key, boolean isLong, REFERENCE String word) RETURNS String {
+    /// Records the problem with an option word that applies to nothing here, and returns its failure message.
+    PRIVATE MODIFY METHOD misplacedOrUnknown(REFERENCE String key, boolean isLong, REFERENCE String word) RETURNS String {
         FOR k = 0 UNTIL .names.length {
             IF (.scopes[k] != GLOBAL) AND namesOption(k, key, isLong) THEN {
                 String placed := ("$1 is an option of '$2 $3'")->format(word, .program, .commandNames[.scopes[k]])
+                noteProblem("option belongs to another command", placed,
+                            ("$1 $2 $3")->format(programName(), .commandNames[.scopes[k]], word), "")
                 RETURN (placed)
             }
         }
         String unknown := ("unknown option '$1'")->format(word)
+        String suggestion := ""
+        IF isLong THEN {
+            String closest := TextMatch.closest(key, visibleLongNames())
+            IF NOT closest->isEmpty() THEN {
+                suggestion := ("--$1")->format(closest)
+            }
+        }
+        noteProblem("not an option", unknown, ("$1 --help")->format(invocation()), suggestion)
         RETURN (unknown)
+    }
+
+    /// The long names of the options that apply to this command line.
+    PRIVATE METHOD visibleLongNames() RETURNS String[] {
+        String[] found
+        FOR k = 0 UNTIL .names.length {
+            IF visible(.scopes[k]) THEN {
+                found[found.length] := DUPLICATE .names[k]
+            }
+        }
+        RETURN (found)
+    }
+
+    /// Keeps the four parts of the problem parse() is about to report, for problem().
+    PRIVATE MODIFY METHOD noteProblem(REFERENCE String what, REFERENCE String detail,
+                                      REFERENCE String fix, REFERENCE String suggestion) {
+        .problemWhat := DUPLICATE what
+        .problemDetail := DUPLICATE detail
+        .problemFix := DUPLICATE fix
+        .problemSuggestion := DUPLICATE suggestion
+    }
+
+    /// The program's file name: argv[0] after its last "/", or all of it.
+    PRIVATE METHOD programName() RETURNS String {
+        IF .program->lastIndexOf("/") THEN {
+            int64 slash = $RETURNED
+            String name := .program->substring(slash + 1, .program->length() - slash - 1)
+            RETURN (name)
+        }
+        String whole := DUPLICATE .program
+        RETURN (whole)
+    }
+
+    /// The program's file name, then the chosen command's word when there is one: `epm build`.
+    PRIVATE METHOD invocation() RETURNS String {
+        String head := programName()
+        IF .chosen != GLOBAL THEN {
+            head := ("$1 $2")->format(head, .commandNames[.chosen])
+        }
+        RETURN (head)
     }
 
     /// Option k as the help text spells it, such as `-o, --output <text>`.

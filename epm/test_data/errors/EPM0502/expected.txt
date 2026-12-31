@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0502] extern:modules-disagree: two modules declare one library differently
+  in m0502/m0502.json and m0502/d0502/d0502.json, "external-dependencies"
+  'pcre2': "form" is shared in one and static in the other
+
+  Example:    app.json: "form": "shared", Data.json: "form": "static" for pcre2
+  Corrected:  "form": "shared" in both
+  See: docs/specifications-implemented/external-dependencies-design.md §5.4 Several modules, one package — `agree`

@@ -1,0 +1,62 @@
+// IdShape.ev — a subject for IDENTITY's member lists: every access level, a
+// CONSTANT, a DERIVED field, inheritance, an override, an interface method, a
+// pipe return, a generic method and the three parameter modes.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS IdShape EXTENDS IdBase IMPLEMENTS HiddenClassCounter {
+    int32 width
+    INTERNAL String label
+    PRIVATE int64 secret
+    PROTECTED int32 depth
+    CONSTANT int32 LIMIT = 10
+    DERIVED String display
+
+    INIT() {
+        SUPER()
+        .width = 3
+        .label = "shape"
+        .secret = 4
+        .depth = 5
+        .display = ""
+    }
+
+    OVERRIDE METHOD describe() RETURNS int64 {
+        RETURN (.secret)
+    }
+
+    MODIFY METHOD bump(int32 by) {
+        .width = .width + by
+    }
+
+    METHOD total() RETURNS int32 {
+        RETURN (.width + .depth)
+    }
+
+    METHOD split(int32 v) RETURNS (int32 half | STATUS status) {
+        IF (v % 2) != 0 THEN {
+            status = FAILURE("split: odd input")
+            RETURN (status)
+        }
+        half = v / 2
+        RETURN (half)
+    }
+
+    TEMPLATE: GIVEN TYPE T IS PRIMITIVE:
+    METHOD echo[T](T v) RETURNS T {
+        RETURN (v)
+    }
+
+    METHOD measure(REFERENCE String s, MUTABLE REFERENCE int32[] acc, int64 n) RETURNS int64 {
+        RETURN (n + s->length())
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        .display := DUPLICATE .label
+        RETURN (SUCCESS)
+    }
+}

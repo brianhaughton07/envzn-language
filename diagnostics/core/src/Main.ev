@@ -1,0 +1,328 @@
+// diagnostics / core / src/Main.ev — Level 2, the CORE tier.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Answers: do the semantics a program leans on daily hold, ON THIS MACHINE?
+// Level 1 asks whether you can write Envzn at all; this level asks whether a
+// typical program will behave (diagnostics-levels-2-3-design.md §4).
+//
+// The three authoring rules of level 1 hold here too, and run_diagnostics.sh
+// lints them before it builds: no reading emitted C++, assert only observable
+// behaviour, never assert on diagnostic text.
+//
+// THE DRIVER. A case is a method named core_<clause>_<name> on the clause
+// class of its file (I_D_empty.ev holds CoreIDEmpty). Envzn cannot list a
+// class's methods, so every case is called here by name, exactly once, and
+// run_diagnostics.sh fails the run when one is not — or when its clause is not
+// a heading of the constitution.
+//
+// THE FILTER. `core <clause>` (run_diagnostics.sh --clause I.D) runs only the
+// clause classes inside that clause, or containing it. A filter finer than a
+// clause class runs the whole class.
+//
+// Unlike level 1 this binary runs through evTest::TestRunner. evtestcheck,
+// built and run first, is what licenses that.
+
+MODULE core
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF DiagnosticsOptions {
+    // TRUE when `outer` is `inner` or a clause that contains it, at a dot:
+    // I.D contains I.D.iv; I.D.i does not.
+    METHOD contains(REFERENCE String outer, REFERENCE String inner) RETURNS boolean {
+        IF inner->equals(outer) THEN { RETURN (TRUE) }
+        String withDot := ("$1.")->format(outer)
+        RETURN (inner->startsWith(withDot))
+    }
+
+    // Does this run include the clause class for `clause`?
+    METHOD runs(REFERENCE DiagnosticsOptions options, REFERENCE String clause) RETURNS boolean {
+        IF options.clause->isEmpty() THEN { RETURN (TRUE) }
+        IF contains(options.clause, clause) THEN { RETURN (TRUE) }
+        RETURN (contains(clause, options.clause))
+    }
+
+    METHOD start(REFERENCE DiagnosticsOptions options) RETURNS STATUS {
+        printline("diagnostics: level 2 (core)")
+        evTest::TestRunner r := CREATE()
+
+        IF runs(options, "I.D.i") THEN {
+            CoreIDPrimitives prim := CREATE CoreIDPrimitives()
+            prim->core_I_D_i_signedRanges(r)
+            prim->core_I_D_i_unsignedRanges(r)
+            prim->core_I_D_i_defaultZero(r)
+            prim->core_I_D_i_floats(r)
+            prim->core_I_D_i_charAndBoolean(r)
+            prim->core_I_D_i_int128(r)
+            prim->core_I_D_i_decimal128(r)
+            prim->core_I_D_i_number(r)
+            prim->core_I_D_i_complex(r)
+            prim->core_I_D_i_binaryRulesSmoke(r)
+            prim->core_I_D_i_binarySmoke(r)
+            prim->core_I_D_i_charFamilySmoke(r)
+            prim->core_I_D_i_numberOrderingSmoke(r)
+            prim->core_I_D_i_numericSimplificationSmoke(r)
+            prim->core_I_D_i_numericWidthSmoke(r)
+            prim->core_I_D_i_numberPowFallsBack(r)
+        }
+        IF runs(options, "I.D.iv") THEN {
+            CoreIDEmpty empty := CREATE CoreIDEmpty()
+            empty->core_I_D_iv_absenceIsAState(r)
+            empty->core_I_D_iv_defaultByIsValid(r)
+            empty->core_I_D_iv_emptyField(r)
+            empty->core_I_D_iv_narrowingPastReturn(r)
+            empty->core_I_D_iv_absenceSmoke(r)
+        }
+        IF runs(options, "I.D.vi") THEN {
+            CoreIDContainers text := CREATE CoreIDContainers()
+            text->core_I_D_vi_string(r)
+            text->core_I_D_vi_dynamicString(r)
+            text->core_I_D_vi_byteBuffer(r)
+            text->core_I_D_vi_utf8Widths(r)
+            text->core_I_D_vi_utf8Rejects(r)
+            text->core_I_D_vi_dynamicByteBuffer(r)
+        }
+        IF runs(options, "I.D.viii") THEN {
+            CoreIDConversions conv := CREATE CoreIDConversions()
+            conv->core_I_D_viii_wideningInto(r)
+            conv->core_I_D_viii_narrowingAs(r)
+            conv->core_I_D_viii_floatToInt(r)
+            conv->core_I_D_viii_text(r)
+            conv->core_I_D_viii_convWidenSmoke(r)
+            conv->core_I_D_viii_radixParseSmoke(r)
+            conv->core_I_D_viii_charIntoStringReplacement(r)
+        }
+        IF runs(options, "I.E") THEN {
+            CoreIE decl := CREATE CoreIE()
+            decl->core_I_E_localsAtDeclaration(r)
+            decl->core_I_E_fieldDefaults(r)
+            decl->core_I_E_constants(r)
+            decl->core_I_E_positionalParameters(r)
+            decl->core_I_E_cxxKeywordNames(r)
+            decl->core_I_E_oneNewNamePerLine(r)
+            decl->core_I_E_constantSmoke(r)
+            decl->core_I_E_fixedConstSmoke(r)
+        }
+        IF runs(options, "I.F") THEN {
+            CoreIFAccess access := CREATE CoreIFAccess()
+            access->core_I_F_i_dotAndArrow(r)
+            access->core_I_F_iii_createPicksInit(r)
+            access->core_I_F_iv_calls(r)
+            access->core_I_F_iv_commaReturn(r)
+            access->core_I_F_iii_multiInitSmoke(r)
+            access->core_I_F_iv_discardReturnSmoke(r)
+            access->core_I_F_iv_voidReturnSmoke(r)
+            CoreIFOperators ops := CREATE CoreIFOperators()
+            ops->core_I_F_ii_arithmetic(r)
+            ops->core_I_F_ii_incrementDecrement(r)
+            ops->core_I_F_ii_comparison(r)
+            ops->core_I_F_ii_bitwise(r)
+            ops->core_I_F_ii_overflowAndWrap(r)
+            ops->core_I_F_ii_arithmeticSafetySmoke(r)
+            ops->core_I_F_ii_bitEqualsSmoke(r)
+            ops->core_I_F_ii_bitRotateSmoke(r)
+            ops->core_I_F_ii_bitwiseTypeSmoke(r)
+            ops->core_I_F_ii_charOffsetSmoke(r)
+            ops->core_I_F_ii_factorialSmoke(r)
+            ops->core_I_F_ii_floatBitcastSmoke(r)
+            ops->core_I_F_ii_floatModuloSmoke(r)
+            ops->core_I_F_ii_incTypeSmoke(r)
+            ops->core_I_F_ii_powerSmoke(r)
+            ops->core_I_F_ii_shiftSemanticsSmoke(r)
+            ops->core_I_F_ii_wrappingArithSmoke(r)
+            ops->core_I_F_ii_xorSmoke(r)
+            ops->core_I_F_vi_literalColon(r)
+        }
+        IF runs(options, "I.G") THEN {
+            CoreIG assign := CREATE CoreIG()
+            assign->core_I_G_valueCopy(r)
+            assign->core_I_G_moveFromField(r)
+            assign->core_I_G_moveFromLocal(r)
+            assign->core_I_G_explicitCopy(r)
+            assign->core_I_G_referenceBind(r)
+            assign->core_I_G_anonymousBlock(r)
+            assign->core_I_G_chainAssignSmoke(r)
+            assign->core_I_G_referenceBindSmoke(r)
+        }
+        IF runs(options, "I.H") THEN {
+            CoreIH control := CREATE CoreIH()
+            control->core_I_H_ii_conditional(r)
+            control->core_I_H_iii_countedLoops(r)
+            control->core_I_H_iii_conditionLoops(r)
+            control->core_I_H_iii_collectionLoops(r)
+            control->core_I_H_iii_breakContinueLabel(r)
+            control->core_I_H_iii_earlyReturn(r)
+            control->core_I_H_ii_labelExitSmoke(r)
+            control->core_I_H_iii_cStyleForSmoke(r)
+            control->core_I_H_iii_cStyleLoopSmoke(r)
+            control->core_I_H_iii_doLoopSmoke(r)
+            control->core_I_H_iii_forInRawArraySmoke(r)
+            control->core_I_H_iii_forStepSmoke(r)
+            control->core_I_H_iii_loopFormsSmoke(r)
+            control->core_I_H_iii_objectIteratorSmoke(r)
+        }
+        IF runs(options, "I.I") THEN {
+            CoreIIOwnership own := CREATE CoreIIOwnership()
+            own->core_I_I_i_ownerScopeEnds(r)
+            own->core_I_I_i_fieldEndsWithOwner(r)
+            own->core_I_I_i_moveChangesWhereItEnds(r)
+            own->core_I_I_i_reverseOrder(r)
+            own->core_I_I_i_cleanupNormalExitSmoke(r)
+            own->core_I_I_i_consumeSmoke(r)
+            CoreIIReference refs := CREATE CoreIIReference()
+            refs->core_I_I_iv_readThroughReference(r)
+            refs->core_I_I_iv_writeThroughReference(r)
+            refs->core_I_I_iv_referenceToPrimitive(r)
+            refs->core_I_I_iv_referenceLocal(r)
+            refs->core_I_I_iv_arrayIfaceRefBindSmoke(r)
+            refs->core_I_I_iv_arrayReferenceSmoke(r)
+            refs->core_I_I_iv_iterRefSmoke(r)
+            refs->core_I_I_iv_ndRefParamSmoke(r)
+            refs->core_I_I_iv_referenceHolderShapesSmoke(r)
+            refs->core_I_I_iv_scalarOutParamSmoke(r)
+        }
+        IF runs(options, "I.J") THEN {
+            CoreIJNd nd := CREATE CoreIJNd()
+            nd->core_I_J_i_ndShape(r)
+            nd->core_I_J_i_ndIndexing(r)
+            nd->core_I_J_i_ndColumnMajor(r)
+            nd->core_I_J_i_blittableSmoke(r)
+            nd->core_I_J_i_elementAccessFormsSmoke(r)
+            nd->core_I_J_i_fixedArrayAggregateSmoke(r)
+            nd->core_I_J_i_fixedArrayFieldSmoke(r)
+            nd->core_I_J_i_fixedArrayInitSmoke(r)
+            nd->core_I_J_i_ndArrayArithmeticSmoke(r)
+            nd->core_I_J_i_ndArrayFixedSmoke(r)
+            nd->core_I_J_i_ndArrayIterSmoke(r)
+            nd->core_I_J_i_ndArrayReshapeSmoke(r)
+            nd->core_I_J_i_ndArraySmoke(r)
+            nd->core_I_J_i_ndObjectArraySmoke(r)
+            nd->core_I_J_i_ndParamMatrixSmoke(r)
+            nd->core_I_J_i_ndWidenSmoke(r)
+            CoreDictionary dict := CREATE CoreDictionary()
+            dict->core_I_J_ii_dictionaryInsertLookup(r)
+            dict->core_I_J_ii_dictionaryReplaceRemove(r)
+            dict->core_I_J_iii_dictionaryIteration(r)
+            CoreIJCollections coll := CREATE CoreIJCollections()
+            coll->core_I_J_ii_setDuplicateAdd(r)
+            coll->core_I_J_ii_queueStackStatus(r)
+            coll->core_I_J_ii_setOpsKeepHasher(r)
+            coll->core_I_J_ii_dequeBothEnds(r)
+            coll->core_I_J_iii_peekDoesNotStep(r)
+            coll->core_I_J_iii_skipSemantics(r)
+            coll->core_I_J_iii_failedSkipLeavesCursor(r)
+            coll->core_I_J_iii_skipBackAtEnd(r)
+            CoreIJValues values := CREATE CoreIJValues()
+            values->core_I_J_iv_struct(r)
+            values->core_I_J_v_groupMatch(r)
+            values->core_I_J_vi_valueClass(r)
+            values->core_I_J_vi_valueClassInArray(r)
+            values->core_I_J_iv_ownFileStructSmoke(r)
+            values->core_I_J_iv_structSmoke(r)
+            values->core_I_J_v_groupOfGroupsSmoke(r)
+            values->core_I_J_v_nestedGroupSmoke(r)
+            values->core_I_J_vi_valueClassKeywordSmoke(r)
+            values->core_I_J_vi_valueClassReturnSmoke(r)
+            CoreIJSlots slots := CREATE CoreIJSlots()
+            slots->core_I_J_vi_growableGapStruct(r)
+            slots->core_I_J_vi_growableGapValueClass(r)
+            slots->core_I_J_vi_fixedArrayStruct(r)
+            slots->core_I_J_vi_fixedArrayValueClass(r)
+            slots->core_I_J_vi_ndArrayStruct(r)
+            slots->core_I_J_vi_ndArrayValueClass(r)
+            slots->core_I_J_vi_whenValueClass(r)
+            slots->core_I_J_vi_defaultLocal(r)
+            values->core_I_J_vi_valueClassSmoke(r)
+        }
+        IF runs(options, "I.K") THEN {
+            CoreIKClasses classes := CREATE CoreIKClasses()
+            classes->core_I_K_i_fieldsAndModify(r)
+            classes->core_I_K_ii_interfaceDispatch(r)
+            classes->core_I_K_ii_abstractClass(r)
+            classes->core_I_K_iii_overrideDispatch(r)
+            classes->core_I_K_v_superInit(r)
+            classes->core_I_K_i_singletonSmoke(r)
+            CoreDictionary dictEq := CREATE CoreDictionary()
+            dictEq->core_I_K_iv_emptyDictionariesEqual(r)
+            CoreIKLenses lenses := CREATE CoreIKLenses()
+            lenses->core_I_K_iii_lensWhenClass(r)
+            lenses->core_I_K_iii_lensWhenInterface(r)
+            lenses->core_I_K_iii_lensCallsConcrete(r)
+            lenses->core_I_K_iii_lensSameObject(r)
+            lenses->core_I_K_iii_lensRoundTrip(r)
+            lenses->core_I_K_iii_lensIdentity(r)
+            lenses->core_I_K_iii_lensIdentityInterface(r)
+            lenses->core_I_K_iii_lensAllowedMembers(r)
+            lenses->core_I_K_iii_lensDropThroughTag(r)
+            lenses->core_I_K_iii_initCleanupChain(r)
+            lenses->core_I_K_iii_lensSharedThroughInterface(r)
+            CoreIKLensesChecked checkedLenses := CREATE CoreIKLensesChecked()
+            checkedLenses->core_I_K_iii_checkedNarrowingPasses(r)
+            checkedLenses->core_I_K_iii_checkedNarrowingPanics(r)
+            checkedLenses->core_I_K_iii_checkedNarrowingEmpty(r)
+            classes->core_I_K_ii_abstractClassSmoke(r)
+            classes->core_I_K_iii_assignmentRecoverySmoke(r)
+            classes->core_I_K_iii_protectedFieldSmoke(r)
+            classes->core_I_K_iii_visibilityAllowed(r)
+            classes->core_I_K_iii_recoveryJoinSmoke(r)
+            classes->core_I_K_iii_recoveryPlacementSmoke(r)
+            classes->core_I_K_iii_recoverySmoke(r)
+            classes->core_I_K_iii_refRecoverySmoke(r)
+            classes->core_I_K_v_concreteOverrideSmoke(r)
+            classes->core_I_K_v_covariantDelegateReturnSmoke(r)
+            classes->core_I_K_v_nestedBaseArgSmoke(r)
+            classes->core_I_K_v_superMethodSmoke(r)
+            classes->core_I_K_vi_arrayIfaceDispatch(r)
+            classes->core_I_K_vi_modifyContractSmoke(r)
+            classes->core_I_K_vi_polySmoke(r)
+            CoreIKGenerics generics := CREATE CoreIKGenerics()
+            generics->core_I_K_ix_whenImplementsBothArms(r)
+            generics->core_I_K_ix_typePreserving(r)
+            generics->core_I_K_ix_primitiveAndClass(r)
+            generics->core_I_K_ix_genericCloneInheritanceSmoke(r)
+            generics->core_I_K_ix_genericCreateSmoke(r)
+            generics->core_I_K_ix_genericSmoke(r)
+        }
+        IF runs(options, "I.M") THEN {
+            CoreIMStatus statuses := CREATE CoreIMStatus()
+            statuses->core_I_M_i_statusKinds(r)
+            statuses->core_I_M_i_matchBindsMessage(r)
+            statuses->core_I_M_i_pipeXor(r)
+            statuses->core_I_M_i_multiSlotPipe(r)
+            statuses->core_I_M_i_statusAsCondition(r)
+            statuses->core_I_M_i_bareStatusCondition(r)
+            statuses->core_I_M_i_partialSuccessSmoke(r)
+            statuses->core_I_M_i_pipeArmScopeSmoke(r)
+            statuses->core_I_M_i_pipeBasicV2Smoke(r)
+            statuses->core_I_M_i_pipeElseIfV2Smoke(r)
+            statuses->core_I_M_i_pipeElseV2Smoke(r)
+            statuses->core_I_M_i_pipeWhileV2Smoke(r)
+            statuses->core_I_M_i_statusPipeSmoke(r)
+            CoreIMPanic panics := CREATE CoreIMPanic()
+            panics->core_I_M_ii_recoverCatches(r)
+            panics->core_I_M_ii_matchedByType(r)
+            panics->core_I_M_ii_recoverAncestor(r)
+            panics->core_I_M_ii_cleanupOnUnwind(r)
+            panics->core_I_M_ii_finallyAlwaysRuns(r)
+            panics->core_I_M_ii_cleanupUnwindSmoke(r)
+            panics->core_I_M_ii_ctorPanicOrderSmoke(r)
+            panics->core_I_M_ii_errorCauseSmoke(r)
+            panics->core_I_M_ii_errorSmoke(r)
+            panics->core_I_M_assertFamilySmoke(r)
+        }
+
+        // Last, so a crash in the drop cannot hide any other case's result.
+        IF runs(options, "I.J.ii") THEN {
+            CoreIJCollections longLists := CREATE CoreIJCollections()
+            longLists->core_I_J_ii_longListDrops(r)
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("diagnostics level 2 failed"))
+        }
+        printline("core ok")
+        RETURN (SUCCESS)
+    }
+}

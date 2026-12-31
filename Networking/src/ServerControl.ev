@@ -1,29 +1,39 @@
-// ServerControl.ev
+// ServerControl.ev — the shared handle a caller uses to watch and stop a running Server.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The handle a caller uses to watch and stop a running Server (design §6):
-// stop, drain, the bound port and the connection counts, readable and
-// settable from any thread. Owned by the caller and passed to run(control),
-// never stored on the server (F11 / E6087).
-//
-// Every count is an atomic, raised and lowered by compare-and-swap: the
-// kernel has no fetchAdd (X5). in-flight counts a connection from the moment
-// the accept thread admits it until its job closes it, queued or running, so
-// the server can turn the next one away before the pool's queue is full.
-SHARED CLASS ServerControl IMPLEMENTS Shareable {     // atomics only; every method callable from any thread
+/// The handle a caller uses to watch and stop a running Server: stop, drain,
+/// the bound port and the connection counts, readable and settable from any
+/// thread. Owned by the caller and passed to run(control), never stored on
+/// the server (E6087). It holds atomics only, so every method is callable
+/// from any thread.
+///
+/// Every count is an atomic, raised and lowered by compare-and-swap: the
+/// kernel has no fetchAdd. in-flight counts a connection from the moment
+/// the accept thread admits it until its job closes it, queued or running, so
+/// the server can turn the next one away before the pool's queue is full.
+SHARED CLASS ServerControl IMPLEMENTS Shareable {
+    // TRUE once a stop has been asked.
     PRIVATE AtomicBoolean stop
+    // TRUE once run() has closed the listener and begun the drain.
     PRIVATE AtomicBoolean draining
+    // The port the listener bound; 0 until run() binds it.
     PRIVATE AtomicInt32 boundPort
+    // Connections a worker is serving right now.
     PRIVATE AtomicInt64 active
+    // Connections finished over the lifetime.
     PRIVATE AtomicInt64 served
+    // Connections turned away over the lifetime because the server was full.
     PRIVATE AtomicInt64 rejected
+    // Connections in flight: admitted and not yet closed, queued or running.
     PRIVATE AtomicInt32 admitted
 
+    /// Creates a control with no stop asked, port 0 and every count at 0.
+    ///
+    /// Fails:   never.
     INIT() {
         .stop := CREATE AtomicBoolean(FALSE)
         .draining := CREATE AtomicBoolean(FALSE)
@@ -34,7 +44,10 @@ SHARED CLASS ServerControl IMPLEMENTS Shareable {     // atomics only; every met
         .admitted := CREATE AtomicInt32(0)
     }
 
-    // Adds `by` to a counter; retries until no other thread moved it in between.
+    /// Adds `by` to a counter; retries until no other thread moved it in between.
+    ///
+    /// Cost:    O(1) expected; one retry per competing update.
+    /// Fails:   never.
     PRIVATE METHOD bump(REFERENCE AtomicInt64 counter, int64 by) {
         boolean done = FALSE
         WHILE NOT done DO {
@@ -43,7 +56,12 @@ SHARED CLASS ServerControl IMPLEMENTS Shareable {     // atomics only; every met
         }
     }
 
-    // bump for the in-flight count, which run() compares with an int32 capacity.
+    /// Adds `by` to an int32 counter, as bump does.
+    ///
+    /// For the in-flight count, which run() compares with an int32 capacity.
+    ///
+    /// Cost:    O(1) expected; one retry per competing update.
+    /// Fails:   never.
     PRIVATE METHOD bump32(REFERENCE AtomicInt32 counter, int32 by) {
         boolean done = FALSE
         WHILE NOT done DO {
@@ -55,40 +73,97 @@ SHARED CLASS ServerControl IMPLEMENTS Shareable {     // atomics only; every met
     // Stop and drain. requestStop is the caller's (any thread, any number of
     // times); beginDrain is run()'s, once the listener has closed. Protocols
     // read isDraining to finish the message in hand and close.
-    METHOD requestStop() { .stop->store(TRUE) }                               // ask run() to stop
-    METHOD stopRequested() RETURNS boolean { RETURN (.stop->load()) }         // TRUE once asked
-    METHOD beginDrain() { .draining->store(TRUE) }                            // run(): listener closed
-    METHOD isDraining() RETURNS boolean { RETURN (.draining->load()) }        // TRUE from then on
 
-    // The bound port: 0 until run() has bound the listener, which matters
-    // when listenOn asked for port 0.
-    METHOD setPort(int32 p) { .boundPort->store(p) }                          // run(), once bound
-    METHOD port() RETURNS int32 { RETURN (.boundPort->load()) }               // 0 until bound
+    /// Asks run() to stop.
+    ///
+    /// Any thread, any number of times.
+    ///
+    /// Fails:   never.
+    METHOD requestStop() { .stop->store(TRUE) }
+    /// TRUE once a stop has been asked.
+    ///
+    /// Fails:   never.
+    METHOD stopRequested() RETURNS boolean { RETURN (.stop->load()) }
+    /// Marks the drain begun; run() calls it once the listener has closed.
+    ///
+    /// Fails:   never.
+    METHOD beginDrain() { .draining->store(TRUE) }
+    /// TRUE from beginDrain on.
+    ///
+    /// Fails:   never.
+    METHOD isDraining() RETURNS boolean { RETURN (.draining->load()) }
 
-    // The accept thread admitted a connection and is about to hand it to the pool.
+    /// Records the bound port; run() calls it once the listener is bound.
+    ///
+    /// Fails:   never.
+    METHOD setPort(int32 p) { .boundPort->store(p) }
+    /// The bound port.
+    ///
+    /// Returns: 0 until run() has bound the listener, which matters when
+    ///          listenOn asked for port 0.
+    /// Fails:   never.
+    METHOD port() RETURNS int32 { RETURN (.boundPort->load()) }
+
+    /// Counts a connection in flight.
+    ///
+    /// The accept thread admitted it and is about to hand it to the pool.
+    ///
+    /// Fails:   never.
     METHOD connectionAdmitted() { bump32(.admitted, 1) }
 
-    // A worker began serving a connection.
+    /// Counts a connection out of flight that the pool refused.
+    ///
+    /// The accept thread admitted it, so it was in flight; it was never
+    /// active nor served.
+    ///
+    /// Fails:   never.
+    METHOD connectionWithdrawn() { bump32(.admitted, -1) }
+
+    /// Counts a connection active: a worker began serving it.
+    ///
+    /// Fails:   never.
     METHOD connectionOpened() { bump(.active, 1) }
 
-    // A worker finished with a connection: no longer active nor in flight, and served.
+    /// Counts a connection finished by its worker.
+    ///
+    /// It is no longer active nor in flight, and it counts as served.
+    ///
+    /// Fails:   never.
     METHOD connectionClosed() {
         bump(.active, -1)
         bump32(.admitted, -1)
         bump(.served, 1)
     }
 
-    // Not in the design's list: the setter rejectedCount() needs. The accept
-    // thread calls it when a full queue turns a connection away.
+    /// Counts a connection turned away.
+    ///
+    /// The accept thread calls it when a full queue rejects one.
+    ///
+    /// Fails:   never.
     METHOD connectionRejected() { bump(.rejected, 1) }
 
-    // Lifetime counts, readable from any thread.
-    METHOD activeCount() RETURNS int64 { RETURN (.active->load()) }           // being served right now
-    METHOD servedCount() RETURNS int64 { RETURN (.served->load()) }           // finished, handshake failures included
-    METHOD rejectedCount() RETURNS int64 { RETURN (.rejected->load()) }       // turned away because the server was full
+    /// Connections being served right now.
+    ///
+    /// Fails:   never.
+    METHOD activeCount() RETURNS int64 { RETURN (.active->load()) }
+    /// Connections finished over the lifetime, handshake failures included.
+    ///
+    /// Fails:   never.
+    METHOD servedCount() RETURNS int64 { RETURN (.served->load()) }
+    /// Connections turned away over the lifetime because the server was full.
+    ///
+    /// Fails:   never.
+    METHOD rejectedCount() RETURNS int64 { RETURN (.rejected->load()) }
 
-    // Admitted and not yet closed: queued in the pool or being served.
+    /// Connections admitted and not yet closed.
+    ///
+    /// Queued in the pool or being served.
+    ///
+    /// Fails:   never.
     METHOD inFlight() RETURNS int32 { RETURN (.admitted->load()) }
 
-    METHOD shareableKind() RETURNS String { RETURN ("ServerControl") }        // Shareable: the type's name
+    /// Shareable: the type's name.
+    ///
+    /// Fails:   never.
+    METHOD shareableKind() RETURNS String { RETURN ("ServerControl") }
 }

@@ -13,19 +13,62 @@ system /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate
 system /usr/lib/libSystem.B.dylib
 exit=0
 # anaconda
-runtime-check: FAILED — RuntimeCheck: hello: neither shipped, system nor declared: '/opt/anaconda3/lib/libz.1.dylib'
+error [EPM0704] package:unknown-library: the program links a library other machines lack
+  in bin/hello
+  '/opt/anaconda3/lib/libz.1.dylib'
+
+  Example:    epm package  (bin/hello links /opt/local/lib/libfoo.dylib)
+  Corrected:
+    1. link it from $(brew --prefix)/opt and declare it
+    2. link it statically: "form": "static"
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)
 exit=1
 # cellar
-runtime-check: FAILED — RuntimeCheck: hello: a versioned Cellar path (link opt/ instead): '/opt/homebrew/Cellar/openssl@3/3.4.0/lib/libssl.3.dylib'
+error [EPM0706] package:cellar-path: the program links a versioned Homebrew path
+  in bin/hello
+  '/opt/homebrew/Cellar/openssl@3/3.4.0/lib/libssl.3.dylib'
+
+  Example:    epm package  (links /opt/homebrew/Cellar/pcre2/10.42/lib/libpcre2-8.dylib)
+  Corrected:  export EV_EXTERNAL_PCRE2_PREFIX=$(brew --prefix)/opt/pcre2 && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)
 exit=1
 # prefix
-runtime-check: FAILED — RuntimeCheck: hello: not this target's Homebrew prefix (/opt/homebrew): '/usr/local/opt/openssl@3/lib/libssl.3.dylib'
+error [EPM0708] package:foreign-homebrew: the program links another machine's Homebrew
+  in bin/hello
+  '/usr/local/opt/openssl@3/lib/libssl.3.dylib' (this machine's prefix is /opt/homebrew)
+
+  Example:    epm package  (links /usr/local/opt/pcre2 on an Apple-silicon Mac)
+  Corrected:  export EV_EXTERNAL_PCRE2_PREFIX=$(brew --prefix)/opt/pcre2 && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)
 exit=1
 # formula
-runtime-check: FAILED — RuntimeCheck: hello: Homebrew formula libpng is not in runtimePackages: '/opt/homebrew/opt/libpng/lib/libpng16.16.dylib'
+error [EPM0705] package:undeclared-formula: a Homebrew package is not declared as a runtime need
+  in build-config.json, "nativeDeps"
+  'hello' needs the formula 'libpng' (/opt/homebrew/opt/libpng/lib/libpng16.16.dylib)
+
+  Example:    epm package  (links /opt/homebrew/opt/pcre2/lib/libpcre2-8.dylib)
+  Corrected:  in "nativeDeps" → "<name>": "runtimePackages": { "brew": ["<formula>"] }
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)
 exit=1
 # unshipped
-runtime-check: FAILED — RuntimeCheck: hello: not in lib/: '@rpath/libMissing.dylib'
+error [EPM0703] package:library-not-shipped: the program needs a library the package doesn't ship
+  in bin/hello
+  '@rpath/libMissing.dylib'
+
+  Example:    epm package  (bin/hello links @rpath/libFoo.dylib; Foo is not a dependency)
+  Corrected:  add Foo to "dependencies": epm add Foo --path ../Foo && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)
+exit=1
+# no Homebrew prefix
+error [EPM0704] package:unknown-library: the program links a library other machines lack
+  in bin/hello
+  '/opt/anaconda3/lib/libz.1.dylib' — this target has no Homebrew to declare it from
+
+  Example:    epm package  (bin/hello links /opt/local/lib/libfoo.dylib)
+  Corrected:
+    1. link it from $(brew --prefix)/opt and declare it
+    2. link it statically: "form": "static"
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)
 exit=1
 # live: epm itself
 exit=0

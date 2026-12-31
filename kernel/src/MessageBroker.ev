@@ -30,7 +30,7 @@ MODULE ENVZN
 ///         }
 ///         PARALLEL { broker->publish(m) }              // a publisher task
 ///     }
-TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
 CLASS MessageBroker[T] {
 
     // One channel per subscriber, co-owned with its Subscription.

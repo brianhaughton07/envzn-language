@@ -1,0 +1,20 @@
+// diagnostics / core / src/LnX.ev — lens fixture (LENS_LOWERING_DESIGN.md §14 F-B: X IMPLEMENTS I1, I2, I3).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS LnX IMPLEMENTS LnI1, LnI2, LnI3 {
+    int32 x
+
+    INIT() { .x = 7 }
+
+    METHOD one() RETURNS int32 { RETURN (1) }
+    METHOD two() RETURNS int32 { RETURN (2) }
+    METHOD three() RETURNS int32 { RETURN (3) }
+    METHOD shared() RETURNS int32 { RETURN (.x) }
+
+    MODIFY METHOD bump() { .x = .x + 1 }
+}

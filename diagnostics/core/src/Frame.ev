@@ -1,0 +1,14 @@
+// diagnostics / core / src (ported from smokes_archived/objectIteratorSmoke) / Frame.ev — a column-store analogue: stores a count,
+// synthesizes Rows on iteration. `iterator()` exposing an ObjectIterator is
+// what makes `FOR row IN frame` legal and typed (Bug #331).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+CLASS Frame {
+    PRIVATE int32 n
+    INIT(int32 count) { .n = count }
+    METHOD iterator() RETURNS RowIterator { RETURN (CREATE RowIterator(.n)) }
+}

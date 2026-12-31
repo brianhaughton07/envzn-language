@@ -14,7 +14,9 @@ MODULE ENVZN
 ///
 /// The work waits in ThreadHandoff under an int64 id, the only value that crosses into C.
 /// run holds no TRY: an error escaping a thread's root cannot be recovered, so the entry
-/// reports it as main does and the process exits with 1.
+/// records it as the program's stop and the thread ends. No thread but main ends the process:
+/// main waits for the kernel's threads, reports the first error once and exits with 1. A
+/// ProgramStop, raised once the program is stopping, ends the thread with nothing recorded.
 INTERNAL NAMESPACE ThreadEntry {
 
     /// Takes the work filed under id from ThreadHandoff, runs its start(), and drops it.

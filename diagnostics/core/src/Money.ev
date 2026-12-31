@@ -1,0 +1,24 @@
+// A VALUE CLASS element — stored INLINE (a value cell, not a handle), so it has
+// no EMPTY state: cells default-construct.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+VALUE CLASS Money {
+    PRIVATE int64 cents
+
+    // An array slot is default-constructed (I.J.vi(e), E1159).
+    INIT() {
+        .cents = 0
+    }
+
+    INIT(int64 c) {
+        .cents = c
+    }
+
+    METHOD cents() RETURNS int64 {
+        RETURN (.cents)
+    }
+}

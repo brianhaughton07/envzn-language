@@ -1,26 +1,37 @@
-// HttpResponse.ev
+// HttpResponse.ev — one HTTP response: status, headers and a byte body.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// HttpResponse holds object-typed fields (a header collection and a
-// ByteBuffer body), so it is a CLASS, not a STRUCT — STRUCT fields are
-// restricted to primitives and String (§10.4, E6003). Printable fields
-// (statusText, header key/value) stay String; the raw body is bytes.
-//
-// Headers are held in the wrapping collection Array[HttpHeader], not the
-// raw HttpHeader[] storage shorthand: the shorthand is non-copyable /
-// non-movable (E2063) and is only legal as a wrapper's private backing
-// store, never passed across a method boundary.
+/// One HTTP response: a status code and text, headers, and a byte body. A
+/// client receives one; a RequestHandler builds one to answer a request.
+///
+/// It holds object-typed fields (a header collection and a ByteBuffer body),
+/// so it is a CLASS, not a STRUCT — STRUCT fields are restricted to
+/// primitives and String (E6003). Printable fields (statusText, header
+/// key/value) stay String; the raw body is bytes.
+///
+/// Headers are held in the wrapping collection Array[HttpHeader], not the
+/// raw HttpHeader[] storage shorthand: the shorthand is non-copyable /
+/// non-movable (E2063) and is only legal as a wrapper's private backing
+/// store, never passed across a method boundary.
 CLASS HttpResponse {
+    // The status code; 0 marks a client-side transport failure.
     int32 statusCode
+    // The reason phrase, or why the transport failed.
     String statusText
+    // Every header, in order, duplicates included.
     PRIVATE Array[HttpHeader] headers
+    // The body bytes.
     ByteBuffer body
 
+    /// Creates a response from its parts.
+    ///
+    /// Copies text and takes ownership of the headers and body.
+    ///
+    /// Fails:   never.
     INIT(int32 code, REFERENCE String text, Array[HttpHeader] hdrs, ByteBuffer data) {
         .statusCode = code
         .statusText := DUPLICATE text
@@ -28,8 +39,12 @@ CLASS HttpResponse {
         .body := data
     }
 
-    // A response a RequestHandler builds: the status and its text,
-    // no headers and an empty body until addHeader / setBody add them.
+    /// Creates the response a RequestHandler builds: the status and its text.
+    ///
+    /// It has no headers and an empty body until addHeader / setBody add
+    /// them.
+    ///
+    /// Fails:   never.
     INIT(int32 code, REFERENCE String text) {
         .statusCode = code
         .statusText := DUPLICATE text
@@ -37,18 +52,27 @@ CLASS HttpResponse {
         .body := CREATE ByteBuffer()
     }
 
-    // Appends one header; an earlier header of the same name stays.
+    /// Appends one header; an earlier header of the same name stays.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addHeader(REFERENCE String key, REFERENCE String value) {
         HttpHeader h := CREATE HttpHeader(key, value)
         .headers->append(h)
     }
 
-    // Replaces the body; ResponseWriter derives Content-Length from it.
+    /// Replaces the body, taking ownership of data.
+    ///
+    /// ResponseWriter derives Content-Length from it.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setBody(ByteBuffer data) {
         .body := data
     }
 
-    // A copy of every header, in order — what ResponseWriter serialises.
+    /// A copy of every header, in order — what ResponseWriter serializes.
+    ///
+    /// Cost:    O(n) headers.
+    /// Fails:   never.
     METHOD getHeaders() RETURNS Array[HttpHeader] {
         Array[HttpHeader] copied := CREATE Array[HttpHeader]()
         FOR h IN .headers {
@@ -58,32 +82,45 @@ CLASS HttpResponse {
         RETURN (copied)
     }
 
-    // The status code; 0 is HttpClient's transport-failure marker.
+    /// The status code; 0 is the clients' transport-failure marker.
+    ///
+    /// Fails:   never.
     METHOD getStatusCode() RETURNS (int32 result) {
         result = .statusCode
         RETURN (result)
     }
 
-    // The reason phrase — or, on a status-0 response, why the transport failed.
+    /// The reason phrase — or, on a status-0 response, why the transport failed.
+    ///
+    /// Fails:   never.
     METHOD getStatusText() RETURNS (String result) {
         result := .statusText->clone()
         RETURN (result)
     }
 
-    // How many headers, duplicates counted separately.
+    /// How many headers, duplicates counted separately.
+    ///
+    /// Fails:   never.
     METHOD getHeaderCount() RETURNS (int64 result) {
         result = .headers->size()
         RETURN (result)
     }
 
-    // A copy of the body: bytes, never text.
+    /// A copy of the body: bytes, never text.
+    ///
+    /// Fails:   never.
     METHOD getBody() RETURNS (ByteBuffer result) {
         result := .body->clone()
         RETURN (result)
     }
 
-    // Case-insensitive lookup of a header value (HTTP header names are
-    // case-insensitive). Returns "" if the header is absent.
+    /// Case-insensitive lookup of a header value.
+    ///
+    /// HTTP header names are case-insensitive.
+    ///
+    /// Returns: the first match's value, or "" if the header is absent.
+    /// Cost:    O(n) headers.
+    /// Fails:   never.
     METHOD getHeaderValue(REFERENCE String name) RETURNS (String result) {
         result = ""
         FOR h IN .headers {
@@ -95,8 +132,12 @@ CLASS HttpResponse {
         RETURN (result)
     }
 
-    // TRUE when a and b are equal with ASCII A-Z folded; other characters
-    // must match exactly.
+    /// TRUE when a and b are equal with ASCII A-Z folded.
+    ///
+    /// Other characters must match exactly.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD eqIgnoreCase(REFERENCE String a, REFERENCE String b) RETURNS (boolean result) {
         IF a->length() != b->length() THEN { 
             result = FALSE  

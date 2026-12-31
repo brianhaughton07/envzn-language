@@ -1,4 +1,4 @@
-// FileSink.ev
+// FileSink.ev — a sink that appends each encoded record to a file.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,29 +6,48 @@
 
 MODULE Logger
 
-// File backend (the default for durable logging). Appends each encoded record
-// plus a newline to a file via the kernel `File` class (openAppend / appendText
-// / flush=fsync). Owns its `File` and its `LogEncoder`, both moved in. The
-// append handle is opened LAZILY on the first emit — INIT cannot return STATUS —
-// behind the `opened` guard. fsync runs on ERROR/FATAL so the entries that
-// matter most survive a crash. Like ConsoleSink it has no threshold of its own:
-// the Logger gates; a sink writes what it is handed. emit/flush/close are MODIFY
-// to satisfy LogSink and to drive File's MODIFY methods through the owned field.
+/// File backend (the default for durable logging). Appends each encoded record
+/// plus a newline to a file via the kernel `File` class (openAppend / appendText
+/// / flush=fsync). Owns its `File` and its `LogEncoder`, both moved in. The
+/// append handle is opened LAZILY on the first emit — INIT cannot return STATUS —
+/// behind the `opened` guard. fsync runs on ERROR/FATAL so the entries that
+/// matter most survive a crash. Like ConsoleSink it has no threshold of its own:
+/// the Logger gates; a sink writes what it is handed. emit/flush/close are MODIFY
+/// to satisfy LogSink and to drive File's MODIFY methods through the owned field.
 CLASS FileSink IMPLEMENTS LogSink {
+    // The destination file.
     File       file
+    // Renders each record as one line.
     LogEncoder encoder
+    // Whether the append handle is open.
     boolean    opened
 
+    /// Creates a sink for the file at path, taking ownership of enc.
+    ///
+    /// The file is not opened until the first emit.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String path, LogEncoder enc) {
         .file := CREATE File(path)
         .encoder := enc
         .opened = FALSE
     }
 
+    /// Always TRUE: the Logger gates by level, so a sink writes what it is handed.
+    ///
+    /// Fails:   never.
     METHOD isEnabled(LogLevel level) RETURNS boolean {
         RETURN (TRUE)
     }
 
+    /// Appends record's encoded line, plus a newline, to the file.
+    ///
+    /// Opens the file for append on first use. For ERROR and FATAL it also
+    /// flushes to disk.
+    ///
+    /// Cost:    O(length of the line), plus an fsync for ERROR and FATAL.
+    /// Fails:   STATUS FAILURE when the file cannot be opened for append, the
+    ///          write fails, or (ERROR and FATAL) the flush fails.
     MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS {
         IF NOT .opened THEN {
             STATUS openStatus = .file->openAppend()
@@ -48,11 +67,20 @@ CLASS FileSink IMPLEMENTS LogSink {
         RETURN (SUCCESS)
     }
 
+    /// Flushes the file to disk; SUCCESS when it was never opened.
+    ///
+    /// Fails:   STATUS FAILURE when the file's flush fails.
     MODIFY METHOD flush() RETURNS STATUS {
         IF NOT .opened THEN { RETURN (SUCCESS) }
         RETURN (.file->flush())
     }
 
+    /// Closes the file; SUCCESS when it was never opened.
+    ///
+    /// A later emit opens it again.
+    ///
+    /// Fails:   STATUS FAILURE when the system reports an error on close; the
+    ///          sink counts the file as closed either way.
     MODIFY METHOD close() RETURNS STATUS {
         IF NOT .opened THEN { RETURN (SUCCESS) }
         STATUS closed = .file->close()

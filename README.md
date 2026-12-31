@@ -6,7 +6,7 @@ memory-safe while the code stays readable to a developer who did not write it. S
 the **`.ev`** extension, the compiler is **`evc`**, and **`epm`** is the package manager that
 manages builds and dependencies.
 
-> **Envzn is version 0.8, a beta.** The compiler has known defects despite its many test
+> **Envzn is version 0.8.1 - beta 2.** The compiler has known defects despite its many test
 > harnesses, so expect rough edges and expect things to move, and please do not build anything
 > you care about on it yet.
 

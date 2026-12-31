@@ -1,0 +1,339 @@
+// diagnostics / surface / src/I_O_library.ev — Section I.O, the standard library surface.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIO {
+    INIT() { }
+
+    // a1_I_O_d_i_conversions — which converter renders what (I.O(d.i)).
+    //
+    // COVERS: I.O.d.i
+    //
+    // Verbatim from Constitution Article I, line 4760. Three conversions routed to
+    // three different hosts — NumberConverter, FloatConverter, TextConverter — behind
+    // one uniform `INTO` spelling. The rule's content is that the developer never
+    // names the converter; the source and target types select it.
+    //
+    // Ported from smokes/a1_I_O_d_i_conversions.
+    METHOD surf_I_O_d_i_conversions(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_O_d_i_conversions")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        String s := 42 INTO String                 // rendered via NumberConverter
+        String t := 3.14 INTO String               // via FloatConverter
+        ByteBuffer bb := s INTO ByteBuffer          // String -> ByteBuffer bridge (TextConverter)
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        r->expectBool("s->equals(\"42\")", s->equals("42"), TRUE)
+        r->expectBool("t->equals(\"3.14\")", t->equals("3.14"), TRUE)
+        // "42" is two ASCII octets once it crosses into the binary column.
+        r->expectBool("bb->size() != 2", bb->size() != 2, FALSE)
+    }
+
+    // snapshotSmoke — §28.7 SNAPSHOT (subphase A.1, shallow) smoke.
+    //
+    // Built WITH `-debug` to exercise the SNAPSHOT dump; under an ordinary build
+    // SNAPSHOT is a no-op and the program still prints `snapshotSmoke ok`. The
+    // dump itself goes to stderr; the harness keys on the stdout marker.
+    //
+    // Exercises the A.1 render: a nested block local, method-body locals (int /
+    // bool / String / class object), and SELF.* fields — in render order
+    // innermost → outward → params → SELF.
+    //
+    // Expected stdout: `snapshotSmoke ok`
+    // Expected stderr (only under -debug), innermost-first, e.g.:
+    //   SNAPSHOT at .../Main.ev:NN
+    //     int32 nested = 42
+    //     String tag = "inner"
+    //     int32 count = 5
+    //     boolean ready = true
+    //     String greeting = "hello"
+    //     p@SnapshotPoint
+    //     int32 SELF.originId = 7
+    //     String SELF.originName = "origin"
+    //
+    // Ported from smokes/snapshotSmoke.
+    METHOD surf_I_O_snapshotSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("snapshotSmoke")
+        int32 count = 5
+        String greeting = "hello"
+        SnapshotPoint p := CREATE SnapshotPoint(1, 2)
+        LinkedList[int32] nums := CREATE LinkedList[int32]()
+        $? := nums->append(10)
+        $? := nums->append(20)
+        $? := nums->append(30)
+        IF count > 0 THEN {
+            int32 nested = 42
+            String tag = "inner"
+            SNAPSHOT
+        }
+        // SNAPSHOT writes to standard output, which a case cannot read back
+        // (diagnostics-level3-build-plan.md §6): reaching here is the check.
+        r->pass("snapshotSmoke: SNAPSHOT renders and the case runs to the end")
+    }
+
+    METHOD stacktraceLevelOne(int32 n) RETURNS int32 {
+        RETURN (.stacktraceLevelTwo(n))
+    }
+
+    METHOD stacktraceLevelTwo(int32 n) RETURNS int32 {
+        RETURN (.stacktraceLevelThree(n))
+    }
+
+    METHOD stacktraceLevelThree(int32 n) RETURNS int32 {
+        STACKTRACE
+        RETURN (n)
+    }
+
+    // stacktraceSmoke — §28.7 STACKTRACE smoke.
+    //
+    // Built WITH `-debug` to exercise the call-stack dump; under an ordinary build
+    // STACKTRACE is a no-op (and no per-method frame guards are injected) and the
+    // program still prints `stacktraceSmoke ok`. The dump goes to stderr; the
+    // harness keys on the stdout marker.
+    //
+    // start -> levelOne -> levelTwo -> levelThree, where the deepest method issues
+    // STACKTRACE. Expected stderr (only under -debug), innermost first:
+    //   STACKTRACE (innermost first):
+    //     at Main.levelThree (.../Main.ev:NN)
+    //     at Main.levelTwo (.../Main.ev:NN)
+    //     at Main.levelOne (.../Main.ev:NN)
+    //     at Main.start (.../Main.ev:NN)
+    //
+    // Expected stdout: `stacktraceSmoke ok`
+    //
+    // Ported from smokes/stacktraceSmoke.
+    METHOD surf_I_O_stacktraceSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("stacktraceSmoke")
+        int32 depth = .stacktraceLevelOne(1)
+        // STACKTRACE writes to standard output, which a case cannot read back
+        // (diagnostics-level3-build-plan.md §6): reaching here is the check.
+        r->expectInt("stacktraceSmoke: the traced call chain returns its argument", depth, 1)
+        r->pass("stacktraceSmoke: STACKTRACE renders and the case runs to the end")
+    }
+
+    // The code points codes names, one per int32, converted without the
+    // text check so a test can hold a code point a String literal cannot.
+    PRIVATE METHOD codePoints(REFERENCE int32[] codes) RETURNS char32[] {
+        char32[] cps := CREATE()
+        FOR i = 0 UNTIL codes.length {
+            cps[cps.length] = codes[i] INTO char32
+        }
+        RETURN (cps)
+    }
+
+    // A temporary file path this process alone uses.
+    PRIVATE METHOD tempPath(REFERENCE String tag) RETURNS String {
+        RETURN (("/tmp/envzn-surface-$1-$2")->format(Process->id(), tag))
+    }
+
+    // Writes bytes to path, replacing the file.
+    PRIVATE METHOD writeBytes(REFERENCE String path, REFERENCE binary[] bytes) RETURNS STATUS {
+        File f := CREATE File(path)
+        IF f->openWrite() IS FAILURE THEN { RETURN (FAILURE("openWrite failed")) }
+        IF f->write(bytes) THEN { }
+        ELSE { RETURN (FAILURE("write failed")) }
+        RETURN (f->close())
+    }
+
+    // I.O — DynamicByteBuffer.truncate(n) refuses a negative n: it returns
+    // FAILURE at once and leaves the content as it was.
+    METHOD surf_I_O_truncateNegative(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O DynamicByteBuffer.truncate(-1) fails and changes nothing")
+        binary[] raw := [0x01, 0x02, 0x03]
+        DynamicByteBuffer d := CREATE DynamicByteBuffer(raw)
+        r->expectStatusFailure("truncate(-1) returns FAILURE", d->truncate(-1))
+        r->expectInt("the length is unchanged", d->length(), 3)
+        ByteBuffer kept := d->toByteBuffer()
+        ByteBuffer want := CREATE ByteBuffer(raw)
+        r->expectBool("the bytes are unchanged", kept->equals(want), TRUE)
+    }
+
+    // I.O — String.splitLines and DynamicString.splitLines break at the same
+    // terminators (LF, CRLF among them), and the information separators
+    // 0x1C, 0x1D and 0x1E are not line breaks.
+    METHOD surf_I_O_splitLinesAgree(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O splitLines: String and DynamicString agree")
+        // "a" LF "b" CR LF "c" 1C "d" 1D "e" 1E "f"
+        int32[] codes := [0x61, 0x0A, 0x62, 0x0D, 0x0A, 0x63, 0x1C, 0x64, 0x1D, 0x65, 0x1E, 0x66]
+        char32[] cps := codePoints(codes)
+        String text := CREATE String(cps)
+        DynamicString dtext := CREATE DynamicString(cps)
+        String[] fixed := text->splitLines()
+        String[] dynamic := dtext->splitLines()
+        r->expectInt("String gives three lines", fixed.length, 3)
+        r->expectInt("DynamicString gives three lines", dynamic.length, 3)
+        IF (fixed.length == 3) AND (dynamic.length == 3) THEN {
+            FOR i = 0 UNTIL 3 {
+                r->expectBool(("line $1 agrees")->format(i), fixed[i]->equals(dynamic[i]), TRUE)
+            }
+            r->expectString("the first line", fixed[0], "a")
+            r->expectString("the second line ends before CR LF", fixed[1], "b")
+            int32[] lastCodes := [0x63, 0x1C, 0x64, 0x1D, 0x65, 0x1E, 0x66]
+            char32[] lastCps := codePoints(lastCodes)
+            String last := CREATE String(lastCps)
+            r->expectBool("0x1C, 0x1D and 0x1E stay inside the third line", fixed[2]->equals(last), TRUE)
+        }
+    }
+
+    // I.O — replace keeps every code point of a non-ASCII replacement in a
+    // DynamicString, and every byte at or above 0x80 in a DynamicByteBuffer.
+    METHOD surf_I_O_replaceKeepsCodePoints(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O replace keeps non-ASCII replacements whole")
+        DynamicString d := CREATE DynamicString("aXbX")
+        r->expectStatusSuccess("DynamicString.replace succeeds", d->replace("X", "é—✓"))
+        r->expectString("every code point is kept", d->toString(), "aé—✓bé—✓")
+        r->expectInt("eight code points", d->length(), 8)
+
+        binary[] raw := [0x41, 0x58, 0x42, 0x58]
+        DynamicByteBuffer b := CREATE DynamicByteBuffer(raw)
+        binary[] needleRaw := [0x58]
+        binary[] replRaw := [0xC3, 0xA9, 0xFF, 0x80]
+        ByteBuffer needle := CREATE ByteBuffer(needleRaw)
+        ByteBuffer repl := CREATE ByteBuffer(replRaw)
+        r->expectStatusSuccess("DynamicByteBuffer.replace succeeds", b->replace(needle, repl))
+        binary[] wantRaw := [0x41, 0xC3, 0xA9, 0xFF, 0x80, 0x42, 0xC3, 0xA9, 0xFF, 0x80]
+        ByteBuffer want := CREATE ByteBuffer(wantRaw)
+        ByteBuffer got := b->toByteBuffer()
+        r->expectInt("ten bytes", got->size(), 10)
+        r->expectBool("every byte is kept", got->equals(want), TRUE)
+    }
+
+    // I.O — DateTime.format writes a negative year with a '-' before its four
+    // zero-padded digits (proleptic Gregorian, astronomical year numbering).
+    METHOD surf_I_O_negativeYearFormat(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O DateTime formats year -5 as -0005")
+        // -0005-06-15T00:00:00Z: 721,189 days before the epoch.
+        int64 epochMs = -62310729600000
+        DateTime dt := CREATE DateTime(epochMs)
+        r->expectInt("the year field is -5", dt.year, -5)
+        r->expectString("YYYY renders -0005", dt->format("YYYY"), "-0005")
+        r->expectString("the whole date", dt->format("YYYY-MM-DD"), "-0005-06-15")
+    }
+
+    // I.O — DateTime's checked range is years 1 to 9999: parseDateTime reads
+    // a year inside it and refuses one outside it.
+    METHOD surf_I_O_yearRangeParse(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O parseDateTime: years 1 to 9999")
+        IF DateTimeFactory->parseDateTime("0001-01-01", "YYYY-MM-DD") THEN {
+            DateTime first := $=
+            r->expectInt("0001-01-01 parses, as year 1", first.year, 1)
+        }
+        ELSE { r->fail("0001-01-01 parses, as year 1", $ERR_MESSAGE) }
+        boolean lastOk = FALSE
+        IF DateTimeFactory->parseDateTime("9999-12-31", "YYYY-MM-DD") THEN { lastOk = TRUE }
+        r->expectBool("9999-12-31 parses", lastOk, TRUE)
+        r->expectBool("0000-01-01 is refused", parsesDate("0000-01-01"), FALSE)
+        r->expectBool("-005-01-01 is refused", parsesDate("-005-01-01"), FALSE)
+        r->expectBool("-0005-01-01 is refused", parsesDate("-0005-01-01"), FALSE)
+    }
+
+    // Whether text parses through the pattern YYYY-MM-DD.
+    PRIVATE METHOD parsesDate(REFERENCE String text) RETURNS boolean {
+        IF DateTimeFactory->parseDateTime(text, "YYYY-MM-DD") THEN { RETURN (TRUE) }
+        RETURN (FALSE)
+    }
+
+    // I.O — a ByteBuffer that is not text fails INTO String with a message
+    // that names the conversion, whichever check refused it.
+    METHOD surf_I_O_textConverterMessage(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O ByteBuffer INTO String names the conversion when it fails")
+        // A control byte is well-formed UTF-8 but not text.
+        binary[] controlRaw := [0x61, 0x01]
+        ByteBuffer control := CREATE ByteBuffer(controlRaw)
+        IF (control INTO String) THEN {
+            r->fail("a control byte is refused", "the conversion succeeded")
+        }
+        ELSE {
+            String m := $ERR_MESSAGE
+            r->expectBool("a control byte: the message names ByteBuffer->String",
+                          m->startsWith("conversion ByteBuffer->String"), TRUE)
+        }
+        // C0 AF is an overlong encoding: malformed UTF-8.
+        binary[] badRaw := [0xC0, 0xAF]
+        ByteBuffer bad := CREATE ByteBuffer(badRaw)
+        IF (bad INTO String) THEN {
+            r->fail("malformed UTF-8 is refused", "the conversion succeeded")
+        }
+        ELSE {
+            String m := $ERR_MESSAGE
+            r->expectBool("malformed UTF-8: the message names ByteBuffer->String",
+                          m->startsWith("conversion ByteBuffer->String"), TRUE)
+        }
+    }
+
+    // Whether text reads as an ISO 8601 duration.
+    PRIVATE METHOD parsesDuration(REFERENCE String text) RETURNS boolean {
+        IF DurationText.parse(text) THEN { RETURN (TRUE) }
+        RETURN (FALSE)
+    }
+
+    // The duration text names, in milliseconds, or -1 when it does not parse.
+    PRIVATE METHOD durationMs(REFERENCE String text) RETURNS int64 {
+        IF DurationText.parse(text) THEN {
+            TimeDuration d := $=
+            RETURN (d->getTotalMs())
+        }
+        RETURN (-1)
+    }
+
+    // I.O — DurationText reads ISO 8601: only the last field may carry a
+    // fraction, applied exactly; fields come once each, in order, with one T.
+    METHOD surf_I_O_durationIso8601(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O DurationText follows ISO 8601")
+        r->expectInt("PT1.5H is 1 h 30 min", durationMs("PT1.5H"), 5400000)
+        r->expectInt("P1.5D is 36 h", durationMs("P1.5D"), 129600000)
+        r->expectBool("a fraction on a field before the last fails", parsesDuration("PT1.5H30M"), FALSE)
+        r->expectBool("a repeated field fails", parsesDuration("PT1H1H"), FALSE)
+        r->expectBool("fields out of order fail", parsesDuration("PT1M1H"), FALSE)
+        r->expectBool("a second T fails", parsesDuration("PT1HT1M"), FALSE)
+    }
+
+    // I.O — text that is not valid UTF-8 never reads as a silent "":
+    // DataValue.asString refuses it, and Path.readText puts U+FFFD in place
+    // of each invalid byte.
+    METHOD surf_I_O_decodeFailures(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O invalid UTF-8: asString fails, readText replaces")
+        binary[] invalid := [0x61, 0xFF, 0x62]
+        DataValueBuilder b := CREATE DataValueBuilder()
+        $? := b->putStringBytes(invalid, 0, invalid.length)
+        IF b->takeResult() THEN {
+            DataValue doc := $=
+            boolean read = FALSE
+            IF doc->asString(doc->root()) THEN { read = TRUE }
+            r->expectBool("asString on invalid UTF-8 fails", read, FALSE)
+        }
+        ELSE { r->fail("asString on invalid UTF-8 fails", "the builder produced nothing") }
+
+        String path := tempPath("decode")
+        r->expectStatusSuccess("the temp file is written", writeBytes(path, invalid))
+        Path p := CREATE Path(path)
+        String text := p->readText()
+        r->expectInt("readText gives three code points", text->length(), 3)
+        IF text->length() == 3 THEN {
+            r->expectInt("the invalid byte reads as U+FFFD", text[1] INTO int32, 0xFFFD)
+            r->expectBool("the valid bytes around it are kept", (text[0] == 'a') AND (text[2] == 'b'), TRUE)
+        }
+        r->expectStatusSuccess("the temp file is removed", p->remove())
+    }
+
+    // I.O — after File.renameTo succeeds, the File names the new path.
+    METHOD surf_I_O_renameUpdatesPath(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.O File.renameTo: the File names its new path")
+        String from := tempPath("rename-a")
+        String to := tempPath("rename-b")
+        binary[] content := [0x6F, 0x6B]
+        r->expectStatusSuccess("the temp file is written", writeBytes(from, content))
+        File f := CREATE File(from)
+        r->expectStatusSuccess("renameTo succeeds", f->renameTo(to))
+        r->expectString("path is the new name", f.path, to)
+        r->expectBool("the File finds the file under its new name", f->exists(), TRUE)
+        Path old := CREATE Path(from)
+        r->expectBool("and nothing is left at the old name", old->exists(), FALSE)
+        r->expectStatusSuccess("the temp file is removed", f->deleteFile())
+    }
+}

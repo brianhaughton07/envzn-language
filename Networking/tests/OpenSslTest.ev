@@ -24,6 +24,9 @@ CLASS OpenSslTest {
         testANewContextIsNotLoaded(r)
         r->beginSection("OpenSsl: errors")
         testLastErrorOnAnEmptyQueueIsJustTheLabel(r)
+        r->beginSection("OpenSsl: which hosts are IP literals")
+        testIpv4LiteralsAreFourOctets(r)
+        testIpv6LiteralsAreWhatInetPtonReads(r)
     }
 
     // The digest of text's UTF-8 bytes, in base64 — the form every vector
@@ -85,5 +88,26 @@ CLASS OpenSslTest {
         $? := Networking::OpenSsl.lastError("probe")
         String line := Networking::OpenSsl.lastError("probe")
         r->expectString("an empty queue gives the label alone", line, "probe")
+    }
+
+    METHOD testIpv4LiteralsAreFourOctets(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("1.2.3.4 is an IP", Networking::OpenSsl.isIpLiteral("1.2.3.4"), TRUE)
+        r->expectBool("255.255.255.255 is an IP", Networking::OpenSsl.isIpLiteral("255.255.255.255"), TRUE)
+        r->expectBool("1. is a name", Networking::OpenSsl.isIpLiteral("1."), FALSE)
+        r->expectBool("... is a name", Networking::OpenSsl.isIpLiteral("..."), FALSE)
+        r->expectBool("1..2.3 is a name", Networking::OpenSsl.isIpLiteral("1..2.3"), FALSE)
+        r->expectBool("1.2.3 is a name", Networking::OpenSsl.isIpLiteral("1.2.3"), FALSE)
+        r->expectBool("1.2.3.4.5 is a name", Networking::OpenSsl.isIpLiteral("1.2.3.4.5"), FALSE)
+        r->expectBool("256.1.1.1 is a name", Networking::OpenSsl.isIpLiteral("256.1.1.1"), FALSE)
+        r->expectBool("1.2.3.0004 is a name", Networking::OpenSsl.isIpLiteral("1.2.3.0004"), FALSE)
+        r->expectBool("example.com is a name", Networking::OpenSsl.isIpLiteral("example.com"), FALSE)
+    }
+
+    METHOD testIpv6LiteralsAreWhatInetPtonReads(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("::1 is an IP", Networking::OpenSsl.isIpLiteral("::1"), TRUE)
+        r->expectBool("2606:4700:4700::1111 is an IP", Networking::OpenSsl.isIpLiteral("2606:4700:4700::1111"), TRUE)
+        r->expectBool("a lone colon is not", Networking::OpenSsl.isIpLiteral(":"), FALSE)
+        r->expectBool("host:port is not", Networking::OpenSsl.isIpLiteral("example.com:443"), FALSE)
+        r->expectBool(":::: is not", Networking::OpenSsl.isIpLiteral("::::"), FALSE)
     }
 }

@@ -1,0 +1,9 @@
+exit: 1
+error [EPM0715] package:relink-failed: relinking the program for the package failed
+  in hi/dist/hi-1.0.0-aarch64-apple-darwin/bin/hi
+  ld: unknown options: -no_such_linker_flag 
+clang++: error: linker command failed with exit code 1 (use -v to see invocation)
+
+  Example:    epm package  (the linker cannot find a library)
+  Corrected:  epm package --verbose and fix what the linker reports
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.4 Steps

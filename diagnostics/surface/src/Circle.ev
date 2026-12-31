@@ -1,0 +1,12 @@
+// Circle.ev — a type the surf_I_H_v_groupMatchSmoke case uses, ported from smokes/groupMatchSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+CLASS Circle {
+    PRIVATE int32 r
+    INIT(int32 radius) { .r = radius }
+    METHOD radius() RETURNS int32 { RETURN (.r) }
+}

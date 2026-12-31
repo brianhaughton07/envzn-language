@@ -1,0 +1,65 @@
+// Classifier.ev — a type the surf_I_H_vi_whenIsTypeSmoke case uses, ported from smokes/whenIsTypeSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+/// Classifier[T] — compile-time WHEN T IS … category dispatch on the
+/// element type parameter (primitive vs String vs other), per §11.3.
+TEMPLATE: GIVEN TYPE T IS PRIMITIVE, String:
+FINAL CLASS Classifier[T] {
+    INIT() { }
+    METHOD kind() RETURNS int32 {
+        int32 k = 0
+        WHEN T IS PRIMITIVE {
+            k = 1
+        }
+        ELSE {
+            WHEN T IS String {
+                k = 2
+            }
+            ELSE {
+                k = 3
+            }
+        }
+        RETURN (k)
+    }
+    /// Individual-primitive IS (the general capability added 2026-06-05:
+    /// `WHEN x IS <specific primitive>`, not just the `PRIMITIVE` catch-all).
+    /// Returns the type's bit width, or 0 for a non-matching primitive / class.
+    METHOD widthTag() RETURNS int32 {
+        WHEN T IS int32 {
+            RETURN (32)
+        }
+        ELSE {
+            WHEN T IS int64 {
+                RETURN (64)
+            }
+            ELSE {
+                WHEN T IS float64 {
+                    RETURN (640)
+                }
+                ELSE {
+                    RETURN (0)
+                }
+            }
+        }
+    }
+    /// IS NOT + the built-in Numeric GROUP on the type parameter.
+    METHOD numericNonString() RETURNS int32 {
+        int32 r = 0
+        WHEN T IS Numeric {
+            WHEN T IS NOT String {
+                r = 1
+            }
+            ELSE {
+                r = 0
+            }
+        }
+        ELSE {
+            r = 0
+        }
+        RETURN (r)
+    }
+}

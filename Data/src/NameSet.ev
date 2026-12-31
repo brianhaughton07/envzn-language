@@ -1,0 +1,45 @@
+// NameSet.ev — a set of column names, for the checks that keep a frame's names unique.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Data
+
+/// A set of column names, hashed on their UTF-8 bytes, so checking n names for a
+/// repeat costs O(n) rather than the O(n²) of comparing each with every other. A
+/// CSV file can be thousands of columns wide, and every name it holds is checked.
+/// INTERNAL: FrameBuilder, CsvSource and DataFrame.join share it.
+INTERNAL CLASS NameSet {
+    // One name's UTF-8 bytes, reused by every call. Declared before `names`, so
+    // it outlives the table, which copies each key into its own pool.
+    PRIVATE binary[] scratch
+    // Each name's UTF-8 bytes; the value is unused.
+    PRIVATE Dictionary[BinaryWord,int64,Hasher[BinaryWord]] names
+
+    /// Creates an empty set.
+    ///
+    /// Fails:   never.
+    INIT() {
+        .names := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
+    }
+
+    /// Adds `name` unless it is already there.
+    ///
+    /// Returns: TRUE when name was added, FALSE when the set already held it.
+    /// Cost:    O(name length) average.
+    /// Fails:   PANIC DataError when the table refuses the name.
+    MODIFY METHOD add(REFERENCE String name) RETURNS boolean {
+        .scratch->clear()
+        TextEncoding.appendUTF8(.scratch, name, 0, name->length())
+        BinaryWord word := CREATE BinaryWord(.scratch, 0, .scratch.length)
+        IF .names->contains(word) THEN {
+            RETURN (FALSE)
+        }
+        STATUS ins = .names->insert(word, 0)
+        IF ins IS FAILURE THEN {
+            PANIC DataError("the column-name table refused a name")
+        }
+        RETURN (TRUE)
+    }
+}

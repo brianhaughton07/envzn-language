@@ -1,27 +1,42 @@
 // BuildOutcome.ev — one module's result, carried back from a worker task.
 //
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
 // A worker cannot print. Two tasks writing stdout interleave mid-line, and the
 // ORDER would then depend on which clang finished first — so `epm build envzn`
 // would emit a different transcript every run, and a build log would stop being
 // something you can diff. So every worker captures instead, and the scheduler
 // prints the wave in MEMBER order once the wave has joined. The output of a
 // parallel build is therefore byte-identical to the serial one.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
 
 MODULE epm
 
+/// One module's build result, captured by a worker task instead of printed:
+/// its position in the wave, exit code, compiler output, epm message and
+/// progress lines. The scheduler prints outcomes in member order.
 CLASS BuildOutcome IMPLEMENTS Cloneable {
+    // The member's position in the wave, which is its print order.
     INTERNAL int64 index          // position in the wave's member list — the print order
+    // The module's manifest name.
     INTERNAL String name
+    // The build's exit code.
     INTERNAL int32 code
+    // The compiler's stdout.
     INTERNAL String out           // compiler stdout, shown only under --verbose
-    INTERNAL String err           // compiler stderr — never hidden
+    // The build's stderr and failure report.
+    INTERNAL String err           // the build's stderr and failure report (Builder.diagnostics) — never hidden
+    // The one-line epm message, if any.
     INTERNAL String message       // the one-line epm message, if any
+    // The build's progress lines.
     INTERNAL String[] steps       // the build's progress lines, already StepLine-formatted
+    // The epm error the build failed with (Builder.failure); its code is "" when none.
+    INTERNAL EpmError failure
 
+    /// Creates an empty outcome: index 0, exit code 0, every text empty.
+    ///
+    /// Fails:   never.
     INIT() {
         .index = 0
         .name = ""
@@ -29,8 +44,13 @@ CLASS BuildOutcome IMPLEMENTS Cloneable {
         .out = ""
         .err = ""
         .message = ""
+        .failure := CREATE EpmError("", "", "", "")
     }
 
+    /// Creates an outcome holding copies of every argument.
+    ///
+    /// Cost:    O(n) in the number of step lines.
+    /// Fails:   never.
     INIT(int64 index, REFERENCE String name, int32 code, REFERENCE String out, REFERENCE String err, REFERENCE String message,
          REFERENCE String[] steps) {
         .index = index
@@ -40,20 +60,68 @@ CLASS BuildOutcome IMPLEMENTS Cloneable {
         .err := DUPLICATE err
         .message := DUPLICATE message
         FOR i = 0 UNTIL steps.length { .steps[.steps.length] := steps[i]->clone() }
+        .failure := CREATE EpmError("", "", "", "")
     }
 
+    /// Records the epm error the build failed with, for Main to report.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD setFailure(REFERENCE EpmError e) {
+        .failure := CREATE EpmError(DUPLICATE e.code, DUPLICATE e.location, DUPLICATE e.detail, DUPLICATE e.suggestion)
+    }
+
+    /// Whether the build failed with an epm error (`failed()`).
+    ///
+    /// Fails:   never.
+    METHOD hasFailure() RETURNS boolean { RETURN (.failure.code->length() > 0) }
+
+    /// A copy of the epm error the build failed with; its code is "" when none.
+    ///
+    /// Fails:   never.
+    METHOD failed() RETURNS EpmError {
+        EpmError e = CREATE EpmError(DUPLICATE .failure.code, DUPLICATE .failure.location, DUPLICATE .failure.detail,
+                                     DUPLICATE .failure.suggestion)
+        RETURN (e)
+    }
+
+    /// Returns a deep copy.
+    ///
+    /// Cost:    O(n) in the number of step lines.
+    /// Fails:   never.
     METHOD clone() RETURNS Cloneable {
         BuildOutcome c := CREATE(.index, .name, .code, .out, .err, .message, .steps)
+        c->setFailure(.failure)
         RETURN (c)
     }
 
+    /// The position in the wave's member list, which is the print order.
+    ///
+    /// Fails:   never.
     METHOD at()       RETURNS int64  { RETURN (.index) }
+    /// A copy of the module's name.
+    ///
+    /// Fails:   never.
     METHOD moduleName() RETURNS String { RETURN (DUPLICATE .name) }
+    /// The build's exit code.
+    ///
+    /// Fails:   never.
     METHOD exitCode() RETURNS int32  { RETURN (.code) }
+    /// A copy of the compiler's stdout.
+    ///
+    /// Fails:   never.
     METHOD stdoutText() RETURNS String { RETURN (DUPLICATE .out) }
+    /// A copy of the build's stderr and failure report.
+    ///
+    /// Fails:   never.
     METHOD stderrText() RETURNS String { RETURN (DUPLICATE .err) }
+    /// A copy of the one-line epm message, or "" when there is none.
+    ///
+    /// Fails:   never.
     METHOD note()     RETURNS String  { RETURN (DUPLICATE .message) }
     /// A copy of the progress lines, for Main to print in member order.
+    ///
+    /// Cost:    O(n) in the number of lines.
+    /// Fails:   never.
     METHOD stepLines() RETURNS String[] {
         String[] lines
         FOR i = 0 UNTIL .steps.length { lines[lines.length] := .steps[i]->clone() }

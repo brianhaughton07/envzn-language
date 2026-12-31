@@ -82,6 +82,37 @@ CLASS MultiplexSinkTest {
         }
         r->expectBool("the working sink still wrote", cHas, TRUE)
 
+        // ── 2b) #654: nested — a child's PARTIAL_SUCCESS means something was written ──
+        r->beginSection("a nested MultiplexSink's PARTIAL_SUCCESS counts as written")
+        String pathE := "muxE.out"
+        File preE := CREATE File(pathE)
+        $? := preE->deleteFile()
+        Logger::TextEncoder teE := CREATE Logger::TextEncoder()
+        Logger::FileSink okE := CREATE Logger::FileSink(pathE, teE)
+        Logger::TextEncoder teF := CREATE Logger::TextEncoder()
+        Logger::FileSink badF := CREATE Logger::FileSink("/no_such_dir_evolve_xyz/f.out", teF)
+        Logger::TextEncoder teG := CREATE Logger::TextEncoder()
+        Logger::FileSink badG := CREATE Logger::FileSink("/no_such_dir_evolve_xyz/g.out", teG)
+        Logger::MultiplexSink inner := CREATE Logger::MultiplexSink(okE, badF)
+        Logger::MultiplexSink outer := CREATE Logger::MultiplexSink(badG, inner)
+        Logger::Logger lg5 := CREATE Logger::Logger("nested", Logger::LogLevel.INFO, outer)
+        Array[Logger::Field] f5 := CREATE Array[Logger::Field]()
+        STATUS r5 = lg5->error("nested", f5)
+        r->expectStatusPartial("failing + (ok + failing) → PARTIAL_SUCCESS, not FAILURE", r5)
+        File rdE := CREATE File(pathE)
+        $? := rdE->deleteFile()
+
+        // ── 2c) #655: OFF is a threshold, never a level that is logged ──
+        r->beginSection("OFF never emits")
+        Logger::NullSink offSink := CREATE Logger::NullSink()
+        Logger::Logger offLg := CREATE Logger::Logger("off", Logger::LogLevel.OFF, offSink)
+        r->expectBool("threshold OFF: a record at OFF is not enabled", offLg->isEnabled(Logger::LogLevel.OFF), FALSE)
+        r->expectBool("threshold OFF: FATAL is not enabled", offLg->isEnabled(Logger::LogLevel.FATAL), FALSE)
+        Logger::NullSink infoSink := CREATE Logger::NullSink()
+        Logger::Logger infoLg := CREATE Logger::Logger("info", Logger::LogLevel.INFO, infoSink)
+        r->expectBool("threshold INFO: a record at OFF is not enabled", infoLg->isEnabled(Logger::LogLevel.OFF), FALSE)
+        r->expectBool("threshold INFO: ERROR is enabled", infoLg->isEnabled(Logger::LogLevel.ERROR), TRUE)
+
         // ── 3) NullSink ──
         r->beginSection("NullSink discards and is never enabled")
         Logger::NullSink ns := CREATE Logger::NullSink()

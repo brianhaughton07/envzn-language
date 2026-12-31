@@ -1,0 +1,39 @@
+// diagnostics / surface / src/I_N_dependency_generics.ev — a dependency NAMESPACE's
+// generic methods and constants, used from this module (I.N, I.K.ix; gh #468).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfINDependencyGenerics {
+    INIT() { }
+
+    METHOD measure(REFERENCE String s) RETURNS int64 {
+        RETURN (s->length())
+    }
+
+    // A generic method of linkpeer's NAMESPACE, called with surface's own type, under
+    // a qualifier linkpeer declares (`IS Fillable`) and under a kernel one
+    // (`IS Cloneable`); and the namespace's constants read and passed by reference.
+    //
+    // COVERS: I.N, I.K.ix
+    METHOD surf_I_N_dependencyGenerics(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.N dependency NAMESPACE generics and constants (gh #468)")
+        IF linkpeer::LinkMaker.make[MakerThing](14) THEN {
+            MakerThing m := $=
+            r->expectInt("make[MakerThing] under a dependency's qualifier", m->read(), 42)
+        }
+        ELSE { r->fail("make[MakerThing]", $!) }
+        IF linkpeer::LinkMaker.twin[MakerThing]() THEN {
+            MakerThing t := $=
+            r->expectInt("twin[MakerThing] under a kernel qualifier", t->read(), 7)
+        }
+        ELSE { r->fail("twin[MakerThing]", $!) }
+        String own := linkpeer::LinkMaker.TAG
+        r->expectString("a dependency's String CONSTANT, copied", own, "linkpeer")
+        r->expectInt("a dependency's String CONSTANT, by reference", measure(linkpeer::LinkMaker.TAG), 8)
+        r->expectInt("a dependency's int64 CONSTANT", linkpeer::LinkMaker.FACTOR, 3)
+    }
+}

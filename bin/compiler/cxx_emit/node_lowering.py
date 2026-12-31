@@ -268,6 +268,43 @@ def _uo(em, n) -> str:
 
 _INT64_MAX = 9223372036854775807  # 2^63 - 1
 
+# op -> (checked helper, whether the step's value is the NEW one)
+_INCDEC = {
+    "++pre": ("_ev_checkadd", True),
+    "--pre": ("_ev_checksub", True),
+    "++post": ("_ev_checkadd", False),
+    "--post": ("_ev_checksub", False),
+}
+_INCDEC_RAW = {"++pre": "(++{x})", "--pre": "(--{x})", "++post": "({x}++)", "--post": "({x}--)"}
+
+
+def _un_incdec(em, n) -> str:
+    """Does:    lowers `++x`, `x++`, `--x` or `x--`, overflow-checked on an integer.
+    When:    lower_node, for the IrUnary increment and decrement rows.
+    Expects: em: the IrEmitter. n: an IrUnary whose op is a key of _INCDEC.
+    Returns: on a signed or unsigned integer the analyzer did not prove in range
+             (IrUnary.overflow_proven), a lambda over the operand's place that stores
+             `_ev_checkadd<T>(x, 1)` (or `_ev_checksub`) at the operand's own width T and yields
+             the new value (prefix) or the old one (postfix); a proven step, a float, an
+             octet or a code point keeps C++'s own `++` / `--`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+
+    Before #705 every step was raw C++, so `int32 i = 2147483647` then `++i` was signed
+    overflow (undefined behaviour) and unsigned `--` at 0 wrapped, where `i + 1` and `i - 1`
+    PANIC with MathError. The operand is evaluated once, through the lambda's reference.
+    """
+    x = _uo(em, n)
+    p = em._int_prim(getattr(n.operand, "type", None))
+    if p is None or p.kind not in ("signed_int", "unsigned_int") or n.overflow_proven:
+        return _INCDEC_RAW[n.op].format(x=x)
+    helper, yields_new = _INCDEC[n.op]
+    step = f"_ev_r = ENVZN::{helper}<{p.cpp}>(_ev_r, 1)"
+    if yields_new:
+        return f"([&](auto& _ev_r) -> auto& {{ {step}; return _ev_r; }}({x}))"
+    return f"([&](auto& _ev_r) {{ auto _ev_o = _ev_r; {step}; return _ev_o; }}({x}))"
+
 
 def _is_neg_bigint(n) -> bool:
     """Does:    tests whether a unary node is `-` applied to an integer literal past INT64_MAX.
@@ -563,10 +600,9 @@ LOWERINGS: tuple = (
             # type IS that, at every width (int128 keeps its low half), and `binary`
             # reaches it through its total `operator uint8_t()`.
             Variant(lambda n: n.op == "#", "static_cast<uint64_t>({x})", {"x": _uo}),
-            Variant(lambda n: n.op == "++pre", "(++{x})", {"x": _uo}),
-            Variant(lambda n: n.op == "--pre", "(--{x})", {"x": _uo}),
-            Variant(lambda n: n.op == "++post", "({x}++)", {"x": _uo}),
-            Variant(lambda n: n.op == "--post", "({x}--)", {"x": _uo}),
+            # `++` / `--` on an integer are `x + 1` / `x - 1`, checked the same way (#705);
+            # a float, an octet or a code point keeps C++'s own step.
+            Variant(lambda n: n.op in _INCDEC, "{c}", {"c": _un_incdec}),
             # default: a `-`/`+`/`!` prefix → `(op x)`.
             Variant(None, "({op}{x})", {"op": "raw", "x": _uo}),
         ),

@@ -1,0 +1,30 @@
+{
+  "name": "foreignmacro",
+  "version": "2.11.0+1a",
+  "target": "executable",
+  "entrypoint": {
+    "start": "foreignmacro::Main::start",
+    "options": {
+      "clause": {
+        "type": "String",
+        "positional": true,
+        "help": "run only this Constitution clause and the clauses inside it, e.g. I.D"
+      }
+    }
+  },
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "errno.h",
+      "pthread.h",
+      "signal.h",
+      "unistd.h"
+    ]
+  },
+  "dependencies": [
+    {
+      "name": "evTest",
+      "path": "../../evTest"
+    }
+  ]
+}

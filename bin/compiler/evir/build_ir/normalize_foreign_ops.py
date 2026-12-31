@@ -318,8 +318,11 @@ def return_op(fb: ir.IrForeignBind, ops: tuple[ir.ForeignArgOp, ...]) -> ir.Fore
         return ir.ForeignReturnOp(ir.ForeignReturn.CSTRING, c, freer=fb.owned_return)
     if rt is not None and rt.kind is TypeKind.ARRAY and _name(rt.inner) == "String":
         return ir.ForeignReturnOp(ir.ForeignReturn.CSTRING_ARRAY, c, freer=fb.owned_return)
-    if rt is not None and fb.marshal_impl is not None:
-        return ir.ForeignReturnOp(ir.ForeignReturn.CSTRING_DICT, c, freer=fb.owned_return)
+    # DEAD-CANDIDATE 2026-12-12 — a FOREIGN Dictionary return is expanded into ordinary
+    # statements by analyze/foreign_marshal.py (I.N(h.xi)), so `marshal_impl` is never
+    # stamped; remove after a clean full-suite run.
+    # if rt is not None and fb.marshal_impl is not None:
+    #     return ir.ForeignReturnOp(ir.ForeignReturn.CSTRING_DICT, c, freer=fb.owned_return)
     if c_abi:
         return ir.ForeignReturnOp(ir.ForeignReturn.C_ABI_CHECKED, c)
     if (

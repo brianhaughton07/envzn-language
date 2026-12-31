@@ -1,0 +1,33 @@
+// Whence.ev — a type the surf_I_D_x_fileLevelBindSmoke case uses, ported from smokes/fileLevelBindSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// fileLevelBindSmoke / Whence.ev — a SECOND file of the module binding a C
+// name the first file also binds (O_RDONLY), plus two of its own. FOREIGN
+// scope is per file (§17), so each file declares what it reads; the module
+// emits ONE member per name (Phase 3.5(d), 2026-09-08).
+
+MODULE surface
+
+FOREIGN BIND CONSTANT int32 O_RDONLY
+FOREIGN BIND CONSTANT int32 SEEK_SET
+FOREIGN BIND CONSTANT int32 SEEK_END
+
+CLASS Whence {
+
+    INIT() { }
+
+    METHOD readOnlyFlag() RETURNS int32 {
+        RETURN (O_RDONLY)
+    }
+
+    METHOD fromStart() RETURNS int32 {
+        RETURN (SEEK_SET)
+    }
+
+    METHOD fromEnd() RETURNS int32 {
+        RETURN (SEEK_END)
+    }
+}

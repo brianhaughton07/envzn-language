@@ -14,9 +14,8 @@
 # clang++ and Python are required anyway, because `epm install` compiles fetched
 # modules locally.
 #
-# AUTHORED in envzn-internals as public-assets/install.sh and PROMOTED to the
-# root of envzn-language by public-sync.sh. Edit it there, never in the public
-# repo (public repos are derived views).
+# Generated into this repository from the project's internal tree; changes are
+# made there, never here.
 #
 # Flags:
 #   --prefix DIR   install root                 (default: $HOME/.envzn)
@@ -24,8 +23,6 @@
 #   --dry-run      print what would happen, change nothing
 #   --version      print the installer's version and exit
 #   --help
-#
-# Design: docs/specifications-drafted/public-release-design.md §6, §7.
 
 set -eu
 
@@ -212,7 +209,8 @@ pkgname() {
     dnf:pcre2)   printf '%s' "pcre2-devel" ;;
     apt:clang|dnf:clang) printf '%s' "clang" ;;
     pkg:clang)   printf '%s' "llvm21" ;;
-    *:gmake)     printf '%s' "gmake" ;;
+    brew:gmake|apt:gmake|dnf:gmake) printf '%s' "make" ;;
+    pkg:gmake)   printf '%s' "gmake" ;;
     *:bash)      printf '%s' "bash" ;;
     *)           return 1 ;;
   esac
@@ -455,11 +453,13 @@ fi
 # rather than surfacing halfway through a kernel compile.
 step "Checking prerequisites"
 
-# GNU MAKE, by the name this platform gives it. The Makefile is GNU make; on
-# FreeBSD `make` is BSD make, which cannot read it, and GNU make is `gmake`.
-# install2.sh reads the choice from build/install-env.sh.
+# GNU MAKE 4.3 or later, by the name this platform gives it. On FreeBSD `make` is
+# BSD make, which cannot read the Makefile, and GNU make is `gmake`. On macOS `make`
+# is Apple's GNU make 3.81, which the Makefile refuses, and Homebrew's is `gmake`
+# (formula `make`). install2.sh reads the choice from build/install-env.sh.
 MAKE_CMD="make"
 [ "$OS" = "FreeBSD" ] && MAKE_CMD="gmake"
+[ "$OS" = "Darwin" ] && MAKE_CMD="gmake"
 
 # need_tool <command> <logical package> <human name> — present, or offered.
 need_tool() {
@@ -574,7 +574,7 @@ fi
 # user already chose).
 # THE TREE THIS SCRIPT BUILDS is the nearest folder, at or above the script, that
 # IS an Envzn tree (envzn-workspace.json and kernel/). Not simply the script's own
-# folder: in the public repo that is the root, but in envzn-internals the scripts
+# folder: in the public repo that is the root, but in the internal tree the scripts
 # live in public-assets/, one level down, and taking their folder built the wrong
 # tree (2026-10-08). A symlink to the script at the root resolves to the root.
 envzn_tree_root() {
@@ -623,15 +623,10 @@ else
 fi
 
 # ── 4. Build, in dependency order ────────────────────────────────────────────
-# kernel -> Networking -> epm  IS THE WHOLE CLOSURE, and it is structural rather
-# than a list: epm LINKS libENVZN and libNetworking, so it cannot build them, and
-# nothing else in the repo depends on either. Everything above that is epm's job
-# (`epm build envzn`, step 5) — this script builds only what epm cannot build for
-# itself. Design §1, §3, §3.1a.
-#
-# Json was in this chain and is NOT toolchain: Networking declares no Envzn
-# dependencies at all, so the edge was an ordering artifact. It is an ordinary
-# package now, built by epm with the rest of the bundle.
+# kernel -> Networking -> Json -> epm IS THE TOOLCHAIN, as mk/toolchain.mk names
+# it: epm LINKS libENVZN, libNetworking and libJson, so it cannot build them.
+# Everything above that is epm's job (`epm build envzn`, step 5) — this script
+# builds only what epm cannot build for itself. Design §1, §3, §3.1a.
 #
 # The internal repo does this with `make bootstrap`, but the Makefile is not
 # published (public-routing.tsv ships bin/, kernel/, the modules and this
@@ -717,11 +712,10 @@ ROWEOF
 fi
 
 # ── 4b. The toolchain — `make` owns it ───────────────────────────────────────
-# kernel -> Networking -> epm IS THE WHOLE CLOSURE, and it is structural rather
-# than a list: epm LINKS libENVZN and libNetworking, so it cannot build them, and
-# nothing else in the repo depends on either. Everything above that is epm's job
-# (`epm build envzn`, step 5) — this script builds only what epm cannot build for
-# itself. Design §1, §3, §3.1a.
+# kernel -> Networking -> Json -> epm IS THE TOOLCHAIN, as mk/toolchain.mk names
+# it: epm LINKS libENVZN, libNetworking and libJson, so it cannot build them.
+# Everything above that is epm's job (`epm build envzn`, step 5) — this script
+# builds only what epm cannot build for itself. Design §1, §3, §3.1a.
 #
 # `evc` IS NEVER INVOKED DIRECTLY. For now it only EMITS C++; compiling and
 # linking that output belongs to the Makefile, through `build/platform.mk`. This

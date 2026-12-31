@@ -1,0 +1,45 @@
+// diagnostics / core / src (ported from smokes_archived/objectIteratorSmoke) / RowIterator.ev — a concrete ObjectIterator OF Row
+// (Bug #331). Because a Frame stores no Row, the iterator OWNS the current
+// Row in a materialized slot, refreshed each advance, and hands back a
+// non-owning REFERENCE into it — read-only navigation, like every iterator.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+FINAL CLASS RowIterator IMPLEMENTS ObjectIterator OF Row {
+    PRIVATE int32 total
+    PRIVATE int32 cursor
+    PRIVATE Row current
+
+    INIT(int32 n) {
+        .total = n
+        .cursor = 0
+        .current := CREATE Row(0)
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.cursor < .total)
+    }
+
+    MODIFY METHOD next() RETURNS (REFERENCE Row value | STATUS s) {
+        IF .cursor >= .total THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        .current := CREATE Row(.cursor)
+        .cursor = .cursor + 1
+        value =@ .current
+        RETURN (value)
+    }
+
+    METHOD peek() RETURNS (REFERENCE Row value | STATUS s) {
+        IF .cursor >= .total THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .current
+        RETURN (value)
+    }
+}

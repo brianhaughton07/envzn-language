@@ -1,0 +1,122 @@
+// diagnostics / surface / src/OpaqueFile.ev — a typed C handle carried in an `opaque` field (I.I.viii (c.i)/(d)).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// A TYPED C pointer. E3037 keeps it out of a field, so the field is `opaque`:
+// `opaque` is the carrier for typed storage, `UNSAFE.HANDLE` for an untyped `void*`.
+FOREIGN_TYPE BIND (FILE *) CFile
+FOREIGN BIND fopen(String path, String mode) RETURNS CFile
+FOREIGN BIND fputc(int32 c, CFile f) RETURNS int32
+FOREIGN BIND fclose(CFile f) RETURNS int32
+
+CLASS OpaqueFile {
+    PRIVATE opaque file
+
+    INIT() { }
+
+    // The handle arrives in a typed LOCAL first, then is assigned to the field.
+    // This is the shape every out-param API forces (sqlite3_open_v2), and the
+    // one the call-result form (`.file = FOREIGN::fopen(...)`) never exercised.
+    MODIFY METHOD open(String path) {
+        UNSAFE {
+            CFile f := FOREIGN::fopen(path, "w")
+            .file = f
+        }
+    }
+
+    // Read back at the FOREIGN boundary: the field unwraps to the typed pointer.
+    METHOD put(int32 c) RETURNS (int32 written) {
+        UNSAFE { written = FOREIGN::fputc(c, .file) }
+        RETURN (written)
+    }
+
+    // The same wrap into an `opaque` LOCAL. Returns what fputc wrote, or -1 if
+    // fclose through the local did not return 0.
+    METHOD putThroughLocal(String path, int32 c) RETURNS (int32 written) {
+        int32 closed = -1
+        UNSAFE {
+            CFile f := FOREIGN::fopen(path, "w")
+            opaque o
+            o = f
+            written = FOREIGN::fputc(c, o)
+            closed = FOREIGN::fclose(o)
+        }
+        IF closed != 0 THEN { written = -1 }
+        RETURN (written)
+    }
+
+    // The explicit spelling (request rows 4 and 6): a FOREIGN_TYPE satisfies the
+    // `opaque[T]` qualifier (I.D.v (c)), inside UNSAFE only, where the handle lives.
+    // `unwrap` is destructive as for any T; the box is empty after it.
+    METHOD putExplicit(String path, int32 c) RETURNS (int32 written) {
+        int32 closed = -1
+        written = -1
+        UNSAFE {
+            CFile f := FOREIGN::fopen(path, "w")
+            opaque box := opaque[CFile]->wrap(f)
+            IF opaque[CFile]->unwrap(box) THEN {
+                CFile back := $=
+                written = FOREIGN::fputc(c, back)
+                closed = FOREIGN::fclose(back)
+            }
+        }
+        IF closed != 0 THEN { written = -1 }
+        RETURN (written)
+    }
+
+    // A declaration's initializer wraps the handle, as `o = f` does
+    // (translate/REQUEST_opaque_move.md, item 2): `=` here, `:=` below.
+    METHOD putThroughDeclaration(String path, int32 c) RETURNS (int32 written) {
+        int32 closed = -1
+        UNSAFE {
+            CFile f := FOREIGN::fopen(path, "w")
+            opaque o = f
+            written = FOREIGN::fputc(c, o)
+            closed = FOREIGN::fclose(o)
+        }
+        IF closed != 0 THEN { written = -1 }
+        RETURN (written)
+    }
+
+    METHOD putThroughMoveDeclaration(String path, int32 c) RETURNS (int32 written) {
+        int32 closed = -1
+        UNSAFE {
+            CFile f := FOREIGN::fopen(path, "w")
+            opaque o := f
+            written = FOREIGN::fputc(c, o)
+            closed = FOREIGN::fclose(o)
+        }
+        IF closed != 0 THEN { written = -1 }
+        RETURN (written)
+    }
+
+    // A C handle in an `opaque` has no copy: `clone()` PANICs rather than make
+    // a second owner of one FILE* (item 3). TRUE when the clone was refused
+    // with a CloneError that names the C handle. The handle is closed either way.
+    METHOD cloneHandleRefused(String path) RETURNS boolean {
+        boolean refused = FALSE
+        opaque o
+        UNSAFE {
+            CFile f := FOREIGN::fopen(path, "w")
+            o = f
+        }
+        TRY {
+            opaque copy := o->clone()
+        }
+        RECOVER (CloneError e) {
+            String m := ("$1")->format(e->message())
+            refused = m->contains("C handle")
+        }
+        UNSAFE { int32 rc = FOREIGN::fclose(o) }
+        RETURN (refused)
+    }
+
+    METHOD close() RETURNS (int32 rc) {
+        UNSAFE { rc = FOREIGN::fclose(.file) }
+        RETURN (rc)
+    }
+}

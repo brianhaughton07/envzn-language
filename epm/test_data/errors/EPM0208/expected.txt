@@ -1,0 +1,9 @@
+exit: 1
+error [EPM0208] manifest:include-missing: a package.include file does not exist
+  in incmiss/incmiss.json, "package", "include"
+  'READEM.md'
+  did you mean: README.md?
+
+  Example:    "package": { "include": ["READEM.md"] }
+  Corrected:  "package": { "include": ["README.md"] }
+  See: docs/specifications-drafted/epm-package-publish-design.md §5. The manifest — one `package` block

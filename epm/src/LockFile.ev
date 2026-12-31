@@ -1,4 +1,4 @@
-// LockFile.ev
+// LockFile.ev — epm.lock: the resolved version, source and approved flags of every dependency.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,120 +6,134 @@
 
 MODULE epm
 
+/// The entries of one epm.lock, one per dependency package, in file order.
 CLASS LockFile {
+    // The lock's entries, in file order.
     INTERNAL LockEntry[] entries
 
+    /// Creates an empty lock.
+    ///
+    /// Fails:   never.
     INIT() {}
 
-    // Read epm.lock (JSON). Missing file yields an empty lock (no error).
-    // Schema: { "version": 1, "packages": [ { name, version, source:{path}|{git,sha} } ] }
-    // (`_comment`/`version` and any unknown fields are ignored on read.)
-    MODIFY METHOD read(REFERENCE String filePath) {
-        Path p := CREATE(filePath)
-        IF NOT p->exists() THEN {
-            RETURN
-        }
-        String src := p->readText()
-        JsonParser j := CREATE()
-        JsonValue root := j->parse(src)
-        FOR i = 0 UNTIL root.fieldNames.length {
-            IF root.fieldNames[i]->equals("packages") THEN {
-                REFERENCE JsonValue pkgs =@ root.fieldValues[i]
-                int64 pkgCount = pkgs.items->size()
-                FOR k = 0 UNTIL pkgCount {
-                    REFERENCE JsonValue pkg =@ pkgs.items[k]
-                    String name = ""
-                    String version = ""
-                    String source = "path"
-                    String path = ""
-                    String gitUrl = ""
-                    String sha = ""
-                    String[] approved
-                    FOR f = 0 UNTIL pkg.fieldNames.length {
-                        REFERENCE String fn =@ pkg.fieldNames[f]
-                        IF fn->equals("name") THEN { name := pkg.fieldValues[f].strVal->clone() }
-                        IF fn->equals("version") THEN { version := pkg.fieldValues[f].strVal->clone() }
-                        // #34 Layer B — the approved flag set. Absent means the
-                        // dependency has never been consented to, which is NOT the
-                        // same as an empty list (consented, declares nothing).
-                        IF fn->equals("approvedFlags") THEN {
-                            REFERENCE JsonValue fa =@ pkg.fieldValues[f]
-                            int64 approvedCount = fa.items->size()
-                            FOR g = 0 UNTIL approvedCount {
-                                REFERENCE JsonValue fv =@ fa.items[g]
-                                IF fv->isString() THEN { approved[approved.length] := fv.strVal->clone() }
-                            }
-                        }
-                        IF fn->equals("source") THEN {
-                            REFERENCE JsonValue srcObj =@ pkg.fieldValues[f]
-                            FOR g = 0 UNTIL srcObj.fieldNames.length {
-                                REFERENCE String sn =@ srcObj.fieldNames[g]
-                                IF sn->equals("path") THEN {
-                                    source = "path"
-                                    path := srcObj.fieldValues[g].strVal->clone()
-                                }
-                                IF sn->equals("git") THEN {
-                                    source = "git"
-                                    gitUrl := srcObj.fieldValues[g].strVal->clone()
-                                }
-                                IF sn->equals("sha") THEN {
-                                    sha := srcObj.fieldValues[g].strVal->clone()
-                                }
-                            }
-                        }
-                    }
-                    LockEntry e := CREATE LockEntry(name->clone(), version->clone(), source->clone(), path->clone(), gitUrl->clone(), sha->clone(), approved)
-                    .entries[.entries.length] := e
-                }
-            }
-        }
+    /// Reads epm.lock (JSON) at filePath, appending its entries.
+    ///
+    /// A missing file yields an empty lock (no error). Schema: { "version": 1, "packages": [ { name,
+    /// version, source:{path}|{git,sha}, approvedFlags } ] } (`_comment`/`version` and any unknown fields
+    /// are ignored on read.) An entry with no `source` reads as a path entry with an empty path.
+    ///
+    /// Cost:    O(n) in the length of the file.
+    /// Fails:   STATUS FAILURE, naming the file, the line and the column, when the
+    ///          file is not well-formed JSON; no entry is read.
+    MODIFY METHOD read(REFERENCE String filePath) RETURNS STATUS {
+        JsonFileError unused := CREATE JsonFileError()
+        RETURN (read(filePath, unused))
     }
 
-    // Write epm.lock as pretty (multi-line, commit-friendly) JSON. String values
-    // are escaped via JsonParser.emitString (which quotes + escapes); the fixed
-    // schema shape is hand-formatted so diffs stay one-package-per-block.
-    METHOD write(REFERENCE String filePath) {
-        JsonParser jp := CREATE()
-        DynamicString out := CREATE()
-        $? := out->append("{\n")
-        $? := out->append("  \"_comment\": \"Generated by EPM. Commit this file. Do not edit by hand.\",\n")
-        $? := out->append("  \"version\": 1,\n")
-        $? := out->append("  \"packages\": [\n")
-        FOR i = 0 UNTIL .entries.length {
-            LockEntry e = .entries[i]
-            $? := out->append("    { ")
-            $? := out->append(("\"name\": $1, ")->format(jp->emitString(e.name)))
-            $? := out->append(("\"version\": $1, ")->format(jp->emitString(e.version)))
-            IF e.source->equals("git") THEN {
-                $? := out->append(("\"source\": { \"git\": $1, \"sha\": $2 }")->format(jp->emitString(e.gitUrl), jp->emitString(e.sha)))
-            }
-            ELSE {
-                $? := out->append(("\"source\": { \"path\": $1 }")->format(jp->emitString(e.path)))
-            }
-            $? := out->append(", \"approvedFlags\": [")
-            FOR k = 0 UNTIL e.approvedFlags.length {
-                IF k > 0 THEN { $? := out->append(", ") }
-                $? := out->append(jp->emitString(e.approvedFlags[k]))
-            }
-            $? := out->append("] }")
-            IF i < .entries.length - 1 THEN {
-                $? := out->append(",\n")
-            }
-            ELSE {
-                $? := out->append("\n")
-            }
-        }
-        $? := out->append("  ]\n")
-        $? := out->append("}\n")
+    /// read(filePath), with why it failed in `why` (EPM0201/0205/0206 are built from it).
+    ///
+    /// Fails:   STATUS FAILURE as read(filePath) does; `why` then names the file and says
+    ///          whether it could not be read or is not well-formed JSON (with the line and
+    ///          column). Left empty on SUCCESS.
+    MODIFY METHOD read(REFERENCE String filePath, MUTABLE REFERENCE JsonFileError why) RETURNS STATUS {
+        why->clear()
         Path p := CREATE(filePath)
-        p->writeText(out->toString())
+        IF NOT p->exists() THEN { RETURN (SUCCESS) }
+        DataValue doc := CREATE DataValue()
+        IF JsonRead.parseFile(filePath, why) THEN { doc := $RETURNED }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        int64 pkgs = JsonRead.field(doc, doc->root(), "packages")
+        FOR k = 0 UNTIL JsonRead.arrayLength(doc, pkgs) {
+            int64 pkg = JsonRead.elementAt(doc, pkgs, k)
+            String source = "path"
+            String path = ""
+            String gitUrl = ""
+            int64 src = JsonRead.field(doc, pkg, "source")
+            IF JsonRead.field(doc, src, "path") >= 0 THEN { path := JsonRead.stringField(doc, src, "path") }
+            IF JsonRead.field(doc, src, "git") >= 0 THEN {
+                source = "git"
+                gitUrl := JsonRead.stringField(doc, src, "git")
+            }
+            // The approved flag set. Absent means the dependency has never been
+            // consented to, which is NOT the same as an empty list (consented,
+            // declares nothing).
+            String[] approved
+            JsonRead.appendStrings(doc, JsonRead.field(doc, pkg, "approvedFlags"), approved)
+            LockEntry e := CREATE LockEntry(JsonRead.stringField(doc, pkg, "name"), JsonRead.stringField(doc, pkg, "version"),
+                                            source->clone(), path->clone(), gitUrl->clone(), JsonRead.stringField(doc, src, "sha"), approved)
+            .entries[.entries.length] := e
+        }
+        RETURN (SUCCESS)
     }
 
+    /// Writes epm.lock as pretty JSON.
+    ///
+    /// It goes through Json's writer: one member or element a line, two spaces
+    /// a level, so a diff shows the package that changed.
+    ///
+    /// Cost:    O(n) in the size of the output.
+    /// Fails:   STATUS FAILURE carrying the system's message when the file cannot be
+    ///          written; the caller names the file (EPM0207).
+    METHOD write(REFERENCE String filePath) RETURNS STATUS {
+        Json::JsonWriter w := CREATE Json::JsonWriter(Json::JsonLayout.PRETTY)
+        $? = w->beginObject()
+        $? = w->putKey("_comment")
+        $? = w->putString("Generated by EPM. Commit this file. Do not edit by hand.")
+        $? = w->putKey("version")
+        $? = w->putInt64(1)
+        $? = w->putKey("packages")
+        $? = w->beginArray()
+        FOR i = 0 UNTIL .entries.length { writeEntry(.entries[i], w) }
+        $? = w->endArray()
+        $? = w->endObject()
+        STATUS whole = w->completeness()
+        IF whole IS FAILURE THEN { RETURN (whole) }
+        Path p := CREATE(filePath)
+        STATUS written = p->writeText(("$1\n")->format(w->result()))
+        IF written IS FAILURE THEN { RETURN (written) }
+        RETURN (SUCCESS)
+    }
+
+    /// One package: name, version, source ({git, sha} or {path}), approvedFlags.
+    ///
+    /// Fails:   never; the writer refuses nothing a fixed shape writes.
+    PRIVATE METHOD writeEntry(REFERENCE LockEntry e, MUTABLE REFERENCE Json::JsonWriter w) {
+        $? = w->beginObject()
+        $? = w->putKey("name")
+        $? = w->putString(e.name)
+        $? = w->putKey("version")
+        $? = w->putString(e.version)
+        $? = w->putKey("source")
+        $? = w->beginObject()
+        IF e.source->equals("git") THEN {
+            $? = w->putKey("git")
+            $? = w->putString(e.gitUrl)
+            $? = w->putKey("sha")
+            $? = w->putString(e.sha)
+        }
+        ELSE {
+            $? = w->putKey("path")
+            $? = w->putString(e.path)
+        }
+        $? = w->endObject()
+        $? = w->putKey("approvedFlags")
+        $? = w->beginArray()
+        FOR k = 0 UNTIL e.approvedFlags.length { $? = w->putString(e.approvedFlags[k]) }
+        $? = w->endArray()
+        $? = w->endObject()
+    }
+
+    /// Appends a copy of e.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addEntry(REFERENCE LockEntry e) {
         .entries[.entries.length] := DUPLICATE e
     }
 
-    // Look up a lock entry by package name. Returns an empty LockEntry if absent.
+    /// The lock entry for a package name, or an entry with an empty name if absent.
+    ///
+    /// Cost:    O(n) in the number of entries.
+    /// Fails:   never.
     METHOD findByName(REFERENCE String name) RETURNS (LockEntry result) {
         FOR i = 0 UNTIL .entries.length {
             IF .entries[i].name->equals(name) THEN {

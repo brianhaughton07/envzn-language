@@ -1,4 +1,4 @@
-// Workspace.ev
+// Workspace.ev — a named set of module folders that `epm build <name>` builds together.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -10,7 +10,7 @@ MODULE epm
 /// together, resolving their union graph and walking it in dependency order.
 ///
 /// It exists to answer one question the toolchain Makefile no longer can:
-/// **"rebuild everything after a git pull or an accidental `rm -rf`."** The
+/// **"rebuild everything after a pull or an accidental `rm -rf`."** The
 /// per-module make targets used to do that, and the workspace model deletes them:
 /// a module is built because it is a MEMBER here, never because someone added a
 /// target for it.
@@ -34,26 +34,38 @@ MODULE epm
 /// (`envzn-workspace.json` for the language repo's own modules,
 /// `data-science-workspace.json` for the AdvancedMath→stats→mlearn chain that
 /// ships as a separate bundle). The name is the build word: `epm build envzn`,
-/// `epm build data-science` (design §20; `BuildWord` classifies the word).
+/// `epm build data-science` (`BuildWord` classifies the word).
 ///
 /// Member paths are relative to the file's own directory, so a workspace is
 /// relocatable — the same file works in the repo and in an extracted bundle.
 CLASS Workspace {
+    // The member folders, relative to the workspace file.
     INTERNAL String[] members
+    // The folder holding the workspace file.
     INTERNAL String rootDir      // directory holding the workspace file; "" if none found
+    // The workspace file that was read.
     INTERNAL String filePath     // the file that was read; "" if none found
 
+    /// Creates an empty workspace: no members, no file found.
+    ///
+    /// Fails:   never.
     INIT() {
         .rootDir = ""
         .filePath = ""
     }
 
+    /// Locates `<name>-workspace.json` by walking up from `startFolder`.
+    ///
     /// Locate `<name>-workspace.json` by walking UP from `startFolder`, so the
     /// command works from anywhere inside the tree rather than only at its root.
     ///
     /// Bounded at 24 levels rather than "until the parent stops changing": a fixed
     /// ceiling cannot spin on a filesystem that reports an odd root. (Same shape
     /// as Builder.findCompilerScript, and for the same reason.)
+    ///
+    /// Returns: TRUE when found, with `filePath` and `rootDir` set.
+    /// Cost:    at most 24 file probes.
+    /// Fails:   never.
     MODIFY METHOD find(REFERENCE String startFolder, REFERENCE String name) RETURNS (boolean found) {
         found = FALSE
         String fileName := ("$1-workspace.json")->format(name)
@@ -76,31 +88,79 @@ CLASS Workspace {
         RETURN (found)
     }
 
-    /// Read the members array from the workspace file at `path`. A missing file,
-    /// a missing "members" key, or a non-string entry each yield no members —
-    /// the caller reports "no members", which is the honest message either way.
-    MODIFY METHOD read(REFERENCE String path) {
-        Path p := CREATE(path)
-        IF NOT p->exists() THEN { RETURN }
-        String src := p->readText()
-        JsonParser j := CREATE()
-        JsonValue parsed := j->parse(src)
-        FOR i = 0 UNTIL parsed.fieldNames.length {
-            IF parsed.fieldNames[i]->equals("members") THEN {
-                REFERENCE JsonValue arr =@ parsed.fieldValues[i]
-                int64 itemsLen = arr.items->size()
-                FOR k = 0 UNTIL itemsLen {
-                    REFERENCE JsonValue item =@ arr.items[k]
-                    IF item->isString() THEN {
-                        .members[.members.length] := item.strVal->clone()
+    /// The names of the workspaces `find` could reach from `startFolder`: every
+    /// `<name>-workspace.json` in it and in the folders above it, each name once.
+    ///
+    /// The candidates for a did-you-mean when a workspace name finds no file.
+    ///
+    /// Cost:    one directory listing per level, at most 24 levels.
+    /// Fails:   never; an unreadable folder adds nothing.
+    METHOD namesUpFrom(REFERENCE String startFolder) RETURNS String[] {
+        String[] names
+        String suffix = "-workspace.json"
+        Path walk := CREATE(startFolder)
+        IF (walk->resolve()) THEN { walk := $= }
+        FOR i = 0 UNTIL 24 {
+            IF walk->listFiles() THEN {
+                Array[Path] entries := $=
+                FOR k = 0 UNTIL entries->size() {
+                    REFERENCE Path entry =@ entries[k]
+                    String file := entry->basename()
+                    IF NOT file->endsWith(suffix) THEN { CONTINUE }
+                    IF file->length() == suffix->length() THEN { CONTINUE }
+                    String name := file->substring(0, file->length() - suffix->length())
+                    boolean seen = FALSE
+                    FOR n = 0 UNTIL names.length {
+                        IF names[n]->equals(name) THEN { seen = TRUE }
                     }
+                    IF NOT seen THEN { names[names.length] := name }
                 }
             }
+            Path up := walk->parent()
+            IF up->toString()->equals(walk->toString()) THEN { BREAK }
+            walk := up
         }
+        RETURN (names)
     }
 
-    /// A member's folder as an absolute path — `<rootDir>/<member>`. Members are
-    /// written relative to the workspace file so the set relocates with it.
+    /// Read the members array from the workspace file at `path`.
+    ///
+    /// A missing file or a missing "members" key yields no members, and the
+    /// caller reports "no members"; a non-string entry is skipped.
+    ///
+    /// Cost:    O(n) in the size of the file.
+    /// Fails:   STATUS FAILURE, naming the file, the line and the column, when the
+    ///          file is not well-formed JSON; no members are read.
+    MODIFY METHOD read(REFERENCE String path) RETURNS STATUS {
+        JsonFileError unused := CREATE JsonFileError()
+        RETURN (read(path, unused))
+    }
+
+    /// read(path), with why it failed in `why` (EPM0201/0206 are built from it).
+    ///
+    /// Fails:   STATUS FAILURE as read(path) does; `why` then names the file and says
+    ///          whether it could not be read or is not well-formed JSON (with the line and
+    ///          column). Left empty on SUCCESS.
+    MODIFY METHOD read(REFERENCE String path, MUTABLE REFERENCE JsonFileError why) RETURNS STATUS {
+        why->clear()
+        Path p := CREATE(path)
+        IF NOT p->exists() THEN { RETURN (SUCCESS) }
+        IF JsonRead.parseFile(path, why) THEN {
+            DataValue doc := $RETURNED
+            JsonRead.appendStrings(doc, JsonRead.field(doc, doc->root(), "members"), .members)
+            RETURN (SUCCESS)
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+    }
+
+    /// A member's folder as an absolute path — `<rootDir>/<member>`.
+    ///
+    /// Members are written relative to the workspace file so the set relocates
+    /// with it.
+    ///
+    /// Expects: find() has succeeded, so `rootDir` is set.
+    /// Returns: "" when index is outside 0 ..< the number of members.
+    /// Fails:   never.
     METHOD memberPath(int64 index) RETURNS (String result) {
         result = ""
         IF index < 0 THEN { RETURN (result) }

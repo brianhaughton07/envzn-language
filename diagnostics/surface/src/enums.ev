@@ -1,0 +1,29 @@
+// enums.ev — the surface module's enums, one file per module (E9007).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// ── ported from smokes_archived/a1_I_I_iv_b_mutableReference ──
+ENUM Color { RED, GREEN, BLUE }
+
+// ── ported from smokes_archived/identitySmoke ──
+// Priority — a plain ordinal ENUM, the subject for IDENTITY(...).cases
+// (enum reflection → EnumKind[] of (name, value) pairs).
+ENUM Priority { LOW, MEDIUM, HIGH }
+
+// ── ported from smokes_archived/autoCloneFinalSmoke ──
+ENUM Kind {
+    K_EMPTY,
+    K_STR,
+    K_INT
+}
+
+// AutoTone — an enum field of AutoPerson (AUTO codecs, serde plan Phase 11): its case
+// values are deliberately not 0..n so the {name, value} pair carries both.
+ENUM AutoTone {
+    WARM = 10,
+    COOL = 40
+}

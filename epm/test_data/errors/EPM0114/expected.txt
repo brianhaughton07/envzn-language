@@ -1,0 +1,8 @@
+exit: 2
+error [EPM0114] cli:selftest-words: that selftest check takes a different number of words
+  at the command line: epm selftest json
+  usage: epm selftest json <file.json>
+
+  Example:    epm selftest json
+  Corrected:  epm selftest json epm/epm.json
+  See: epm/CLAUDE.md §Hidden test harness in `Main.ev`

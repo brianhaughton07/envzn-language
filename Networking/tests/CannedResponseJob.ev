@@ -1,0 +1,65 @@
+// CannedResponseJob.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+ALIAS Networking::ListenSocket
+ALIAS Networking::Socket
+ALIAS Networking::Transport
+ALIAS Networking::PlainTransport
+ALIAS Networking::Connection
+
+// ClientTest's misbehaving server, run on a one-worker pool: accept ONE plain
+// connection, read the request head, write a fixed reply byte for byte —
+// a short body, a broken chunk, anything an HttpServer would never send —
+// then close. Every wait is bounded (accept 2 s, each read and write 2 s),
+// so a failing client cannot hang the suite.
+//
+// start() is non-MODIFY (TaskStarter), so nothing here writes a field.
+CLASS CannedResponseJob IMPLEMENTS TaskStarter {
+    PRIVATE ListenSocket listener
+    PRIVATE String reply
+
+    INIT(ListenSocket l, REFERENCE String replyText) {
+        .listener := l
+        .reply := DUPLICATE replyText
+    }
+
+    // Accept, read the head, send the reply, shut down; always SUCCESS — the
+    // test judges by what its client saw.
+    METHOD start() RETURNS STATUS {
+        IF .listener->accept(2000) THEN {
+            Socket accepted := $RETURNED
+            $? := Posix.setTimeouts(accepted->getFd(), 2000, 2000)
+            Transport plainSide := CREATE PlainTransport()
+            Connection c := plainSide->prepare(accepted)
+            IF c->open("") THEN {
+                readHead(c)
+                $? := c->send(TestBytes.bytesOf(.reply))
+            }
+            c->shutdown()
+        }
+        RETURN (SUCCESS)
+    }
+
+    // Reads until the request's blank line, end of stream or a failed read.
+    METHOD readHead(REFERENCE Connection c) {
+        DynamicString seen := CREATE()
+        boolean open = TRUE
+        WHILE open DO {
+            IF c->receiveSome() THEN {
+                ByteBuffer piece := $RETURNED
+                IF piece->size() == 0 THEN { open = FALSE }
+                ELSE {
+                    seen->append(TestBytes.textOf(piece))
+                    IF seen->toString()->contains("\r\n\r\n") THEN { open = FALSE }
+                }
+            }
+            ELSE { open = FALSE }
+        }
+    }
+}

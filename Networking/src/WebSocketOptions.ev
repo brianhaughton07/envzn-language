@@ -1,23 +1,29 @@
-// WebSocketOptions.ev
+// WebSocketOptions.ev — how a WebSocket server accepts and runs a session.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// How a WebSocket server accepts and runs a session (design §7.2): the one
-// path it upgrades, the Origins it allows (none listed = any), the largest
-// message it reassembles (1 MiB; a larger one is closed with 1009), and how
-// long the session loop waits for the peer before it looks at what the
-// session has to send again (50 ms). Set before the server runs, in the module's setter style.
-// Cloneable: every connection's protocol gets its own copy.
+/// How a WebSocket server accepts and runs a session: the one path it
+/// upgrades, the Origins it allows (none listed = any), the largest message
+/// it reassembles (1 MiB; a larger one is closed with 1009), and how long the
+/// session loop waits for the peer before it looks at what the session has to
+/// send again (50 ms). Set before the server runs, in the module's setter
+/// style. Cloneable: every connection's protocol gets its own copy.
 CLASS WebSocketOptions IMPLEMENTS Cloneable {
+    // The one path the server upgrades.
     PRIVATE String path
+    // The allowed Origins; empty allows any.
     PRIVATE Array[String] origins
+    // The largest message reassembled, in bytes.
     PRIVATE int64 maxMessageBytes
+    // How long the session loop waits for the peer, in milliseconds.
     PRIVATE int32 pollMillis
 
+    /// Creates the defaults: path "/", any Origin, 1 MiB messages, a 50 ms poll.
+    ///
+    /// Fails:   never.
     INIT() {
         .path = "/"
         .origins := CREATE Array[String]()
@@ -25,33 +31,55 @@ CLASS WebSocketOptions IMPLEMENTS Cloneable {
         .pollMillis = 50
     }
 
-    // The one path the server upgrades; any other is refused 404. Default "/".
+    /// Sets the one path the server upgrades; any other is refused 404.
+    ///
+    /// Default "/".
+    ///
+    /// Fails:   never.
     MODIFY METHOD setPath(REFERENCE String p) {
         .path := DUPLICATE p
     }
 
-    // Adds one allowed Origin; with none added, any Origin (or none) is allowed.
+    /// Adds one allowed Origin; with none added, any Origin (or none) is allowed.
+    ///
+    /// Fails:   never.
     MODIFY METHOD allowOrigin(REFERENCE String origin) {
         .origins->appendCopy(origin)
     }
 
-    // The largest message reassembled; a larger one closes with 1009. Default 1 MiB.
+    /// Sets the largest message reassembled; a larger one closes with 1009.
+    ///
+    /// Default 1 MiB. The value is not checked.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setMaxMessageBytes(int64 n) {
         .maxMessageBytes = n
     }
 
-    // How long the session loop waits for the peer before it looks for
-    // outgoing messages again — the worst-case delay on a hub push. Default 50.
+    /// Sets how long the session loop waits for the peer before it looks for
+    /// outgoing messages again.
+    ///
+    /// This is the worst-case delay on a hub push. Default 50. The value is
+    /// not checked.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setPollMillis(int32 millis) {
         .pollMillis = millis
     }
 
-    // The upgrade path.
+    /// The upgrade path.
+    ///
+    /// Fails:   never.
     METHOD getPath() RETURNS String {
         RETURN (.path->clone())
     }
 
-    // TRUE when no Origin is listed, or origin is one of those listed.
+    /// TRUE when no Origin is listed, or origin is one of those listed.
+    ///
+    /// The match is exact and case-sensitive.
+    ///
+    /// Cost:    O(k), k = the number of listed Origins.
+    /// Fails:   never.
     METHOD allowsOrigin(REFERENCE String origin) RETURNS boolean {
         IF .origins->size() == 0 THEN { RETURN (TRUE) }
         FOR o IN .origins {
@@ -60,17 +88,24 @@ CLASS WebSocketOptions IMPLEMENTS Cloneable {
         RETURN (FALSE)
     }
 
-    // The reassembly limit, in bytes.
+    /// The reassembly limit, in bytes.
+    ///
+    /// Fails:   never.
     METHOD getMaxMessageBytes() RETURNS int64 {
         RETURN (.maxMessageBytes)
     }
 
-    // The session loop's wait for the peer, in milliseconds.
+    /// The session loop's wait for the peer, in milliseconds.
+    ///
+    /// Fails:   never.
     METHOD getPollMillis() RETURNS int32 {
         RETURN (.pollMillis)
     }
 
-    // A copy for another connection's protocol.
+    /// A copy for another connection's protocol.
+    ///
+    /// Cost:    O(k), k = the number of listed Origins.
+    /// Fails:   never.
     METHOD clone() RETURNS WebSocketOptions {
         WebSocketOptions c := CREATE WebSocketOptions()
         c->setPath(.path)

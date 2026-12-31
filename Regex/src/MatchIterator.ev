@@ -1,4 +1,4 @@
-// MatchIterator.ev
+// MatchIterator.ev — the lazy, left-to-right walk over the matches of one pattern.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -33,22 +33,45 @@ FOREIGN BIND ev_regex_ovector(Pcre2MatchData matchData, int32 index) RETURNS int
 /// failing that, step one character and search again. So `a*` over "baaa"
 /// yields "" at 0, "aaa" at 1, "" at 4, and the walk always ends.
 FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
+    // This iterator's own copy of the compiled pattern (NULL for an empty walk).
     PRIVATE opaque code
+    // PCRE2 match data sized for the pattern.
     PRIVATE opaque matchData
+    // A copy of the subject text.
     PRIVATE String input
+    // The subject's UTF-8 bytes, which PCRE2 searches.
     PRIVATE binary[] bytes
+    // Slot g: group g's name, "" when unnamed.
     PRIVATE String[] names
+    // The number of capture groups, not counting group 0.
     PRIVATE int32 groups
+    // The byte offset the next search starts from.
     PRIVATE int64 searchFrom
+    // Whether the previous match was empty.
     PRIVATE boolean lastWasEmpty
+    // The byte half of a known (byte, character) pair, so offsets convert
+    // without rescanning.
     PRIVATE int64 anchorByte
+    // The character index of anchorByte.
     PRIVATE int64 anchorChar
+    // Whether pending holds a match not yet handed out.
     PRIVATE boolean hasPending
+    // The next match, found ahead of time.
     PRIVATE Match pending
+    // The match next() last lent out.
     PRIVATE Match current
 
+    /// Starts a walk over subject from character fromIndex and finds the first
+    /// match.
+    ///
+    /// Copies subject and groupNames and takes its own copy of pattern.
     /// `pattern` may be null (a Regex that failed to compile, or was closed):
     /// the walk is then empty.
+    ///
+    /// Expects: fromIndex in 0 ... subject->length(); outside it, the reported
+    ///          character positions are offset wrongly.
+    /// Cost:    O(length of subject), plus the first search.
+    /// Fails:   never.
     INIT(REFERENCE opaque pattern, REFERENCE String subject, int64 fromIndex, REFERENCE String[] groupNames, int32 groupCount) {
         .input := subject->clone()
         .bytes := Utf8Bytes.bytesOf(subject)
@@ -71,10 +94,20 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         advance()
     }
 
+    /// Whether another match is waiting.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
         RETURN (.hasPending)
     }
 
+    /// Lends the waiting match and finds the one after it.
+    ///
+    /// The reference stays good until the next call to next().
+    ///
+    /// Cost:    up to two PCRE2 searches for the match after, plus converting
+    ///          its positions.
+    /// Fails:   STATUS FAILURE when no match is waiting.
     MODIFY METHOD next() RETURNS (REFERENCE Match value | STATUS s) {
         IF NOT .hasPending THEN {
             s = FAILURE("end of iteration")
@@ -87,6 +120,8 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
     }
 
     /// The match `next()` would yield, without consuming it.
+    ///
+    /// Fails:   STATUS FAILURE when no match is waiting.
     METHOD peek() RETURNS (REFERENCE Match value | STATUS s) {
         IF NOT .hasPending THEN {
             s = FAILURE("end of iteration")
@@ -96,8 +131,14 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         RETURN (value)
     }
 
-    /// Like `next()`, but hands the match over instead of lending it. This is
-    /// what `find`, `findAll`, `split` and `replace` consume.
+    /// Hands over the waiting match and finds the one after it.
+    ///
+    /// Like `next()`, but the match is given, not lent. This is what `find`,
+    /// `findAll`, `split` and `replace` consume.
+    ///
+    /// Cost:    up to two PCRE2 searches for the match after, plus converting
+    ///          its positions.
+    /// Fails:   STATUS FAILURE when no match is waiting.
     MODIFY METHOD take() RETURNS (Match m | STATUS s) {
         IF NOT .hasPending THEN {
             s = FAILURE("no more matches")
@@ -108,7 +149,12 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         RETURN (m)
     }
 
-    /// Find the next match and park it in `.pending`.
+    /// Finds the next match and parks it in `.pending`.
+    ///
+    /// Applies the empty-match rule described on the class.
+    ///
+    /// Cost:    at most two PCRE2 searches.
+    /// Fails:   never; no match leaves hasPending FALSE.
     PRIVATE MODIFY METHOD advance() {
         .hasPending = FALSE
         int64 length = .bytes.length
@@ -139,6 +185,10 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         }
     }
 
+    /// Runs PCRE2 on the subject from byte offset with options.
+    ///
+    /// Returns: PCRE2's result code: >= 0 on a match, negative otherwise.
+    /// Fails:   never; a PCRE2 error is a negative result.
     PRIVATE METHOD matchAt(int64 offset, uint32 options) RETURNS (int32 rc) {
         UNSAFE {
             Pcre2MatchCtx noContext
@@ -147,7 +197,11 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         RETURN (rc)
     }
 
-    /// Turn the match PCRE2 just found into a `Match`, and move the search on.
+    /// Turns the match PCRE2 just found into a `Match`, and moves the search on.
+    ///
+    /// Expects: the last matchAt returned >= 0.
+    /// Cost:    O(bytes from the anchor to the match end, plus group texts).
+    /// Fails:   never.
     PRIVATE MODIFY METHOD capture() RETURNS (Match m) {
         int64[] starts = CREATE(.groups + 1)
         int64[] ends = CREATE(.groups + 1)
@@ -182,6 +236,10 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         RETURN (m)
     }
 
+    /// Entry index of PCRE2's offset vector.
+    ///
+    /// Returns: a byte offset, or -1 when the entry is unset.
+    /// Fails:   never.
     PRIVATE METHOD ovector(int32 index) RETURNS (int64 offset) {
         UNSAFE {
             offset = FOREIGN::ev_regex_ovector(.matchData, index)
@@ -189,9 +247,14 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         RETURN (offset)
     }
 
-    /// The character index of byte `b`: counted from the anchor when `b` is at
-    /// or past it, from the start otherwise (a lookbehind group can begin
-    /// before its match).
+    /// The character index of byte `b`.
+    ///
+    /// Counted from the anchor when `b` is at or past it, from the start
+    /// otherwise (a lookbehind group can begin before its match).
+    ///
+    /// Expects: b in 0 ... bytes.length.
+    /// Cost:    O(bytes counted).
+    /// Fails:   PANIC IndexOutOfBoundsError when b is past bytes.length.
     PRIVATE METHOD charAt(int64 b) RETURNS (int64 index) {
         IF b >= .anchorByte THEN {
             index = Utf8Bytes.charIndex(.bytes, .anchorByte, .anchorChar, b)
@@ -202,6 +265,9 @@ FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
         RETURN (index)
     }
 
+    /// Frees the match data and this iterator's copy of the compiled pattern.
+    ///
+    /// Fails:   never.
     CLEANUP {
         UNSAFE {
             FOREIGN::pcre2_match_data_free_8(.matchData)

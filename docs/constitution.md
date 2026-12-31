@@ -963,7 +963,7 @@ opaque copy := box->clone()                // non-destructive deep copy through 
 
 **(c) Rule.** When `T` is a class type, the `opaque` temporarily *owns* the instance; `unwrap` moves that ownership to the caller and leaves the `opaque` empty. The wrapped type must itself be a concrete, non-absent type, and it must be one `clone()` can copy: both statics are declared under `TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque), FOREIGN_TYPE, ARRAY:`, because a later `clone()` copies whatever `wrap` stored. A runtime-shape array (`T[]`, `T[N+]`, `T[,]`) of such a `T` is admitted, through the `ARRAY` atom; a **fixed-size array** (`T[N]`) is not, because its extent is part of its type and an `opaque` holds one array shape, so it is `E2171` ("fixed-size arrays cannot be loaded into an opaque") — convert it first with `INTO T[]`. A `T` that is neither `Cloneable`, a primitive, nor a `FOREIGN_TYPE` handle — a class that does not implement `Cloneable`, or `opaque` itself, which is move-only — is a compile error at the `opaque[T]` site (`E2114`). `opaque` is the carrier for *typed* storage of a C handle, where `UNSAFE.HANDLE` (I.I.viii (b)) holds an untyped `void*`. A `FOREIGN_TYPE` `T` is admitted only inside an `UNSAFE` block, where the handle itself lives (`E3050`). Its `unwrap` is destructive like any other. A C object has exactly one owner, so an `opaque` carrying a C handle has no copy: its `clone()` raises `CloneError` (I.M.ii) rather than hand a second `opaque` the same pointer, one of which would free it under the other. The tag records at wrap time that it holds a C handle, so the refusal holds wherever the `opaque` travels, including through a bare `opaque` whose payload the compiler cannot see. To give a C handle to a second holder, lend it with `REFERENCE`.
 
-`opaque` is **move-only**, and it is bound like an object. Every ownership transfer is spelled `:=` and moves the value: a plain parameter (which owns its argument, I.I.vi), an `INIT` argument, a store into a field, local or array slot, and a `RETURN`. After the transfer the source is consumed, and a later read of it is a use-after-move (`E3010`). `=` from another `opaque` would give one value two owners and is `E3023`, as it is for a class handle; `clone()` is the only copy. Inside `UNSAFE`, a typed C handle on the right of `=` or `:=` is wrapped into a fresh `opaque`, in a declaration (`opaque o = handle`) as in an assignment (I.I.viii (c.i)). Equality and ordering on `opaque` values are not defined in V1 — a caller compares by unwrapping to a typed value first.
+`opaque` is **move-only**, and it is bound like an object. Every ownership transfer is spelled `:=` and moves the value: a plain parameter (which owns its argument, I.I.vi), an `INIT` argument, a store into a field, local or array slot, and a `RETURN`. After the transfer the source is consumed, and a later read of it is a use-after-move (`E3010`). `=` from another `opaque` would give one value two owners and is `E3023`, as it is for a class handle; `clone()` is the only copy. A `DUPLICATE` of an `opaque` would be a second owner of the same box, so it is a compile error (`E3055`) and the copy is spelled `->clone()`; in a generic body, a `DUPLICATE` of a `T` whose qualifier still admits `opaque` is `E2178` (I.K.ix (c)) unless the qualifier excepts it or the copy sits in the `ELSE` arm of a `WHEN T IS Inoperative` whose own arm clones. Inside `UNSAFE`, a typed C handle on the right of `=` or `:=` is wrapped into a fresh `opaque`, in a declaration (`opaque o = handle`) as in an assignment (I.I.viii (c.i)). Equality and ordering on `opaque` values are not defined in V1 — a caller compares by unwrapping to a typed value first.
 
 **Storage.** `opaque` is a primitive backed by the kernel `PRIMITIVE Opaque`, exactly as `number` is backed by `Number` (I.D.i (g)): code always spells the type `opaque`, never `Opaque`, and both backends lower the one to the other. Its payload is a kernel `UNION` (I.D.i (h)) under an `OpaqueKind` tag. A primitive or a C handle is stored in place, with no allocation. An object is owned through a `Cloneable` handle, and an array is owned inside a kernel cell (`OpaqueArrayCell`) that records its element type. `wrap[T]` and `unwrap[T]` are `Opaque`'s two generic methods, and a module that calls `opaque[T]->wrap` gets its own instance for that `T`, as for any dependency's generic method; each instance picks its arm with `MATCH T` (I.K.iii (c)). The `opaque`'s `CLEANUP` releases an owned object — a backing `PRIMITIVE` may declare a `CLEANUP` beside its `INIT` and methods — and a C handle is released by the class that holds it.
 
@@ -1613,7 +1613,7 @@ coefficients — and it is the operation a money type owes its callers: an alloc
 splitting an amount N ways distributes the residual with `%`. The result's exponent rule is settled
 with that work.
 
-**(a.iii) Rule — the overflow and range-violation contract.** A bare arithmetic operator whose result leaves its type's representable range does **not** wrap silently — it raises a **`MathError` PANIC**. The PANIC is *tier-2*: it unwinds the stack running `CLEANUP` and is catchable by a top-level `RECOVER` for graceful shutdown — *not* an `ASSERT!`-tier abort that halts without teardown. The contract is uniform across `+ - *`, unary `-`, `^`, and `!` on every fixed-width integer, **signed and unsigned alike** (`int8..int128`, `uint8..uint128`). A `uint32` that overflows PANICs exactly as an `int32` does: a silently-wrapped unsigned value — the classic wrapped `size` — is precisely the exploit the floor forbids. The same tier-2 PANIC covers integer division-by-zero (`/` and `%`) and a shift past the operand's bit width. The one arithmetic operator **exempt** is `#` (hash-combine): hashing is modular *by definition*, so `#` folds its operands with defined wraparound and never PANICs. This contract is **always on** — it is part of the correctness floor, not a debug-only check, so it is *not* stripped under `-prod` (unlike the tier-3 `ASSERT!` family); a production build keeps its graceful-shutdown-on-overflow guarantee. There are exactly **two documented type exceptions**, each carrying its own overflow philosophy at its own type: **`number`** *promotes* up the `INTEGER → UNSIGNED → FLOAT` ladder (I.D.i(g.iv)) to preserve the mathematical value, so it never PANICs on integer overflow. **`decimal128`** *rounds* within its precision (round-half-even), and PANICs only on true divide-by-zero or exponent overflow. **Floating-point types are untrapped.** `float16`/`float32`/`float64` follow IEEE 754 exactly: an operation that leaves the finite range yields `±Infinity`, and one that underflows yields a signed zero. Those are the type's *defined results*, not out-of-range conditions. Code that genuinely wants modular wraparound reaches for the first-class, greppable wrapping operators `&+ &- &*` (a.iv); silent wrap is never the operator default. When every operand is a literal, the result is known at compile time, so a constant that leaves its type's range is a compile error (`E1027`) rather than a PANIC. *(The contract covers every expression position, including the bodies of `PARALLEL`, `CONCURRENT`, `UNSAFE`, `REPEAT`, `UNTIL`, `DO-WHILE`, `MATCH` arms and the N-D `FOR (i, j) IN` walk.)*
+**(a.iii) Rule — the overflow and range-violation contract.** A bare arithmetic operator whose result leaves its type's representable range does **not** wrap silently — it raises a **`MathError` PANIC**. The PANIC is *tier-2*: it unwinds the stack running `CLEANUP` and is catchable by a top-level `RECOVER` for graceful shutdown — *not* an `ASSERT!`-tier abort that halts without teardown. The contract is uniform across `+ - *`, unary `-`, `^`, `!`, and the increment and decrement operators `++` `--` (b), which step exactly as `+ 1` and `- 1` do, on every fixed-width integer, **signed and unsigned alike** (`int8..int128`, `uint8..uint128`). A `uint32` that overflows PANICs exactly as an `int32` does: a silently-wrapped unsigned value — the classic wrapped `size` — is precisely the exploit the floor forbids. The same tier-2 PANIC covers integer division-by-zero (`/` and `%`) and a shift past the operand's bit width. The one arithmetic operator **exempt** is `#` (hash-combine): hashing is modular *by definition*, so `#` folds its operands with defined wraparound and never PANICs. This contract is **always on** — it is part of the correctness floor, not a debug-only check, so it is *not* stripped under `-prod` (unlike the tier-3 `ASSERT!` family); a production build keeps its graceful-shutdown-on-overflow guarantee. There are exactly **two documented type exceptions**, each carrying its own overflow philosophy at its own type: **`number`** *promotes* up the `INTEGER → UNSIGNED → FLOAT` ladder (I.D.i(g.iv)) to preserve the mathematical value, so it never PANICs on integer overflow. **`decimal128`** *rounds* within its precision (round-half-even), and PANICs only on true divide-by-zero or exponent overflow. **Floating-point types are untrapped.** `float16`/`float32`/`float64` follow IEEE 754 exactly: an operation that leaves the finite range yields `±Infinity`, and one that underflows yields a signed zero. Those are the type's *defined results*, not out-of-range conditions. Code that genuinely wants modular wraparound reaches for the first-class, greppable wrapping operators `&+ &- &*` (a.iv); silent wrap is never the operator default. When every operand is a literal, the result is known at compile time, so a constant that leaves its type's range is a compile error (`E1027`) rather than a PANIC. *(The contract covers every expression position, including the bodies of `PARALLEL`, `CONCURRENT`, `UNSAFE`, `REPEAT`, `UNTIL`, `DO-WHILE`, `MATCH` arms and the N-D `FOR (i, j) IN` walk.)*
 
 *Example.*
 ```
@@ -1646,7 +1646,7 @@ uint32 idx   = (h &+ step) BAND mask    // ring index — wrapping add, then mas
 
 *Rationale.* An operator, not a method: it carries no namespace reference, so it reads as arithmetic and introduces no spurious module/class dependency (a `Math.wrap*` call would). The `&` leader follows the established systems-language convention (Swift's `&+ &- &*`), is visually distinct from the panicking `+ - *`, and greps cleanly, so every deliberate wrap is auditable.
 
-**(b) Rule.** Increment and decrement apply to a mutable numeric variable, in both prefix and postfix position. The prefix forms `++i` and `--i` change `i` and yield the new value; the postfix forms `i++` and `i--` yield the current value and then change `i`. Applying either to a literal, a constant, or a compound expression is a compile error, because there is no storage to update. An integer increment or decrement that overflows raises the `MathError` PANIC of (a.iii), exactly as `i = i + 1` does; a deliberate wrap is written `i = i &+ 1`.
+**(b) Rule.** Increment and decrement apply to a mutable numeric variable, in both prefix and postfix position. The prefix forms `++i` and `--i` change `i` and yield the new value; the postfix forms `i++` and `i--` yield the current value and then change `i`. Applying either to a literal, a constant, or a compound expression is a compile error, because there is no storage to update. An integer increment or decrement that overflows raises the `MathError` PANIC of (a.iii), exactly as `i = i + 1` does; a deliberate wrap is written `i = i &+ 1`. The step and the assignment are one rule throughout, not only at overflow: `i++` and `++i` are the write `i = i + 1`, and `i--` and `--i` are `i = i - 1`, so a read-only name (a `LOOP … WITH INDEX` index, I.H) refuses either spelling, and where the compiler proves a counted loop's step cannot overflow, or hoists a bounds check out of that loop, it proves the same thing of every spelling and refuses the same shapes.
 
 *Example.*
 ```
@@ -1953,7 +1953,7 @@ Array[int32] next := nums->map(LAMBDA x: x + 1)   // a lambda — announced by L
 
 *Rationale.* The keyword exists so that a reader never has to infer, from punctuation alone, that a fragment of code is a deferred computation rather than an immediate one.
 
-**(b) Rule.** A lambda takes one of four forms, and the form follows from the body. The *expression form* is a single expression after a colon, and its value is the result — `LAMBDA x: x + 1`, or with several parameters `LAMBDA acc, x: acc + x`. Its parameter list may optionally be parenthesized, with no change of meaning. The *block form* is a brace-delimited sequence of statements with an explicit `RETURN`, and it requires its parameter list to be parenthesized so that the opening brace is unambiguously the body. The *no-parameter form* — a bare `LAMBDA:` colon-block or `LAMBDA()`, for a zero-argument callback — is coming in V2; in V1 a concurrent task body is a `PARALLEL` block (I.L). A lambda's parameter and return types are inferred from the signature it is passed to; where that inference is ambiguous, the lambda is assigned to a typed local first. A block-form lambda has exactly one `RETURN`.
+**(b) Rule.** A lambda takes one of four forms, and the form follows from the body. The *expression form* is a single expression after a colon, and its value is the result — `LAMBDA x: x + 1`, or with several parameters `LAMBDA acc, x: acc + x`. Its parameter list may optionally be parenthesized, with no change of meaning. The *block form* is a brace-delimited sequence of statements with an explicit `RETURN`, and it requires its parameter list to be parenthesized so that the opening brace is unambiguously the body. The *no-parameter form* — a bare `LAMBDA:` colon-block or `LAMBDA()`, for a zero-argument callback — is coming in V2; in V1 a concurrent task body is a `PARALLEL` block (I.L). A lambda's parameter and return types are read from the signature it is passed to, and its result must be exactly the type that signature owes (b.ii). A block-form lambda has exactly one `RETURN`.
 
 *Example.*
 ```
@@ -1972,6 +1972,20 @@ int32 again = nums->reduce(0, LAMBDA (a, b) { RETURN (a + b) })  // block form �
 **(b.i) Rule.** Capture is decided by context. Within a single task a lambda may capture any in-scope variable as a non-owning observation, the original owner remaining responsible for cleanup. A lambda used as the body of a `CONCURRENT { … }` task, or sent through a `Channel`, may not capture a caller-scoped variable non-owningly: it may reference only what it owns outright. I.L explains that restriction in full.
 
 *Rationale.* Within one task the owner outlives the lambda, so a non-owning capture is safe. Across tasks the owner may not, so an escaping lambda must own what it references. The full concurrency rules are in I.L.
+
+**(b.ii) Rule.** A lambda's signature is read, never guessed. Its parameter types and the type it owes back come from the method it is passed to: from how that method's body invokes the `LAMBDA` parameter, or, for a method in another module, from the body or signature that module publishes. A type parameter is read as the receiver binds it, so `Array[int32]->filter` hands its lambda an `int32` and owes back a `boolean`. Where no signature can be read, or the body uses the lambda's result where nothing says what its type must be, the lambda is a compile error (`E7030`). The lambda's result must then be *exactly* the owed type. Nothing is converted: an `int16` where an `int32` is owed is `E7032`, though it would widen into an `int32` variable anywhere else. A bare literal is not a conversion; it takes the owed type, as `int32 n := 0` does.
+
+*Example.*
+```
+Array[int32] nums := CREATE Array[int32]()
+Array[int32] zeros := nums->map(LAMBDA x: 0)          // the literal takes the owed int32
+Array[int32] big := nums->filter(LAMBDA x: x > 1)     // filter owes a boolean
+int16 small = 3
+// Array[int32] bad := nums->map(LAMBDA x: small)    // ERROR E7032 — map owes an int32; small is an int16
+// Array[int32] odd := nums->filter(LAMBDA x: x + 1)  // ERROR E7032 — filter owes a boolean
+```
+
+*Rationale.* A backend that writes a lambda as a function declares its return type, and that type must be the one the caller invokes it with. Admitting a widening at the result would be a conversion no one wrote, at a place no one can see. Reading the signature rather than guessing it is what makes the owed type exact; the old guess, the element type, could not tell `filter` from `map`.
 
 **(c) Rule.** A lambda is also a value with a type, and a method declares that it accepts one by naming `LAMBDA` as a parameter type — `METHOD map(LAMBDA transform) RETURNS (…)`. A V1 lambda is *non-escaping*. It may be passed into a method and invoked there, but it may not be stored in a field, returned, or otherwise outlive the call that received it. The canonical use of the form is the higher-order collection surface. `Array[T]` exposes `->map(LAMBDA transform)`, `->filter(LAMBDA predicate)`, and `->reduce(seed, LAMBDA combine)`, each applying its lambda to the elements in turn (I.J.iii). A lambda's own parameters are written without a mode and are `REFERENCE` (I.I.vi): the lambda is lent each value it is called with, so it reads the caller's element and never takes or writes it. Assigning a lambda parameter (`LAMBDA (v) { v = 0 … }`) is `E6071`, as writing any read-only `REFERENCE` is; copy the value into a local to change it.
 
@@ -2850,6 +2864,31 @@ METHOD run() {
 
 *Rationale.* Reverse-declaration-order release means a later object (which may reference an earlier one) is torn down first. The owner is responsible for release, and only the owner — so a non-owning handle must never trigger one.
 
+**(d.i) Rule.** A store into an owning slot releases the value the slot held before it takes the new one. This covers every owning slot: a local (`x := y` when `x` already holds an object), a field (`.f := v`), and an array element (`a[i] := v`). The old value is released exactly as it would be at frame exit, its `CLEANUP` included, and a slot that held nothing (`EMPTY`, or never written) releases nothing. Releasing the old value is part of the store, not a separate step, so no statement can observe the slot holding both values or neither.
+
+*Example.*
+```
+Widget w := CREATE Widget(1)
+w := CREATE Widget(2)        // Widget(1) is released here, its CLEANUP runs, then w holds Widget(2)
+.child := CREATE Part()      // the Part .child held is released the same way
+```
+
+*Rationale.* Ownership is one owner per object, so a slot that takes a new value is the old value's last owner, and leaving the old value unreleased would leak it. Stating this as a rule of the language means every backend has to do it, so a store behaves the same on C++ and on LLVM.
+
+**(d.ii) Rule.** When an array is released — a native array `T[]`, or an `Array[T]`, which holds one — whether at its owner's frame exit, on its own replacement under (d.i), or with the object that holds it, it releases its elements **last to first**: the element at the highest index first, the element at index 0 last, and only then its storage. An element that owns nothing (a primitive, a value with no owned field) has nothing to release, and a non-owning element (a borrow) is skipped, as in (d). Each owning element is released exactly as a frame releases an owned object, its `CLEANUP` included.
+
+*Example.*
+```
+METHOD run() {
+    Widget[] ws
+    ws->append(CREATE Widget(1))
+    ws->append(CREATE Widget(2))
+    ws->append(CREATE Widget(3))
+}   // frame exits: Widget(3), then Widget(2), then Widget(1) are released, then the storage
+```
+
+*Rationale.* Last to first is the frame-exit rule of (d) applied to a container: what was added last goes first, so an element that refers to an earlier one is released before it. The order is stated because a `CLEANUP` with an observable effect makes it visible, and a rule that left it open would let two backends disagree.
+
 **(e) Rule.** A field may be moved out with `:=`. What happens to it depends on whether it is *always present*. A field is always present when its type has no `EMPTY` state (`String`, `ByteBuffer`, or a type parameter some instantiation binds to one, I.D.vii), or when it is class-typed and its own class never assigns it `EMPTY`. Any other class field is *EMPTY-able*: moving out of it leaves it `EMPTY`, a state its readers already test with `IS VALID`. An always-present field cannot become `EMPTY`, so moving out of it leaves it *moved out* instead. The field may be written again, and its object may be overwritten, removed or dropped, but it may not be read until it is written. The rule follows the field across method boundaries. A method that ends with one of its own fields moved out *invalidates* its object, and its caller may then write, overwrite, remove or drop that object, but never read it. If the object is an array element, reached through `=@ .arr[i]`, it must leave the array (`.arr->remove(i)`) or be overwritten before the method ends, and `i` may not be rebound in between. An invalidating method must be `INTERNAL` or `PRIVATE`, because a caller in another module cannot see its effect. A `PANIC` while a field of the object is moved out is rejected, because the `RECOVER` that catches it could read the field. Each of these is a compile error, `E3026`.
 
 *Example.*
@@ -3010,7 +3049,7 @@ mw->recolor(Color.RED)                 // write through one to a class — ordin
 
 **(b.i) Rule.** A `MUTABLE REFERENCE` to a scalar primitive is a valid parameter: an out-parameter (I.I.vi(a)). `METHOD bump(MUTABLE REFERENCE int32 n)` lowers to `int32&`, and the callee's write lands on the caller's variable. When the updated value reads better as a result, the multi-return form says it directly: `RETURNS (int32 n, boolean ok)`.
 
-**(c) Rule.** There is one carve-out: `SHARED MUTABLE REFERENCE` *may* appear on a class field, provided the referent type `T` is a `SHARED CLASS` (I.K.ii) — a referent that is not is `E2117`. A `SHARED MUTABLE REFERENCE` field is bound at `INIT` from a `MUTABLE REFERENCE` parameter, and the bind takes a new *strong count* on the referent: the field co-owns its `SHARED CLASS` instance alongside the instance's owner, and the instance is destroyed when the last of them drops. Nothing else is counted — `REFERENCE` and `MUTABLE REFERENCE` stay plain pointers even onto a `SHARED CLASS`, and only a declared `SHARED CLASS` is ever co-owned. The count is a runtime backstop, not a license: the referent must still outlive the holder, proven by the compiler where the holder is constructed (I.I.i(b)); an unprovable one is `E3048`, whatever the count would have done. The field is therefore always valid where it is in scope, and calling the monitor's mutating methods through it is ordinary method syntax.
+**(c) Rule.** There is one carve-out: `SHARED MUTABLE REFERENCE` *may* appear on a class field, provided the referent type `T` is a `SHARED CLASS` (I.K.ii) — a referent that is not is `E2117`. A `SHARED MUTABLE REFERENCE` field is bound at `INIT` from a `MUTABLE REFERENCE` parameter — by its own class's `INIT`, as `.f =@ p`; a bind anywhere else (`x.f =@ y` in any method or function, `.f =@ y` in a method of the class, another class's `INIT` binding `st.f`) is a compile error (`E1125`) — and the bind takes a new *strong count* on the referent: the field co-owns its `SHARED CLASS` instance alongside the instance's owner, and the instance is destroyed when the last of them drops. Nothing else is counted — `REFERENCE` and `MUTABLE REFERENCE` stay plain pointers even onto a `SHARED CLASS`, and only a declared `SHARED CLASS` is ever co-owned. The count is a runtime backstop, not a license: the referent must still outlive the holder, proven by the compiler where the holder is constructed (I.I.i(b)); an unprovable one is `E3048`, whatever the count would have done. The field is therefore always valid where it is in scope, and calling the monitor's mutating methods through it is ordinary method syntax.
 
 *Example.*
 ```
@@ -3042,7 +3081,7 @@ r =@ scores[1]                        // OK — rebind after the previous lifeti
 
 *Rationale.* Bounding a reference's lifetime by its last use, and freezing its source for that span, is what lets the checker prove the referent still exists at every read. No runtime validity test is needed.
 
-**(e) Rule.** A reference field is subject to *structural conditions* at `INIT` time, and those conditions decide the field's disposition. The referent is a provable borrow in two cases: when it is ownership-reachable through a chain of owning fields from the enclosing instance, or when it is a constructor parameter locked against rebinding for the instance's lifetime. A field that satisfies either is a borrow, and must be written as one. A field that satisfies neither has an escaping referent, and its referent must be proven to outlive the holder at each place the holder is constructed (I.I.i(b)); a referent that cannot be is refused (`E3040`, `E3045` or `E3046`; `E3048` for a `SHARED MUTABLE REFERENCE`). Nothing is promoted to a strong handle to make it legal — the only strong reference field is the declared `SHARED MUTABLE REFERENCE` of I.I.vi(c), and it is held to the same proof.
+**(e) Rule.** A reference field is subject to *structural conditions* at `INIT` time, and those conditions decide the field's disposition. The referent is a provable borrow in two cases: when it is ownership-reachable through a chain of owning fields from the enclosing instance, or when it is a constructor parameter locked against rebinding for the instance's lifetime. A field that satisfies either is a borrow, and must be written as one. A borrow of the first kind locks what it names, as the second kind's parameter is locked: once any member of the class binds a reference field into a place reached through the instance's own owning fields — `.cur =@ .buf`, or `.w := CREATE Window(.buf)` where `Window`'s `INIT` keeps that argument — that place, and every place above it on its chain, may not be replaced, moved out of or cleared by any member of the class or of a class that extends it, except by an `INIT` before the bind (`E6087`). So the holder names the same object for the instance's lifetime. A field that satisfies neither has an escaping referent, and its referent must be proven to outlive the holder at each place the holder is constructed (I.I.i(b)); a referent that cannot be is refused (`E3040`, `E3045` or `E3046`; `E3048` for a `SHARED MUTABLE REFERENCE`). Nothing is promoted to a strong handle to make it legal — the only strong reference field is the declared `SHARED MUTABLE REFERENCE` of I.I.vi(c), and it is held to the same proof.
 
 *Example.*
 ```
@@ -3088,7 +3127,7 @@ CLASS Watcher {
 
 ### Part I.I.v — The reference checker
 
-**(a) Rule.** The reference checker is the compile-time analysis that enforces the rules above; it is part of the analyzer pipeline and adds nothing to the running program. Three core rules govern it. First, *a reference does not outlive its referent*: every reference's lifetime is bounded by its last use, and the referent must outlive it. Second, *shared exclusive-or mutable*: for any one source, at any one time, either any number of immutable references exist or exactly one mutable reference exists, never both. Third, *no mutation through another path while referenced*: while any reference to a source is alive, the source may not be moved, dropped, or mutated by any other route, structural mutations of a collection included.
+**(a) Rule.** The reference checker is the compile-time analysis that enforces the rules above; it is part of the analyzer pipeline and adds nothing to the running program. Three core rules govern it. First, *a reference does not outlive its referent*: every reference's lifetime is bounded by its last use, and the referent must outlive it. Second, *shared exclusive-or mutable*: for any one source, at any one time, either any number of immutable references exist or exactly one mutable reference exists, never both. Third, *no mutation through another path while referenced*: while any reference to a source is alive, the source may not be moved, dropped, or mutated by any other route, structural mutations of a collection included. The second rule holds across a call too: a call may not pass two places that overlap, the same place twice or a place and a place inside it (`h` and `h.child`), when at least one of them goes to a `MUTABLE REFERENCE` parameter (`E6055`), because the callee could replace what the other argument still points at. Two `REFERENCE` arguments may alias freely, and sibling fields (`h.a`, `h.b`) are distinct places.
 
 *Example.*
 ```
@@ -4759,6 +4798,29 @@ CLASS ColoredPoint EXTENDS Point {
 
 *Rationale.* Requiring `SUPER` first guarantees the parent is fully constructed before the child touches any inherited state; it is mandatory exactly when the parent offers no no-argument `INIT` to call implicitly.
 
+**(c) Rule.** A `PANIC` that leaves an `INIT` leaves no object. The object under construction is released as it stands, in three steps. First, the `CLEANUP`s of the levels whose `INIT`s finished — the ancestors of the level that panicked — run, most-derived first; no `CLEANUP` of the level that panicked, or of any level below it, runs, because those `INIT`s never finished. Second, every field of the whole object that holds storage at that moment — inherited fields included, whether an `INIT` assigned it or it is an auto-initialized `String` or `ByteBuffer` — is released, in reverse declaration order, the most-derived level's fields first. Third, the object's storage is freed. The `PANIC` then continues to the nearest `RECOVER`, and the `CREATE` that began the construction yields nothing: a variable it was to initialize is never bound, and a field it was to be stored into keeps its old value. Every backend releases a half-built object exactly this way.
+
+*Example.*
+```
+CLASS Part {
+    INIT() { }
+}
+CLASS Pair {
+    PRIVATE Part left
+    PRIVATE Part right
+    INIT(boolean fail) {
+        .left := CREATE Part()
+        IF fail THEN { PANIC MathError("no right part") }
+        .right := CREATE Part()
+    }
+    CLEANUP { }                        // not run when this INIT panics
+}
+TRY { Pair p := CREATE Pair(TRUE) }
+RECOVER (MathError e) { }              // .left was released; p was never bound
+```
+
+*Rationale.* A panicking `INIT` must leak nothing and run nothing that assumes a finished object. Releasing what is held covers the first; skipping the unfinished class's `CLEANUP` covers the second, since a `CLEANUP` may rely on every field its `INIT` establishes. The finished parent levels are whole objects and are cleaned up as such.
+
 ### Part I.K.vi — Methods, OVERRIDE, and MODIFY
 
 **(a) Rule.** A method returning a single value writes its return type bare or parenthesized with a label, the two being equivalent. A method returning several values writes the parenthesized, every-type-labeled form, and the unparenthesized or unlabeled variants are compile errors. `RETURNS VOID` may be written or omitted for a method that returns nothing. When a method declares a return, every code path must end in a `RETURN (...)` carrying the values in declaration order, and the compiler rejects any non-void path that does not. A single-value return of a class type may legitimately yield `EMPTY`, for which the caller establishes presence in the usual way. A method whose result *may fail* uses the pipe-XOR shape of I.M, rather than encoding the failure in the value. A variadic method takes a final `...` parameter of an array type, into which the compiler packs the trailing call arguments. A local variable may not shadow any field, parameter, return variable, or enclosing local, per I.E.
@@ -4957,7 +5019,7 @@ int64 w = HttpStatus.NOT_FOUND.value   // 404 — int16 widens into int64
 
 *Rationale.* The narrowest width keeps an enum field, an array of enums and a STRUCT holding one as small as its cases allow, at no cost to the reader: the developer never names the width, and implicit widening means `.value` fits the slot they already wrote. Reading the integer through `.value` keeps the crossing from a name to a number visible, the same rule that makes every octet and code-point crossing explicit.
 
-**(c) Rule.** An enum **has no methods**. It is a named, ordered list of cases with numbers attached to them, and that is the whole of it: an enum body admits cases and nothing else. It may use neither `IMPLEMENTS` nor `EXTENDS` (`E6019`) — with no methods there is no contract to adopt and nothing to inherit. Behavior that varies by case belongs on a class or a namespace that takes the enum as a value, where it is visible as ordinary dispatch. Every enum automatically satisfies `Equatable`: two values are equal when they name the same case.
+**(c) Rule.** An enum **has no methods**. It is a named, ordered list of cases with numbers attached to them, and that is the whole of it: an enum body admits cases and nothing else. It may use neither `IMPLEMENTS` nor `EXTENDS` (`E6019`) — with no methods there is no contract to adopt and nothing to inherit. Behavior that varies by case belongs on a class or a namespace that takes the enum as a value, where it is visible as ordinary dispatch. Every enum automatically satisfies `Equatable`: two values are equal when they name the same case. Every enum is also **ordered by its rank**, the backing value of (b) — set by the developer with `= N` or by the compiler's count — so the four ordering operators compare two cases of one enum as their `.value`s compare (`IF level >= LogLevel.WARN`), and the enum automatically satisfies `Comparable`. An enum in which two cases share a backing value has no order: equality is by case, so two such cases would be neither equal, less nor greater, and an ordering operator on that enum is a compile error; compare `.value` instead, which says that ranks are meant.
 
 *Example.*
 ```
@@ -4965,9 +5027,12 @@ ENUM Direction { NORTH SOUTH EAST WEST }
 
 // ENUM Bad IMPLEMENTS Formattable { A B }          // ERROR E6019 — an enum adopts no contract
 // ENUM Worse { A B  METHOD f() RETURNS VOID { } }  // ERROR E1032 — an enum has no methods
+ENUM Priority { LOW = 10  HIGH = 40  MEDIUM = 20 }
+// IF p > Priority.MEDIUM THEN { }                // ordered by rank: HIGH > MEDIUM > LOW
+// ENUM Code { OK = 1  FINE = 1 }  … IF c < Code.FINE  // ERROR — two cases share a rank; compare .value
 ```
 
-*Rationale.* An enum names a closed set of alternatives; it is data, not a type with behavior. Keeping it that way means a reader who finds an enum knows there is nothing hidden in it — no dispatch, no state, no contract — and that describing a case is the job of whatever consumes the enum. Article III's grammar has always said as much: `enum_decl` admits cases alone. Automatic `Equatable` is safe for simple and raw-value enums but not for associated-value ones, whose per-case data makes equality something the author must define.
+*Rationale.* An enum names a closed set of alternatives; it is data, not a type with behavior. Keeping it that way means a reader who finds an enum knows there is nothing hidden in it — no dispatch, no state, no contract — and that describing a case is the job of whatever consumes the enum. Article III's grammar has always said as much: `enum_decl` admits cases alone. Automatic `Equatable` is safe for simple and raw-value enums but not for associated-value ones, whose per-case data makes equality something the author must define. Order comes from the rank the reader can see in the declaration, not from the position of a case, so reordering the source never changes a comparison; and refusing order on an enum with a shared rank keeps every comparison that compiles total, so `a < b`, `a == b` and `a > b` never all read false.
 
 ### Part I.K.ix — Template qualifier expressions
 
@@ -5174,7 +5239,7 @@ CONCURRENT {
 
 *Rationale.* This is structured programming applied to concurrent work. The essential guarantee is that a function call cannot leave background work running after it returns — the scope's brace is a join point, not just a lexical boundary.
 
-**(b) Rule.** The first task to fail cancels its siblings, and the failure propagates to the block's enclosing scope.
+**(b) Rule.** In V1 a failing task does not cancel its siblings: every task runs to completion, the scope joins them all, and then the first failure is raised past the block to its enclosing scope; a later failure is dropped. A `PARALLEL` reached after a sibling has failed still starts. Runtime cancellation of siblings is a later design, so `isCancelled()` turns TRUE only when the program cancels a task itself. One exception: while the program is stopping (I.M.ii (b.vii)), a kernel wait inside a task raises `ProgramStop`, so the tasks end early and the scope still joins them all. The body's own locals are dropped only after that join, on every exit from the block.
 
 *Example.*
 ```
@@ -5184,7 +5249,7 @@ NAMESPACE Stages {
 }
 CONCURRENT {
     PARALLEL { Stages.stageA() }              // if stageA fails …
-    PARALLEL { Stages.stageB() }              // … stageB is canceled, and the failure re-raises past this block
+    PARALLEL { Stages.stageB() }              // … stageB still runs to its end, and then the failure re-raises past this block
 }
 ```
 
@@ -5227,7 +5292,7 @@ CONCURRENT {
 
 ### Part I.L.ii — Launching a task (`PARALLEL`)
 
-**(a) Rule.** A task is launched by a `PARALLEL { … }` block. `PARALLEL` is legal only inside a — transitively — enclosing `CONCURRENT` scope; a `PARALLEL` block with no enclosing `CONCURRENT` is a compile error.
+**(a) Rule.** A task is launched by a `PARALLEL { … }` block. `PARALLEL` is legal only inside an enclosing `CONCURRENT` scope that belongs to the same task: the nearest `CONCURRENT` around it may sit any number of blocks out (an `IF`, a loop, a bare block), but not outside an enclosing `PARALLEL` body. A `PARALLEL` with no enclosing `CONCURRENT`, or one directly inside another task's body, is a compile error (`E4105`); a task that launches tasks opens its own `CONCURRENT`, which joins them before the task ends.
 
 *Example.*
 ```
@@ -5239,9 +5304,15 @@ CONCURRENT {
 }
 
 // PARALLEL { Tasks.doWork() }                         // ERROR E4105 — no enclosing CONCURRENT, nothing to join it
+CONCURRENT {
+    PARALLEL {
+        // PARALLEL { Tasks.doWork() }                  // ERROR E4105 — the nearest CONCURRENT belongs to another thread
+        CONCURRENT { PARALLEL { Tasks.doWork() } }    // OK — this task joins its own tasks
+    }
+}
 ```
 
-*Rationale.* A task with no scope to join is exactly the unstructured background work the whole model exists to forbid — so the compiler refuses it at the source.
+*Rationale.* A task with no scope to join is exactly the unstructured background work the whole model exists to forbid — so the compiler refuses it at the source. A task spawning onto its parent's scope would register from another thread while the parent spawns and joins, so the scope a task uses is always one it opened itself.
 
 **(b) Rule.** Each `PARALLEL` body runs as a task — on its own OS thread in the V1 runtime — and registers with the *innermost* enclosing `CONCURRENT` scope, which is the scope responsible for joining it. The join model is therefore flat rather than tree-shaped: every task joins the nearest scope directly, and nesting blocks does not nest the joins.
 
@@ -5281,6 +5352,26 @@ NAMESPACE Workers {
 ```
 
 *Rationale.* Locking `currentTask` to three read-only operations, and forbidding it from escaping, keeps a task handle from leaking into shared state. There it would reintroduce exactly the unstructured lifetimes the scope model removes — the same discipline `SELF` gets, applied to tasks.
+
+**(d) Rule.** A task body is a VOID body. It ends when it falls through, at a bare `RETURN`, which ends the task (not the enclosing method), or by a `PANIC`, which is the only way a task fails. `RETURN (value)` in a task body, `RETURN (FAILURE)` included, is `E2077`, as in any VOID method. A `BREAK` or `CONTINUE` cannot leave the body: unlabelled, with no loop inside the body, it is `E4004` or `E4005`; naming a label outside the body, it is `E4036`.
+
+*Example.*
+```
+METHOD fetch() RETURNS STATUS {
+    FOR (int32 i = 0; i < 3; i++) {
+        CONCURRENT {
+            PARALLEL {
+                IF currentTask->isCancelled() THEN { RETURN }   // OK — ends this task
+                // RETURN (FAILURE)                            // ERROR E2077 — a task body is VOID; a task fails by PANIC
+                // BREAK                                       // ERROR E4004 — the loop is outside the task
+            }
+        }
+    }
+    RETURN (SUCCESS)
+}
+```
+
+*Rationale.* A task is a separate thread of control, so nothing inside it can return from, or jump within, the method that launched it. Making the body VOID keeps `RETURN` meaning what it means in every VOID method, and leaves a task one way to fail, which the scope already carries to the parent.
 
 ### Part I.L.iii — Point-to-point: `Channel[T]`
 
@@ -5507,7 +5598,7 @@ $? = .out->send(n)                                 // and send outside it; insid
 
 ### Part I.L.vii — Capture rules for task bodies
 
-**(a) Rule.** Because a `PARALLEL` task body must be self-contained, its captures are restricted. Besides its own locals and compile-time constants, the body may use an enclosing name only when one of two things makes sharing it safe: its type synchronizes itself — any `SHARED CLASS` monitor, and the kernel's `Channel[T]`, `MessageBroker[T]`, `Future[T]`, `Mutex[T]`, `Lock` and the `Atomic` classes — or nothing inside the `CONCURRENT` block changes it — it is never assigned, never lent to a `MUTABLE REFERENCE` or `LOAD` parameter, and only non-`MODIFY` methods are called on it (which cannot write it, `E1098`) — so every task only reads it. A field of the enclosing instance follows the same rule. A borrow (`REFERENCE`) is admitted only to a synchronized type. Any other enclosing name is shared mutable state that two tasks would race on, and using it is `E4100`. The body may **not** call an instance method of the enclosing class, since that implicitly captures the instance (`E4101`).
+**(a) Rule.** Because a `PARALLEL` task body must be self-contained, its captures are restricted. Besides its own locals and compile-time constants, the body may use an enclosing name only when one of two things makes sharing it safe: its type synchronizes itself — any `SHARED CLASS` monitor, and the kernel's `Channel[T]`, `MessageBroker[T]`, `Future[T]`, `Mutex[T]`, `Lock` and the `Atomic` classes — or nothing inside the `CONCURRENT` block changes it — it is never stored to (an assignment whatever its right-hand side, or a step `++` / `--`, which is the same write), never moved (by `:=`, to an owning parameter, or by a `send`), never lent to a `MUTABLE REFERENCE` or `LOAD` parameter or bound by a `MUTABLE REFERENCE` `=@`, and only non-`MODIFY` methods are called on it (which cannot write it, `E1098`) — so every task only reads it, and no task writes it. A field of the enclosing instance follows the same rule. A borrow (`REFERENCE`) is admitted only to a synchronized type. A synchronized type admits calls, not rebinding: a task that rebinds an enclosing name, whatever its type (`m := CREATE Mutex[int32](0)`, a new `Channel`), races its siblings on the name itself and frees a value a sibling may be using, so it is `E4100`. Any other enclosing name is shared mutable state that two tasks would race on, and using it is `E4100`. A task also may not use a name that ends before the task joins: one declared in a block inside the task's `CONCURRENT` that encloses the `PARALLEL` (an `IF` arm, a loop body, a loop counter or `FOR … IN` binding, a bare block), since the scope joins at its own brace, after that block has ended (`E4116`). The body may **not** call an instance method of the enclosing class, since that implicitly captures the instance (`E4101`).
 
 *Example.*
 ```
@@ -5682,7 +5773,7 @@ METHOD firstOrder(REFERENCE Array[Order] orders) RETURNS (REFERENCE Order o | ST
 
 *Rationale.* One `|`, appearing last, keeps the split between "the values" and "the outcome" unambiguous — there is always exactly one success side and one failure side. Forbidding `STATUS` among the values prevents the two channels from bleeding together. The N-way union is genuinely useful but a much larger design, so it is parked to V3 rather than half-built in V1.
 
-**(c) Rule.** A pipe-XOR call is consumed by an `IF` or a `WHILE` whose condition *is* the call. The `IF`'s truth is the call's status — `SUCCESS` takes the `THEN`; `FAILURE` and `PARTIAL_SUCCESS` take the `ELSE`. Inside the success branch, `$RETURNED[i]` reads the `i`-th success slot (`$RETURNED[0]` first, `$RETURNED[1]` second), and bare `$RETURNED` is shorthand for `$RETURNED[0]`; the index must be a compile-time integer literal. Inside the failure branch, `$ERR_MESSAGE` reads the failure `STATUS`'s message (a `String`) and `$ERR_CODE` reads its `int32` error code. Using a success or failure token outside its qualifying branch is diagnostic **E6053**.
+**(c) Rule.** A pipe-XOR call is consumed by an `IF` or a `WHILE` whose condition *is* the call. The `IF`'s truth is the call's status — `SUCCESS` takes the `THEN`; `FAILURE` and `PARTIAL_SUCCESS` take the `ELSE`. Inside the success branch, `$RETURNED[i]` reads the `i`-th success slot (`$RETURNED[0]` first, `$RETURNED[1]` second), and bare `$RETURNED` is shorthand for `$RETURNED[0]`; the index must be a compile-time integer literal. Each form reads one slot, so binding several names to it (`int64 off, int64 len = $RETURNED`) is the destructure count mismatch **E2073**; each slot is bound by its own index. Inside the failure branch, `$ERR_MESSAGE` reads the failure `STATUS`'s message (a `String`) and `$ERR_CODE` reads its `int32` error code. Using a success or failure token outside its qualifying branch is diagnostic **E6053**.
 
 *Example.*
 ```
@@ -5846,7 +5937,7 @@ RECOVER (FileNotFoundError e) {         // parens required; no `as`
 
 *Rationale.* The `(Type bind)` form binds the caught instance to a name of the handler's choosing without borrowing a keyword like `as`; the required parentheses keep the type-plus-binding unit visually distinct from the block that follows.
 
-**(b.i) Rule.** A `TRY` may carry several `RECOVER` clauses, matched top to bottom, so a subclass clause must precede its superclass to remain reachable. Catching the abstract base `Error` directly — `RECOVER (Error e)` — is **rejected (E4016, catch-too-broad)**; every `RECOVER` clause must name a concrete `Error` subclass, and there is **no catch-all**.
+**(b.i) Rule.** A `TRY` may carry several `RECOVER` clauses, matched top to bottom, so a subclass clause must precede its superclass to remain reachable. Catching the abstract base `Error` directly — `RECOVER (Error e)` — is **rejected (E4016, catch-too-broad)**; every `RECOVER` clause must name a concrete `Error` subclass, and there is **no catch-all**. The check is made on the clause's resolved type, so `RECOVER (ENVZN::Error e)` is refused as well, and so is a clause naming the kernel's `ProgramStop` (b.vii). No `.evrc` answer can skip E4016.
 
 *Example.*
 ```
@@ -5935,12 +6026,30 @@ TRY {
     ThreadEntry.run(id)
 }
 RECOVER (Error e) {                    // the entry frame only: base Error is E4016 anywhere else
-    // report "uncaught Envzn error: " + e, then end the thread (the program)
+    // record "uncaught Envzn error: " + e as the stop's reason (b.vi), then end the thread;
+    // main's frame reports it once, after every kernel thread has finished
 }
-// implicit catch-all: report "uncaught non-Envzn exception", then end it
+// implicit catch-all: record "uncaught non-Envzn exception" the same way
 ```
 
 *Rationale.* An exception that escapes a thread's or the program's outermost frame has nowhere left to go. Without a handler there, the C runtime terminates the process with no report, and an unhandled foreign exception is undefined behavior across the C boundary. A handler at exactly those two frames guarantees every failure is reported, and keeping it in the compiler's hands, and nowhere else, preserves the rule that a developer's `RECOVER` names what it can recover from (I.M, E4016).
+
+**(b.vi) Rule — every PANIC ends in a graceful exit.** A tier-2 `PANIC` that no `RECOVER` will handle puts the program into **stopping** at the moment it is raised, before anything unwinds: the runtime knows, from the `RECOVER` clauses active on that thread (and, for a `PARALLEL` task, on the thread that entered its `CONCURRENT` block), that nothing will catch it. The thread then unwinds, running `CLEANUP`, `FINALLY` and every drop. Every other thread the kernel started stops at its next kernel wait (b.vii) and unwinds the same way. No thread but `main` ends the process: the thread's entry frame records the failure and lets the thread end, and `main`'s entry frame, after its own `Main` object is gone, waits for the kernel's threads to finish, reports the first failure once (adding `(and <n> more)` when others followed), and returns exit code 1. The process's teardown frees nothing a still-running thread can reach: Envzn's static storage is never destroyed.
+
+These end the program without unwinding every thread, and nothing else does:
+- the tier-3 `ASSERT!` / `UNREACHABLE` family (I.M (a));
+- a stack overflow, which reports `fatal: stack overflow in task <name>` and exits 134 (I.A (f)), and the memory-fault report beside it;
+- running out of memory under the C++ backend (b.iv);
+- `System->exit(code)`, which ends the process at once with `code`;
+- the **stop deadline**: a program still running a set time after stopping began (5 seconds, or `EV_STOP_DEADLINE_MS`) reports its first failure, names the threads still running, and exits 1 without waiting for them.
+
+Threads a module starts itself, outside the kernel, and exceptions that are not Envzn errors, are outside this rule except as the deadline bounds them.
+
+*Rationale.* A developer who never wrote a `RECOVER` still gets the shutdown a `RECOVER` would give: the owners on every thread release what they own, and the failure is told once, in one place. Starting the stop at the raise, rather than when the failure reaches `main`, matters because `main`'s own drops may wait for a thread that is itself waiting on `main`; by the time the failure arrived there, nothing could wake it. The deadline exists because a thread can't be killed safely: one that never reaches a kernel wait can only be outwaited, and since no static storage is ever freed, the process can end around it without touching freed memory.
+
+**(b.vii) Rule — stopping.** While the program is stopping, a kernel wait raises `ProgramStop` on the calling thread instead of waiting, both when it is called and when it would return. The kernel waits are: `Channel` `send` (when it would block) and `receive`, `Future` `await`, `Task` `sleep`, and `WorkerPool` `awaitIdle` and blocking `submit`. A wait inside a `CLEANUP`, or in a task started from one, never raises; there it waits. Joining a pool's workers (`shutdown`, and a pool's own `CLEANUP`) never raises either, so no frame is ever left while threads it lent memory to still run. Acquiring a `Lock` is not a kernel wait. A pool runs no further job after its worker sees the stop. `ProgramStop` is an `Error` that no `RECOVER` can name (E4016), so a stopping program can't be resumed. Outside stopping, nothing in this rule applies.
+
+*Rationale.* Stopping is cooperative because it has to be: the only safe place to end a thread is a point where the kernel already holds control and no lock is half-used. Checking on the way out of a wait, as well as on the way in, means a stop that began while the call was under way is still seen before the call returns. Exempting drops keeps a raise out of a destructor, where it would terminate the process, and exempting the joins keeps the memory a thread borrows alive for as long as that thread runs.
 
 ## Section I.N — Modules and Linkage
 
@@ -6063,7 +6172,7 @@ CLASS Socket {
 { "name": "MyApp", "version": "1.0.0", "target": "executable", "thread-stack-size": "16M" }
 ```
 
-**(c.v) Rule — the program entry.** An `executable` names its entry class in the manifest's `entrypoint` key, and that class implements one of two kernel interfaces. `TaskStarter` has `METHOD start() RETURNS STATUS`, for a program that takes no arguments. `TaskStarterWithOptions OF T` has `METHOD start(REFERENCE T options) RETURNS STATUS`, for one that does: `T` is a class of the same module that `IMPLEMENTS TaskStarterOptions`, and the key becomes an object whose `options` block describes T's fields (Appendix, "Manifest keys: the `entrypoint` block"). The compiler writes the parsing — `describe`, `load` and `forwarded` on T, which are implied by the interface and never written by hand — so `start` receives typed, validated values, and `--help`, usage errors (exit `2`) and the usage text come from the same declarations. An options field is boolean, an integer up to `uint32`, a float, `String`, an enum, a blittable struct of those (flattened to `--outer.inner`), or a positional `String[]` that takes the rest of the words (`E9070`); the manifest and the class must agree (`E9071`). The entry class declares **no `INIT`** (`E9069`): the runtime constructs it, so nothing runs before `start` but the parsing the program declared. A program never reads `argv` itself; its own executable's path is `System->programPath()`. `entrypoint.json` is retired. The manifest is the only authority: a module is an executable exactly when its `target` says so, and an executable whose manifest names no entry is refused (`E9032`). Nothing is inferred from a name — a library or an executable may hold any number of methods named `start` (every `TaskStarter` job has one), and only the class the manifest names is the entry; a library's manifest names none (`E9033`). A single file, which has no manifest, names its entry with `evc --single <file> --entry <Class>`; without it the file is class definitions only.
+**(c.v) Rule — the program entry.** An `executable` names its entry class in the manifest's `entrypoint` key, and that class implements one of two kernel interfaces. `TaskStarter` has `METHOD start() RETURNS STATUS`, for a program that takes no arguments. `TaskStarterWithOptions OF T` has `METHOD start(REFERENCE T options) RETURNS STATUS`, for one that does: `T` is a class of the same module that `IMPLEMENTS TaskStarterOptions`, and the key becomes an object whose `options` block describes T's fields (Appendix, "Manifest keys: the `entrypoint` block"). The compiler writes the parsing — `describe`, `load` and `forwarded` on T, which are implied by the interface and never written by hand — so `start` receives typed, validated values, and `--help`, usage errors (exit `2`) and the usage text come from the same declarations. It also writes `given(name)` on T, which the interface does not name: whether the option named `name` — its word as typed, without the dashes — appeared on the command line, even with an empty value (a positional counts as given when its word is not empty), so a program never needs a sentinel default to tell an option left out from one given; `name` is a string literal naming a declared option (`E9075`). An options field is boolean, an integer up to `uint32`, a float, `String`, an enum, a blittable struct of those (flattened to `--outer.inner`), or a positional `String[]` that takes the rest of the words (`E9070`); the manifest and the class must agree (`E9071`). The entry class declares **no `INIT`** (`E9069`): the runtime constructs it, so nothing runs before `start` but the parsing the program declared. A program never reads `argv` itself; its own executable's path is `System->programPath()`. `entrypoint.json` is retired. The manifest is the only authority: a module is an executable exactly when its `target` says so, and an executable whose manifest names no entry is refused (`E9032`). Nothing is inferred from a name — a library or an executable may hold any number of methods named `start` (every `TaskStarter` job has one), and only the class the manifest names is the entry; a library's manifest names none (`E9033`). A single file, which has no manifest, names its entry with `evc --single <file> --entry <Class>`; without it the file is class definitions only.
 
 *Example.*
 ```
@@ -6390,6 +6499,29 @@ FOREIGN BIND dlopen(String path, int32 mode) RETURNS (UNSAFE.HANDLE lib | STATUS
 
 *Rationale.* The local's declared type states, where the value enters Envzn, the type a C result arrives as; returned directly, it is only implied by the method's signature. The binding is also where every check the boundary owes stands: the narrowing a checked result owes when it is narrower than the value it came from, the null test an `UNSAFE.<NAME>` handle owes, and the reference walk, which follows a reference local like any other.
 
+**(h.x) Rule.** *A C function hands a struct back through an out-parameter, never by value.* A `FOREIGN BIND` whose return is an Envzn `STRUCT`, or a `FOREIGN_TYPE` the C catalog finds is a struct, union or array held by value, is a compile error (**`E2184`**). The same holds for the success value of a pipe return. The binding takes an out-parameter instead, and the C side writes the result through it: a `MUTABLE REFERENCE` to the `STRUCT`, or a `LOAD` of the `FOREIGN_TYPE` value handle (h.i). A scalar `FOREIGN_TYPE` such as `nfds_t` or `clock_t`, and every pointer handle, return as before.
+
+*Example.*
+```
+STRUCT DateTimeFields { int32 year  int32 month  int32 day }
+// FOREIGN BIND to_fields(int64 ms) RETURNS DateTimeFields                // ERROR E2184 — a struct by value
+FOREIGN BIND to_fields(int64 ms, MUTABLE REFERENCE DateTimeFields out)   // OK — C writes through the pointer
+```
+
+*Rationale.* How C returns a struct by value is set by each platform's calling convention, from the struct's size and the types of its fields: in two integer registers, in floating-point registers, or through a hidden pointer the caller supplies. The C++ backend inherits clang's answer, but a backend that emits the call itself must reproduce that classification for every target, and getting it wrong is a crash rather than an error. An out-parameter has one convention everywhere, which is the shape the kernel's own C functions already take. The rule holds on every backend, so a program means the same thing whichever one builds it. Classifying a by-value return from the C catalog, so that a C API which returns a struct (`div`, `ldiv`) can be bound directly, is a possible later relaxation.
+
+**(h.xi) Rule.** *A C function that returns a dictionary is called on a line of its own.* A `FOREIGN BIND` may return `Dictionary[String, String, H]`, which C hands back as a NULL-terminated `const char**` of alternating keys and values. A call of such a binding must be the whole initializer of a declaration or of an assignment (to a local, a field, or a field chain); a call anywhere else, inside an expression, as an argument, returned, or discarded with `$?`, is a compile error (**`E2202`**). The remedy is to bind the call to a local first. The compiler writes the call as ordinary Envzn: the C function returns a `String[]`, the declared variable is created as a `ChainedHashDictionary[String, String, H]`, and an anonymous block (I.C(e)) copies each key and value into it and frees the array at its closing brace. Pairs are inserted in order, so a repeated key keeps its last value; an unpaired trailing key is ignored; a NULL result gives an empty dictionary. An owned-return marker (h.v) frees each string and then the array.
+
+*Example.*
+```
+FOREIGN BIND env_pairs() RETURNS Dictionary[String, String, DefaultHasher[String]]
+
+Dictionary[String, String, DefaultHasher[String]] pairs := FOREIGN::env_pairs()   // OK — stands alone
+// int64 n := FOREIGN::env_pairs()->size()                                         // ERROR E2202 — inside an expression
+```
+
+*Rationale.* Building the dictionary takes statements: a loop over the array, and a block that bounds the array's life. Written at the call, they are the same lines a developer would write by hand, so every check, drop and backend treats them as ordinary code, and no compiler-made method needs a home or a name. That works only where the call is a statement of its own. Lifting the call out of an expression would change when it runs: ahead of an argument written before it, past a short-circuit that should have skipped it, or once instead of on every pass of a `WHILE` condition. Requiring a line of its own is the same discipline as (h.ix): a C result is named where it enters Envzn.
+
 **(a) Rule.** The standard library is the surface of the kernel — the `ENVZN` module — that an Envzn program may use *without declaring a dependency*. Some of its members are specified elsewhere in the type system: `String` in I.D.vii, the `AS`/`INTO` conversion operators' governing principle in I.D.viii, and the array and collection family in I.J; this section catalogs the remainder — the system gateways and the kernel type hierarchy. The precise, current method signatures of these classes live in the kernel source files. **Where this section and a kernel `.ev` file disagree about a signature, the kernel file is the authority.**
 
 *Example.*
@@ -6552,13 +6684,13 @@ ELSE { Stdio->printlineErr($ERR_MESSAGE) }                          // write fai
 
 ---
 
-**(e) Rule.** The kernel type hierarchy for failure is rooted at `Error`, the reserved abstract class of I.M, with the concrete subclasses the kernel itself raises — among them `CompileError`, `EmptyHandleError`, `FileError`, `MathError`, `IndexOutOfBoundsError`, and `NetworkError`. `STATUS`, with its `SUCCESS`, `PARTIAL_SUCCESS`, and `FAILURE` variants, is the recoverable-failure type.
+**(e) Rule.** The kernel type hierarchy for failure is rooted at `Error`, the reserved abstract class of I.M, with the concrete subclasses the kernel itself raises — among them `CompileError`, `EmptyHandleError`, `FileError`, `MathError`, `IndexOutOfBoundsError`, and `ProcessError`; a module declares its own, as Networking declares `NetworkError`. `STATUS`, with its `SUCCESS`, `PARTIAL_SUCCESS`, and `FAILURE` variants, is the recoverable-failure type.
 
 *Example.*
 ```
 TRY { }
 RECOVER (FileError e) { }                  // concrete subclass of Error
-RECOVER (NetworkError e) { }               // another concrete subclass (base Error is E4016)
+RECOVER (ProcessError e) { }               // another concrete subclass (base Error is E4016)
 
 STATUS s = FAILURE("bad input")            // recoverable — assigned with '='
 IF s IS FAILURE THEN { }
@@ -6749,7 +6881,7 @@ CLASS Person {
 
 *The nodes that invoke behavior or build instances.*
 
-**(a)** A call node is overload-resolved before lowering, so it already names its concrete target — a self-call lowers to a bare member call, a static call to `Owner::m(...)`. A `CREATE` lowers to a heap allocation through `_ev_unique<T>` followed by the matching `INIT` constructor, with `SUPER(...)` emitted in the constructor's initializer list. A lambda lowers to a C++ callable under the non-escaping capture rules of I.F.v. See `ENVZN_IR_SPEC.md` A.iv / B.iv.
+**(a)** A call node is overload-resolved before lowering, so it already names its concrete target — a self-call lowers to a bare member call, a static call to `Owner::m(...)`. A `CREATE` lowers to a heap allocation through `_ev_unique<T>` followed by the matching `INIT` constructor, with `SUPER(...)` emitted in the constructor's initializer list. A lambda lowers to a C++ callable under the non-escaping capture rules of I.F.v. Its IR node also states the function a backend without closures outlines for it: each parameter a `REFERENCE` to the type the receiving `LAMBDA` signature passes it, the result exactly the type that signature owes (I.F.v(b.ii)), every binding the body reads from the enclosing frame, by reference and in first-read order, and a symbol under (c). See `ENVZN_IR_SPEC.md` A.iv / B.iv.
 
 **(b)** The `IDENTITY(subject)` intrinsic (I.K.iii(e)) lowers to an `IrStaticValue`: a value built once and read by reference. Its `value` is a *synthesized* construction of the kernel `STRUCT Identity`, an `IrCreate` whose arguments are compile-time literals the analyzer has already computed from the subject's static type and binding (String, bool and int literals, a `String[]` literal for the ancestor `lenses`, and nested `IdentityField`, `IdentityMethod` and `IdentityParameter` constructions for the member lists). Its `key` is derived from those facts alone, so equal values share one instance wherever they are written. The expression is a read-only borrow of that instance: `:=` from it copies. In C++ the instance is a function-local static inside an `inline` accessor, merged by the linker; under LLVM it is a `linkonce_odr constant`. Because the analyzer has proven the subject legal and the field values are fixed, the emit phase only builds it and never decides anything. (A non-empty `String[]` literal is an array of move-only owning handles that cannot form a C++ `initializer_list`, so it lowers through the `_ev_object_array_of(...)` factory rather than a brace-init; see `ENVZN_IR_SPEC.md`.)
 
@@ -6764,7 +6896,7 @@ mark     := "&"                        (* REFERENCE *)
           | "~"                        (* WEAK REFERENCE *)
           | "^"                        (* SHARED MUTABLE REFERENCE *)
 returns  := "void" | typearg { "," typearg } [ "|STATUS" ]   (* a STATUS in the final slot of a multi-slot return *)
-member   := ident | "_" ident           (* "_" = compiler-synthesized: _init, _drop *)
+member   := ident | "_" ident           (* "_" = compiler-synthesized: _init, _drop, _lambda<n> *)
 ```
 
 ```
@@ -6774,10 +6906,11 @@ ENVZN:Error._init(&ENVZN:String)->(void)
 app:Counter.reset(void)->(void)
 app:Main.take(ENVZN:String)->(int64)
 app:Main.take(&ENVZN:String)->(int64)
+app:Main._lambda0(&int32)->(boolean)
 ENVZN:Dictionary[ENVZN:String,int32,ENVZN:SIPHasher].remove(ENVZN:String)->(ENVZN:String,int32|STATUS)
 ```
 
-A declared type is qualified by its module (`ENVZN:String`), a primitive is bare, a native array is named as the `NativeArray` / `NativeNdArray` instance it is (`ENVZN:NativeArray[char32]`), and an instantiation's owner is its own symbol, whose module is the template's home. **The whole signature is in the name** — every parameter's mode and type, and every return slot, `|STATUS` marking the failure alternative of a pipe return — and `void` stands for an empty list, so every symbol has both lists. The symbol names the class that **defines** the method: a call through a subclass to an inherited method carries its ancestor's symbol, and an override carries its own. A call on an array is a call of `NativeArray[T]`'s or `NativeNdArray[T]`'s own method and carries that method's symbol: the instance's in a concrete body (`ENVZN:NativeArray[binary].clear(void)->(void)`), the template's in a generic one (`ENVZN:NativeArray.swap(int64,int64)->(void)`), so no call is a hidden intrinsic. A call through a type parameter (`a->isLessThan(b)` with `a` a `T`) carries **no** symbol: no class defines it until an instance does, and the instance's own call carries that one. That has three consequences, each intended. Overloads, including two that differ only in a parameter's mode (I.E.g), never share a symbol. Adding an overload never renames an existing one, so a module compiled against the old set still links. And changing a method's parameters or its return type changes its symbol, so every caller compiled against the old function fails to link until it is rebuilt against the new one, rather than calling it with the wrong shape.
+A declared type is qualified by its module (`ENVZN:String`), a primitive is bare, a native array is named as the `NativeArray` / `NativeNdArray` instance it is (`ENVZN:NativeArray[char32]`), and an instantiation's owner is its own symbol, whose module is the template's home. **The whole signature is in the name** — every parameter's mode and type, and every return slot, `|STATUS` marking the failure alternative of a pipe return — and `void` stands for an empty list, so every symbol has both lists. The symbol names the class that **defines** the method: a call through a subclass to an inherited method carries its ancestor's symbol, and an override carries its own. A call on an array is a call of `NativeArray[T]`'s or `NativeNdArray[T]`'s own method and carries that method's symbol: the instance's in a concrete body (`ENVZN:NativeArray[binary].clear(void)->(void)`), the template's in a generic one (`ENVZN:NativeArray.swap(int64,int64)->(void)`), so no call is a hidden intrinsic. A lambda is named as a synthesized member of the type it is written in, `_lambda<n>`, with `n` counted from 0 per concrete type in declaration order, an outer lambda before the lambdas inside it; its parameters are all `&` (I.F.v(c)), and a template instance numbers its own. A call through a type parameter (`a->isLessThan(b)` with `a` a `T`) carries **no** symbol: no class defines it until an instance does, and the instance's own call carries that one. That has three consequences, each intended. Overloads, including two that differ only in a parameter's mode (I.E.g), never share a symbol. Adding an overload never renames an existing one, so a module compiled against the old set still links. And changing a method's parameters or its return type changes its symbol, so every caller compiled against the old function fails to link until it is rebuilt against the new one, rather than calling it with the wrong shape.
 
 ## Section II.E — Bindings and assignment
 
@@ -7503,7 +7636,7 @@ Authored as roughly one hundred ten `.ev` source files; the compiler emits a per
 - **Hashing:** `Hasher OF K` (the pluggable strategy interface) with the shipped hashers `DefaultHasher`, `StringHasher`, and `SipHasher`
 - **Date and time:** `DateTime` `TimeDuration` `MeasuringTimer` — constructed through `DateTimeFactory`; the ring's own formatting and parsing (see I.O)
 - **Randomness:** `CasualRandom` `SeededRandom` `SecureRandom` `Xoshiro256` (engine) `RandomError`
-- **Error hierarchy:** `Error` (parent) `CompileError` `EmptyHandleError` `EncodingError` `FileError` `IndexOutOfBoundsError` `MathError` `NetworkError`
+- **Error hierarchy:** `Error` (parent) `CompileError` `EmptyHandleError` `EncodingError` `FileError` `IndexOutOfBoundsError` `MathError` `ProcessError`
 - **Interfaces:** `Cloneable` `Iterator OF T` `BidirectionalIterator OF T` `Hashable` `Equatable[T]` `Comparable[T]` `Arithmetic[T]` `Multiplier[T]` `Readable` `Writable` `Printable` `Serializable` `Reconstructable` `ThreadStarter` `TaskStarter` `TaskStarterWithOptions OF T` `TaskStarterOptions` `Shareable` `Shuffler` `Random` `Shuffleable`
 - **Enums:** `DeliveryMode` `Severity` `Build` `Encoding` `Endianness` `TimeComparison`
 

@@ -1,0 +1,19 @@
+// Facade.ev — a type the surf_I_N_namespaceFacadeSmoke case uses, ported from smokes/namespaceFacadeSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// Bug #235 regression: a NAMESPACE free function that constructs and calls a
+// method on a sibling class in the SAME module. Before the decl/def split, the
+// namespace's inline body was emitted before the Doubler class definition →
+// clang "member access into incomplete type" (E9028). With namespace
+// definitions emitted after the class definitions, this builds and runs.
+NAMESPACE Facade {
+    METHOD apply(int32 x) RETURNS int32 {
+        Doubler d := CREATE Doubler()
+        RETURN (d->run(x))
+    }
+}

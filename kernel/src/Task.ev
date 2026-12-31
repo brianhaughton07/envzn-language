@@ -8,6 +8,10 @@
 
 MODULE ENVZN
 
+// Whether a blocking call on this thread must raise ProgramStop: the program is stopping and
+// the thread is outside every CLEANUP (EV_stop.h).
+FOREIGN BIND ev_may_raise_stop() RETURNS boolean
+
 
 // Sleeps the calling thread.
 FOREIGN BIND ev_thread_sleep_ms(int64 millis)
@@ -17,9 +21,9 @@ FOREIGN BIND ev_thread_sleep_ms(int64 millis)
 /// whether it has been cancelled, and a sleep.
 ///
 /// A Task cannot be created, stored, assigned or passed; the compiler refuses each. Cancellation
-/// is cooperative: when a sibling PANICs or the parent scope cancels, every task's flag is set,
-/// and a long loop should poll isCancelled() and return. The scope joins every task's thread
-/// before it ends.
+/// is cooperative: a long loop should poll isCancelled() and return. In V1 a sibling's PANIC does
+/// not set the flag; every task runs to completion, and the scope joins every task's thread
+/// before it ends and then raises the first failure (I.L.i(b)).
 CLASS Task {
 
     // The task's name, such as "task-1".
@@ -61,8 +65,19 @@ CLASS Task {
     /// so check isCancelled() after.
     ///
     /// Fails:   never.
+    /// Panics:  ProgramStop when the program is stopping, on the call or when the sleep ends.
     METHOD sleep(int64 millis) {
+        // A blocking call checks for stopping when it is called.
+        boolean mustStop = FOREIGN::ev_may_raise_stop()
+        IF mustStop THEN {
+            PANIC ProgramStop("the program is stopping")
+        }
         FOREIGN::ev_thread_sleep_ms(millis)
+        // And when the sleep ends.
+        boolean stopNow = FOREIGN::ev_may_raise_stop()
+        IF stopNow THEN {
+            PANIC ProgramStop("the program is stopping")
+        }
     }
 
 

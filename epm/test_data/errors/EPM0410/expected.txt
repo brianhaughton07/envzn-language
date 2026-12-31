@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0410] build:plan-damaged: the build plan is not valid JSON
+  in damaged/build/module_plan.json, line 2, column 13
+  unterminated array
+
+  Example:    epm build  (build/module_plan.json was cut off)
+  Corrected:  epm build --force
+  See: epm/docs/DESIGN.md §§9 — Build integration & profiles

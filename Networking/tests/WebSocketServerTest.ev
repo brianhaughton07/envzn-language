@@ -13,6 +13,7 @@ ALIAS Networking::SecureWebSocketClient
 ALIAS Networking::WebSocketMessage
 ALIAS Networking::TlsContext
 ALIAS Networking::WebSocketHub
+ALIAS Networking::WebSocketSession
 
 // WebSocket end to end over loopback. Each test runs a WebSocketServerJob on
 // its own one-worker pool, waits for the bound port, makes its claim through
@@ -37,10 +38,15 @@ CLASS WebSocketServerTest {
         testAPingIsAnsweredWithAPong(r)
         r->beginSection("WebSocketServer: closing")
         testANormalCloseIsEchoed(r)
+        testCloseCodesASenderMayNotSendAreRefused(r)
+        testASessionRefusesCloseCodesItMayNotSend(r)
+        testAHandlersLongCloseReasonArrivesAs1000(r)
         testADrainClosesWith1001(r)
         r->beginSection("WebSocketServer: refusals at connect")
         testAWrongPathIsRefused404(r)
         testADisallowedOriginIsRefused403(r)
+        testACrLfInThePathIsRefusedByTheClient(r)
+        testACrLfInTheOriginIsRefusedByTheClient(r)
     }
 
     // ── the server's lifetime (as HttpServerTest) ────────────────────────
@@ -241,6 +247,24 @@ CLASS WebSocketServerTest {
         r->expectInt("and the handler's onClose saw 1000", waitClosed(log), 1000)
     }
 
+    // close(0) and close(1005) are refused before anything is sent, so the
+    // link stays open and close(1000) still completes.
+    METHOD forbiddenCloses(MUTABLE REFERENCE evTest::TestRunner r, int32 port, REFERENCE SocketLog log) {
+        WebSocketClient c := client(port)
+        IF NOT opened(r, "closes with codes that may not be sent", c, "/chat") THEN { RETURN }
+        String zero := "sent"
+        IF c->close(0, "zero") THEN { }
+        ELSE { zero := $ERR_MESSAGE }
+        r->expectString("close(0) is refused naming the code", zero, "close code 0 may not be sent")
+        String none := "sent"
+        IF c->close(1005, "none") THEN { }
+        ELSE { none := $ERR_MESSAGE }
+        r->expectString("close(1005) is refused naming the code", none, "close code 1005 may not be sent")
+        r->expectString("the link is still open: an echo comes back", echoOf(c, "still"), "still")
+        r->expectStatusSuccess("and close(1000) then completes", c->close(1000, "done"))
+        r->expectInt("the handler's onClose saw 1000", waitClosed(log), 1000)
+    }
+
     // The FAILURE text connect gives at path, with origin ("" sends none).
     METHOD refusalAt(int32 port, REFERENCE String path, REFERENCE String origin) RETURNS String {
         WebSocketClient c := client(port)
@@ -342,6 +366,55 @@ CLASS WebSocketServerTest {
         finish(r, pool, control, hooks)
     }
 
+    METHOD testCloseCodesASenderMayNotSendAreRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog hooks := CREATE HookLog()
+        SocketLog log := CREATE SocketLog()
+        WebSocketHub hub := CREATE WebSocketHub()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE WebSocketServerJob(FALSE, "echo", FALSE, control, hooks, log, hub))
+        int32 port = boundPort(control)
+        IF bound(r, "closes with codes that may not be sent", port) THEN { forbiddenCloses(r, port, log) }
+        finish(r, pool, control, hooks)
+    }
+
+    // No server: a session alone refuses close(0) and close(1005), stays open,
+    // and then takes close(1000).
+    METHOD testASessionRefusesCloseCodesItMayNotSend(MUTABLE REFERENCE evTest::TestRunner r) {
+        WebSocketSession s := CREATE WebSocketSession(4)
+        String zero := "recorded"
+        IF s->close(0, "zero") THEN { }
+        ELSE { zero := $ERR_MESSAGE }
+        r->expectString("a session's close(0) is refused naming the code", zero, "close code 0 may not be sent")
+        String none := "recorded"
+        IF s->close(1005, "none") THEN { }
+        ELSE { none := $ERR_MESSAGE }
+        r->expectString("a session's close(1005) is refused naming the code", none, "close code 1005 may not be sent")
+        r->expectBool("and the session is still open", s->isOpen(), TRUE)
+        r->expectStatusSuccess("close(1000) is taken", s->close(1000, "done"))
+        r->expectBool("after which the session is closing", s->isOpen(), FALSE)
+    }
+
+    // The handler closes with a reason whose é straddles the 123-byte limit:
+    // the client reads close 1000, not a protocol error 1007.
+    METHOD testAHandlersLongCloseReasonArrivesAs1000(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog hooks := CREATE HookLog()
+        SocketLog log := CREATE SocketLog()
+        WebSocketHub hub := CREATE WebSocketHub()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE WebSocketServerJob(FALSE, "echo", FALSE, control, hooks, log, hub))
+        int32 port = boundPort(control)
+        IF bound(r, "a handler's long close reason", port) THEN {
+            WebSocketClient c := client(port)
+            IF opened(r, "a handler's long close reason", c, "/chat") THEN {
+                r->expectString("the handler's close(1000, 122 ASCII + é) reaches the client as closed 1000", echoOf(c, "close long"), "receive failed: closed 1000")
+                r->expectInt("and the handler's onClose saw 1000", waitClosed(log), 1000)
+            }
+        }
+        finish(r, pool, control, hooks)
+    }
+
     // The stop arrives while the client is connected: the session sends close 1001.
     METHOD testADrainClosesWith1001(MUTABLE REFERENCE evTest::TestRunner r) {
         ServerControl control := CREATE ServerControl()
@@ -390,6 +463,36 @@ CLASS WebSocketServerTest {
         IF bound(r, "a disallowed Origin is refused 403", port) THEN {
             String why := refusalAt(port, "/chat", "https://evil.example")
             r->expectBool(("connect from https://evil.example fails naming 403 ($1)")->format(why), why->contains("403"), TRUE)
+        }
+        finish(r, pool, control, hooks)
+    }
+
+    METHOD testACrLfInThePathIsRefusedByTheClient(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog hooks := CREATE HookLog()
+        SocketLog log := CREATE SocketLog()
+        WebSocketHub hub := CREATE WebSocketHub()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE WebSocketServerJob(FALSE, "echo", FALSE, control, hooks, log, hub))
+        int32 port = boundPort(control)
+        IF bound(r, "a CR LF in the path is refused by the client", port) THEN {
+            String why := refusalAt(port, "/chat HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET /chat", "")
+            r->expectBool(("connect with a CR LF in the path fails naming the path ($1)")->format(why), why->contains("path"), TRUE)
+        }
+        finish(r, pool, control, hooks)
+    }
+
+    METHOD testACrLfInTheOriginIsRefusedByTheClient(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog hooks := CREATE HookLog()
+        SocketLog log := CREATE SocketLog()
+        WebSocketHub hub := CREATE WebSocketHub()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE WebSocketServerJob(FALSE, "echo", FALSE, control, hooks, log, hub))
+        int32 port = boundPort(control)
+        IF bound(r, "a CR LF in the Origin is refused by the client", port) THEN {
+            String why := refusalAt(port, "/chat", "https://ok.example\r\nX-Injected: 1")
+            r->expectBool(("connect with a CR LF in the Origin fails naming Origin ($1)")->format(why), why->contains("Origin"), TRUE)
         }
         finish(r, pool, control, hooks)
     }

@@ -1,0 +1,15 @@
+// ValueClassReturnHolder — returns a value class from an ordinary (not inlined) method.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE core
+
+// Cloneable because `Shelf.holder()` returns one by value: that RETURN copies the field, and a
+// copy is the class's clone() (E6058 otherwise).
+CLASS ValueClassReturnHolder IMPLEMENTS Cloneable {
+    ValueClassReturnWidget value
+    INIT(ValueClassReturnWidget w) { .value := w }
+    METHOD peek() RETURNS ValueClassReturnWidget { RETURN (.value) }
+    METHOD clone() RETURNS ValueClassReturnHolder { RETURN (CREATE ValueClassReturnHolder(DUPLICATE .value)) }
+}

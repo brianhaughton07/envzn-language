@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0307] deps:already-added: already a dependency
+  in adder.json, "dependencies"
+  'Json' (version 1.0.0)
+
+  Example:    epm add https://github.com/owner/Json@^2.0.0  (Json is already listed)
+  Corrected:  epm remove Json && epm add https://github.com/owner/Json@^2.0.0
+  See: epm/README.md §Examples

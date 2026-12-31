@@ -1,6 +1,6 @@
 {
   "name": "Logger",
-  "version": "0.2.5+1a",
+  "version": "0.3.0+1c",
   "target": "shared_library",
   "allows-foreign": false,
   "dependencies": []

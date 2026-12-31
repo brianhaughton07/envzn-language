@@ -16,36 +16,39 @@ CLASS RetryPolicyTest {
         r->beginSection("RetryPolicy: which outcomes retry")
         testRetryableSet(r)
         testAttemptBudget(r)
+        testIdempotentMethodsRetryAsBefore(r)
+        testPostAndPatchRetryOnlyWhenNothingWasSent(r)
         r->beginSection("RetryPolicy: how long to wait")
         testBackoffDoublesAndCaps(r)
         testJitterSpread(r)
         testRetryAfterHeader(r)
         testRetryAfterHttpDate(r)
+        testAnImpossibleHttpDateIsIgnored(r)
     }
 
     METHOD testRetryableSet(MUTABLE REFERENCE evTest::TestRunner r) {
         Networking::RetryPolicy p := CREATE(3, 100, 1000, 0)
-        r->expectBool("transport failure (0) retries", p->shouldRetry(1, 0), TRUE)
-        r->expectBool("408 retries", p->shouldRetry(1, 408), TRUE)
-        r->expectBool("429 retries", p->shouldRetry(1, 429), TRUE)
-        r->expectBool("500 retries", p->shouldRetry(1, 500), TRUE)
-        r->expectBool("502 retries", p->shouldRetry(1, 502), TRUE)
-        r->expectBool("503 retries", p->shouldRetry(1, 503), TRUE)
-        r->expectBool("504 retries", p->shouldRetry(1, 504), TRUE)
-        r->expectBool("200 is final", p->shouldRetry(1, 200), FALSE)
-        r->expectBool("404 is final", p->shouldRetry(1, 404), FALSE)
-        r->expectBool("401 is final", p->shouldRetry(1, 401), FALSE)
-        r->expectBool("302 is final (redirects are the client's job)", p->shouldRetry(1, 302), FALSE)
+        r->expectBool("transport failure (0) retries", p->shouldRetry(1, 0, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("408 retries", p->shouldRetry(1, 408, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("429 retries", p->shouldRetry(1, 429, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("500 retries", p->shouldRetry(1, 500, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("502 retries", p->shouldRetry(1, 502, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("503 retries", p->shouldRetry(1, 503, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("504 retries", p->shouldRetry(1, 504, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("200 is final", p->shouldRetry(1, 200, Networking::HttpMethod.GET, TRUE), FALSE)
+        r->expectBool("404 is final", p->shouldRetry(1, 404, Networking::HttpMethod.GET, TRUE), FALSE)
+        r->expectBool("401 is final", p->shouldRetry(1, 401, Networking::HttpMethod.GET, TRUE), FALSE)
+        r->expectBool("302 is final (redirects are the client's job)", p->shouldRetry(1, 302, Networking::HttpMethod.GET, TRUE), FALSE)
     }
 
     METHOD testAttemptBudget(MUTABLE REFERENCE evTest::TestRunner r) {
         Networking::RetryPolicy three := CREATE(3, 100, 1000, 0)
-        r->expectBool("attempt 1 of 3 retries", three->shouldRetry(1, 503), TRUE)
-        r->expectBool("attempt 2 of 3 retries", three->shouldRetry(2, 503), TRUE)
-        r->expectBool("attempt 3 of 3 is the last", three->shouldRetry(3, 503), FALSE)
+        r->expectBool("attempt 1 of 3 retries", three->shouldRetry(1, 503, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("attempt 2 of 3 retries", three->shouldRetry(2, 503, Networking::HttpMethod.GET, TRUE), TRUE)
+        r->expectBool("attempt 3 of 3 is the last", three->shouldRetry(3, 503, Networking::HttpMethod.GET, TRUE), FALSE)
 
         Networking::RetryPolicy one := CREATE(1, 100, 1000, 0)
-        r->expectBool("a one-attempt policy never retries", one->shouldRetry(1, 503), FALSE)
+        r->expectBool("a one-attempt policy never retries", one->shouldRetry(1, 503, Networking::HttpMethod.GET, TRUE), FALSE)
     }
 
     METHOD testBackoffDoublesAndCaps(MUTABLE REFERENCE evTest::TestRunner r) {
@@ -92,5 +95,48 @@ CLASS RetryPolicyTest {
         r->expectInt("a date with a bad month reads as absent", p->delayMillis(1, 500, "Fri, 01 Foo 2027 00:00:05 GMT", now), 100)
         r->expectInt("a date with a bad day reads as absent", p->delayMillis(1, 500, "Fri, xx Jan 2027 00:00:05 GMT", now), 100)
         r->expectInt("delta-seconds still works with a now", p->delayMillis(1, 500, "3", now), 3000)
+    }
+
+    METHOD testIdempotentMethodsRetryAsBefore(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy p := CREATE(3, 100, 1000, 0)
+        r->expectBool("PUT 503 retries", p->shouldRetry(1, 503, Networking::HttpMethod.PUT, TRUE), TRUE)
+        r->expectBool("DELETE after a send failure retries", p->shouldRetry(1, 0, Networking::HttpMethod.DELETE, TRUE), TRUE)
+        r->expectBool("HEAD 502 retries", p->shouldRetry(1, 502, Networking::HttpMethod.HEAD, TRUE), TRUE)
+        r->expectBool("OPTIONS 429 retries", p->shouldRetry(1, 429, Networking::HttpMethod.OPTIONS, TRUE), TRUE)
+        r->expectBool("GET before any send retries", p->shouldRetry(1, 0, Networking::HttpMethod.GET, FALSE), TRUE)
+    }
+
+    // A POST or PATCH the server may have received is never sent twice; one
+    // that never left (the connect or the handshake failed) may be.
+    METHOD testPostAndPatchRetryOnlyWhenNothingWasSent(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy p := CREATE(3, 100, 1000, 0)
+        r->expectBool("POST 503 is final", p->shouldRetry(1, 503, Networking::HttpMethod.POST, TRUE), FALSE)
+        r->expectBool("POST 429 is final", p->shouldRetry(1, 429, Networking::HttpMethod.POST, TRUE), FALSE)
+        r->expectBool("POST after a send or receive failure is final", p->shouldRetry(1, 0, Networking::HttpMethod.POST, TRUE), FALSE)
+        r->expectBool("POST whose connect failed retries", p->shouldRetry(1, 0, Networking::HttpMethod.POST, FALSE), TRUE)
+        r->expectBool("PATCH 500 is final", p->shouldRetry(1, 500, Networking::HttpMethod.PATCH, TRUE), FALSE)
+        r->expectBool("PATCH whose connect failed retries", p->shouldRetry(1, 0, Networking::HttpMethod.PATCH, FALSE), TRUE)
+        r->expectBool("and still within the budget", p->shouldRetry(3, 0, Networking::HttpMethod.POST, FALSE), FALSE)
+    }
+
+    // A date that names a day its month lacks, the wrong weekday, or a zone
+    // other than GMT is not an HTTP-date, so the computed wait stands. Each
+    // "now" sits five seconds before the date as read, so a date that slips
+    // through shows as a 5000 ms wait: a day past its month's end used to
+    // roll into the next month (31 Feb 2027 read as 3 Mar 2027).
+    METHOD testAnImpossibleHttpDateIsIgnored(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy p := CREATE(3, 100, 100000000, 0)
+        r->expectInt("February 31 is ignored", p->delayMillis(1, 500, "Wed, 31 Feb 2027 00:00:05 GMT", 1804032000), 100)
+        r->expectInt("April 31 is ignored", p->delayMillis(1, 500, "Sat, 31 Apr 2027 00:00:05 GMT", 1809129600), 100)
+        r->expectInt("February 29 of a common year is ignored", p->delayMillis(1, 500, "Mon, 29 Feb 2027 00:00:05 GMT", 1803859200), 100)
+        // 2027-01-01 was a Friday.
+        int64 newYear = 1798761600
+        r->expectInt("the wrong weekday is ignored", p->delayMillis(1, 500, "Mon, 01 Jan 2027 00:00:05 GMT", newYear), 100)
+        r->expectInt("RFC 850 with the wrong weekday is ignored", p->delayMillis(1, 500, "Monday, 01-Jan-27 00:00:05 GMT", newYear), 100)
+        r->expectInt("asctime with the wrong weekday is ignored", p->delayMillis(1, 500, "Mon Jan  1 00:00:05 2027", newYear), 100)
+        r->expectInt("a zone other than GMT is ignored", p->delayMillis(1, 500, "Fri, 01 Jan 2027 00:00:05 PST", newYear), 100)
+        r->expectInt("RFC 850 in another zone is ignored", p->delayMillis(1, 500, "Friday, 01-Jan-27 00:00:05 UTC", newYear), 100)
+        // 2028 is a leap year: Tue 29 Feb 2028 is a day after 28 Feb 2028.
+        r->expectInt("February 29 of a leap year is read", p->delayMillis(1, 500, "Tue, 29 Feb 2028 00:00:00 GMT", 1835308800), 86400000)
     }
 }

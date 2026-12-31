@@ -1,0 +1,16 @@
+{
+  "name": "m0509",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "external-dependencies": [
+    {
+      "package": "zlib",
+      "link": "system",
+      "headers": [
+        "zlib.h"
+      ]
+    }
+  ]
+}

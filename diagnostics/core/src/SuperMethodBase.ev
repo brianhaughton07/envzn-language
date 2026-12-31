@@ -1,0 +1,14 @@
+// diagnostics / core / src/SuperMethodBase.ev — ported from smokes_archived/superMethodSmoke/Base.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS SuperMethodBase {
+    PRIVATE int32 origin
+    INIT(int32 o) { .origin = o }
+    METHOD label() RETURNS String { RETURN ("base") }
+    METHOD scale(int32 n) RETURNS int32 { RETURN (.origin + n) }
+}

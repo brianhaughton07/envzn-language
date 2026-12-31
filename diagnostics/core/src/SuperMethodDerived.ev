@@ -1,0 +1,22 @@
+// diagnostics / core / src/SuperMethodDerived.ev — ported from smokes_archived/superMethodSmoke/Derived.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS SuperMethodDerived EXTENDS SuperMethodBase {
+    INIT(int32 o) { SUPER(o) }
+
+    // Overrides the concrete parent method — a direct call gets "derived".
+    OVERRIDE METHOD label() RETURNS String { RETURN ("derived") }
+
+    // SUPER->label() reaches the PARENT's version despite the override — the
+    // one thing SUPER exists for (a qualified static call bypassing the vtable).
+    METHOD parentLabel() RETURNS String { RETURN (SUPER->label()) }
+
+    // SUPER->method(args): the parent method runs with the arg and reads the
+    // parent-owned field (.origin, set via SUPER(o) in INIT).
+    METHOD scaledViaSuper(int32 n) RETURNS int32 { RETURN (SUPER->scale(n) + 1) }
+}

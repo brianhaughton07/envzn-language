@@ -1,4 +1,4 @@
-// diagnostics / src/Counter.ev — a monitor the guards can write to as they fall.
+// Counter.ev — a monitor the guards can write to as they fall.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -12,25 +12,42 @@
 
 MODULE diagnostics
 
+/// A monitor that records, in order, the ids of the guards that note into it.
 SHARED CLASS Counter IMPLEMENTS Shareable {
+    // The noted ids as decimal digits, oldest first.
     PRIVATE int32 log
 
+    /// Creates a counter with an empty log (zero).
+    ///
+    /// Fails:   never.
     INIT() {
         .log = 0
     }
 
-    // Positional encoding: each note shifts the log up a decimal place and
-    // adds its id, so the value records BOTH how many ran and in what order.
+    /// Appends id to the log as a new last decimal digit.
+    ///
+    /// Positional encoding: each note shifts the log up a decimal place and
+    /// adds its id, so the value records BOTH how many ran and in what order.
+    ///
+    /// Expects: id is in 0 ... 9.
+    /// Cost:    O(1).
+    /// Fails:   PANIC MathError when the log overflows int32 (possible from
+    ///          the tenth note on).
     MODIFY METHOD note(int32 id) {
         .log = .log * 10 + id
     }
 
-    /// Shareable marker — Envzn forbids empty interfaces (E6001), so the
-    /// marker carries one descriptive method.
+    /// Returns "Counter". Shareable is a marker, and Envzn forbids empty
+    /// interfaces (E6001), so the marker carries one descriptive method.
+    ///
+    /// Fails:   never.
     METHOD shareableKind() RETURNS String {
         RETURN ("Counter")
     }
 
+    /// The log: every noted id as one decimal digit, oldest first.
+    ///
+    /// Fails:   never.
     METHOD value() RETURNS int32 {
         RETURN (.log)
     }

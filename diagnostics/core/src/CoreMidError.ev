@@ -1,0 +1,12 @@
+// diagnostics / core / src/CoreMidError.ev — a module error two levels below Error, under the kernel's MathError
+// (Error → MathError → CoreMidError): the middle of the RECOVER parent walk (LENS_LOWERING_DESIGN §13.1, Phase 3).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreMidError EXTENDS MathError {
+    INIT(REFERENCE String msg) { SUPER(msg) }
+}

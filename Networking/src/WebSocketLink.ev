@@ -1,29 +1,39 @@
-// WebSocketLink.ev
+// WebSocketLink.ev — the client end of one upgraded WebSocket connection.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// The client end of one upgraded WebSocket connection (design §8): the
-// connection, a CLIENT-role frame reader and writer, and what the server has
-// said so far. WebSocketClient and SecureWebSocketClient each own one once
-// connected — the logic is written once here because the two cannot share a
-// parent below Client (gh #519), as Client.exchange is for the HTTP clients.
-//
-// Frames go out masked and come in unmasked. receive() answers a ping as it
-// passes and counts a pong; a close from the server is echoed and ends the
-// link. A protocol failure in what the server sent is answered with a close
-// carrying the reader's code (1002 / 1007 / 1009).
+/// The client end of one upgraded WebSocket connection: the connection, a
+/// CLIENT-role frame reader and writer, and what the server has said so far.
+/// WebSocketClient and SecureWebSocketClient each own one once connected —
+/// the logic is written once here because the two cannot share a parent below
+/// Client, as Client.exchange is for the HTTP clients.
+///
+/// Frames go out masked and come in unmasked. receive() answers a ping as it
+/// passes and counts a pong; a close from the server is echoed and ends the
+/// link. A protocol failure in what the server sent is answered with a close
+/// carrying the reader's code (1002 / 1007 / 1009).
 CLASS WebSocketLink {
+    // The upgraded connection; owned.
     PRIVATE Connection connection
+    // Decodes what the server sends.
     PRIVATE WebSocketFrameReader frames
+    // Encodes, and masks, what the client sends.
     PRIVATE WebSocketFrameWriter writer
+    // TRUE once the link has ended.
     PRIVATE boolean ended           // a close completed, or the connection failed
+    // The code of the server's last close frame.
     PRIVATE int32 closeCode         // the code of the server's last close frame; 0 before
+    // How many pongs the server has sent.
     PRIVATE int32 pongs
 
+    /// Creates a link over the opened connection c, which it owns.
+    ///
+    /// The reader accepts messages of up to 64 MiB.
+    ///
+    /// Fails:   never.
     INIT(Connection c) {
         .connection := c
         .frames := CREATE WebSocketFrameReader(WebSocketRole.CLIENT, 67108864)
@@ -33,13 +43,24 @@ CLASS WebSocketLink {
         .pongs = 0
     }
 
-    // Sends the upgrade request for path and reads the server's answer up to
-    // its blank line: a 101 that accepts the key is SUCCESS, anything else a
-    // FAILURE naming it ("refused 404"). Bytes after the head are already
-    // frames, and go to the reader.
+    /// Sends the upgrade request for path and reads the server's answer up to
+    /// its blank line.
+    ///
+    /// A 101 that accepts the key is SUCCESS. Bytes after the head are
+    /// already frames, and go to the reader.
+    ///
+    /// Fails:   STATUS FAILURE("request refused: <why>") when the path or
+    ///          origin cannot be written (WebSocketHandshake.checkClientRequest);
+    ///          STATUS FAILURE("send failed: <why>"); STATUS FAILURE with the
+    ///          read error; STATUS FAILURE("the connection closed during the
+    ///          handshake"); STATUS FAILURE("the handshake response is too
+    ///          large") past 16 KB with no blank line; as
+    ///          WebSocketHandshake.checkResponse ("refused 404", …).
     MODIFY METHOD upgrade(REFERENCE String hostHeader, REFERENCE String path, REFERENCE String origin) RETURNS STATUS {
         String key := WebSocketHandshake.newClientKey()
-        ByteBuffer request := WebSocketHandshake.clientRequest(hostHeader, path, key, origin)
+        ByteBuffer request := CREATE()
+        IF WebSocketHandshake.clientRequest(hostHeader, path, key, origin) THEN { request := $RETURNED }
+        ELSE { RETURN (FAILURE(("request refused: $1")->format($ERR_MESSAGE))) }
         IF .connection->send(request->data()) THEN { }
         ELSE { RETURN (FAILURE(("send failed: $1")->format($ERR_MESSAGE))) }
         DynamicByteBuffer received := CREATE()
@@ -66,24 +87,37 @@ CLASS WebSocketLink {
         RETURN (SUCCESS)
     }
 
-    // One text frame, masked; FAILURE once the link has ended.
+    /// Sends one text frame, masked.
+    ///
+    /// Fails:   as sendFrame.
     MODIFY METHOD sendText(REFERENCE String s) RETURNS STATUS {
         RETURN (sendFrame(.writer->encodeText(s)))
     }
 
-    // One binary frame, masked; FAILURE once the link has ended.
+    /// Sends one binary frame, masked.
+    ///
+    /// Fails:   as sendFrame.
     MODIFY METHOD sendBinary(REFERENCE ByteBuffer b) RETURNS STATUS {
         RETURN (sendFrame(.writer->encodeBinary(b)))
     }
 
-    // A ping; the payload is clipped to 125 bytes.
+    /// Sends a ping; the payload is clipped to 125 bytes.
+    ///
+    /// Fails:   as sendFrame.
     MODIFY METHOD ping(REFERENCE ByteBuffer payload) RETURNS STATUS {
         RETURN (sendFrame(.writer->encodePing(payload)))
     }
 
-    // The next data message, waiting at most timeoutMillis. A ping is
-    // answered and a pong counted on the way; a close from the server is
-    // echoed and is a FAILURE naming its code ("closed 1001").
+    /// The next data message, waiting at most timeoutMillis.
+    ///
+    /// A ping is answered and a pong counted on the way.
+    ///
+    /// Fails:   STATUS FAILURE("closed <code>") when the server closes (the
+    ///          close is echoed); STATUS FAILURE("protocol error <code> (…)")
+    ///          when the server broke the protocol; STATUS FAILURE("the
+    ///          connection is closed") once the link has ended; STATUS
+    ///          FAILURE("receive timed out") when timeoutMillis passes; as
+    ///          readSome otherwise.
     MODIFY METHOD receive(int32 timeoutMillis) RETURNS (WebSocketMessage m | STATUS s) {
         MeasuringTimer clock := CREATE()
         clock->silence()
@@ -120,14 +154,26 @@ CLASS WebSocketLink {
                 RETURN (s)
             }
         }
-        // A bare REPEAT leaves only by RETURN; E1119 does not see that it
-        // never falls out (gh #542). Delete this line when that is fixed.
+        // A bare REPEAT leaves only by RETURN, but E1119 does not see that it
+        // never falls out, so this line marks the end as unreachable.
         UNREACHABLE! => "the loop above only ends by RETURN"
     }
 
-    // Sends a close frame and waits up to 1 s for the server's; data that
-    // arrives first is dropped. lastCloseCode() is then the code it sent back.
+    /// Sends a close frame and waits up to 1 s for the server's.
+    ///
+    /// Data that arrives first is dropped. lastCloseCode() is then the code it sent
+    /// back. The reason is cut to 123 bytes on a character boundary. The link
+    /// has ended afterwards, whatever the outcome — except a refused code,
+    /// which sends nothing and leaves it open.
+    ///
+    /// Fails:   STATUS FAILURE("close code <code> may not be sent") for a code
+    ///          a close frame may not carry (RFC 6455 §7.4,
+    ///          WebSocketCloseCode); STATUS FAILURE("the connection is closed")
+    ///          when it has already ended; the send's FAILURE; STATUS
+    ///          FAILURE("the server sent no close frame back within 1 s").
     MODIFY METHOD close(int32 code, REFERENCE String reason) RETURNS STATUS {
+        STATUS allowed = WebSocketCloseCode.checkSendable(code)
+        IF allowed IS FAILURE THEN { RETURN (allowed) }
         IF .ended THEN { RETURN (FAILURE("the connection is closed")) }
         STATUS sent = sendFrame(.writer->encodeClose(code, reason))
         IF sent IS FAILURE THEN {
@@ -153,26 +199,38 @@ CLASS WebSocketLink {
         RETURN (FAILURE("the server sent no close frame back within 1 s"))
     }
 
-    // The code of the last close frame the server sent; 0 before any.
+    /// The code of the last close frame the server sent.
+    ///
+    /// Returns: 0 before any close frame.
+    /// Fails:   never.
     METHOD lastCloseCode() RETURNS int32 {
         RETURN (.closeCode)
     }
 
-    // Every pong the server has sent.
+    /// How many pongs the server has sent.
+    ///
+    /// Fails:   never.
     METHOD pongsSeen() RETURNS int32 {
         RETURN (.pongs)
     }
 
     // ---- helpers --------------------------------------------------------
 
-    // Writes one encoded frame; FAILURE("the connection is closed") once ended.
+    /// Writes one encoded frame.
+    ///
+    /// Fails:   STATUS FAILURE("the connection is closed") once ended; as
+    ///          Connection.send otherwise.
     PRIVATE MODIFY METHOD sendFrame(REFERENCE ByteBuffer wire) RETURNS STATUS {
         IF .ended THEN { RETURN (FAILURE("the connection is closed")) }
         RETURN (.connection->send(wire->data()))
     }
 
-    // Waits up to leftNanos for bytes and feeds what arrives to the reader.
-    // SUCCESS also when nothing came; FAILURE when the connection ended.
+    /// Waits up to leftNanos (at least 1 ms) for bytes and feeds what arrives
+    /// to the reader.
+    ///
+    /// Returns: SUCCESS also when nothing came.
+    /// Fails:   STATUS FAILURE("the connection closed") at end of stream, which
+    ///          ends the link; the read's FAILURE otherwise.
     PRIVATE MODIFY METHOD readSome(int64 leftNanos) RETURNS STATUS {
         int32 waitMillis = 1
         IF (leftNanos / 1000000) AS int32 THEN { waitMillis = $RETURNED }
@@ -190,7 +248,11 @@ CLASS WebSocketLink {
         ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
     }
 
-    // A ping is answered with its payload; a pong is counted.
+    /// Answers a control event: a ping with its payload; a pong is counted.
+    ///
+    /// A failed answer is ignored.
+    ///
+    /// Fails:   never.
     PRIVATE MODIFY METHOD answerControl(REFERENCE WebSocketEvent e) {
         IF e->kind() == WebSocketEventKind.PING THEN {
             $? := sendFrame(.writer->encodePong(e->payload()))
@@ -200,8 +262,10 @@ CLASS WebSocketLink {
         }
     }
 
-    // The server closed: echo its code (RFC 6455 §5.5.1) and end. The text
-    // receive() fails with.
+    /// The server closed: echo its code (RFC 6455 §5.5.1) and end.
+    ///
+    /// Returns: the text receive() fails with, "closed <code>".
+    /// Fails:   never; a failed echo is ignored.
     PRIVATE MODIFY METHOD answerClose(int32 code) RETURNS String {
         .closeCode = code
         $? := sendFrame(.writer->encodeClose(code, ""))
@@ -209,7 +273,10 @@ CLASS WebSocketLink {
         RETURN (("closed $1")->format(code))
     }
 
-    // The server broke the protocol: close with the reader's code and end.
+    /// The server broke the protocol: close with the reader's code and end.
+    ///
+    /// Returns: the text receive() fails with, "protocol error <code> (<why>)".
+    /// Fails:   never; a failed close is ignored.
     PRIVATE MODIFY METHOD refuseServer() RETURNS String {
         int32 code = .frames->failureCode()
         String why := .frames->failureReason()
@@ -218,7 +285,11 @@ CLASS WebSocketLink {
         RETURN (("protocol error $1 ($2)")->format(code, why))
     }
 
-    // Ends the link once: shuts the connection down (TLS close_notify).
+    /// Ends the link once: shuts the connection down (TLS close_notify).
+    ///
+    /// A second call does nothing.
+    ///
+    /// Fails:   never.
     PRIVATE MODIFY METHOD finish() {
         IF .ended THEN { RETURN }
         .ended = TRUE

@@ -414,7 +414,12 @@ class ExprLiteralMixin(_MixinBase):
         # lambda type machinery; the analyzer's §D inference checked the signature.
         params = ", ".join(f"auto&& {p}" for p in e.params)
         if e.is_block:
-            body = "\n".join(self.emit_stmt(s, 0) for s in e.body_stmts)
+            # A RETURN in the lambda's body is the lambda's own, even inside a task.
+            enclosing_exit, self._task_exit = self._task_exit, None
+            try:
+                body = "\n".join(self.emit_stmt(s, 0) for s in e.body_stmts)
+            finally:
+                self._task_exit = enclosing_exit
             return f"[&]({params}) {{\n{body}\n}}"
         return f"[&]({params}) {{ return ({self.emit_expr(e.body_expr)}); }}"
 

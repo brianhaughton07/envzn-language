@@ -1,4 +1,4 @@
-// structs.ev
+// structs.ev — epm's plain data carriers: dependency, lock, resolution, version, external, package and error records.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,26 +6,36 @@
 
 MODULE epm
 
-// A dependency entry as read from dependencies.json.
-// Exactly one of `path` (local) or `gitUrl` (remote) is non-empty.
+/// A dependency entry as read from a module manifest's `dependencies` array.
+/// Exactly one of `path` (local) or `gitUrl` (remote) is expected to be
+/// non-empty; Manifest.read does not check this.
 STRUCT PackageRef {
+    // The dependency's name.
     String name
+    // The version range it requires.
     String version
+    // A local dependency's folder.
     String path
+    // A remote dependency's git URL.
     String gitUrl
 }
 
-// One resolved package in epm.lock (JSON). `source` discriminates the origin:
-//   "path" → local dependency: `path` set, `gitUrl`/`sha` empty (no SHA, §6)
-//   "git"  → remote dependency: `gitUrl` + `sha` set, `path` empty
-// The lockfile JSON reserves room for per-package edges + integrity hashes; those
-// are not carried on this struct yet (see LockFile.ev / PHASE3_SKETCH.md).
+/// One resolved package in epm.lock (JSON). `source` discriminates the origin:
+///   "path" → local dependency: `path` set, `gitUrl`/`sha` empty (no SHA)
+///   "git"  → remote dependency: `gitUrl` + `sha` set, `path` empty
+/// Per-package edges and integrity hashes are not carried on this struct yet.
 STRUCT LockEntry {
+    // The package's name.
     String name
+    // The version installed.
     String version
+    // Where it came from: "path" or "git".
     String source
+    // A path dependency's folder.
     String path
+    // A git dependency's URL.
     String gitUrl
+    // A git dependency's pinned commit SHA.
     String sha
     // The build flags this dependency DECLARES, recorded as a fact — nothing
     // gates on them. Stored literally rather than hashed: the lockfile is
@@ -34,137 +44,194 @@ STRUCT LockEntry {
     //
     // The field keeps its name for lockfile-format stability (five committed
     // `epm.lock` files carry it). It meant "approved" until 2026-09-12, when the
-    // #34 Layer B gate was removed; the replacement is a dedicated `epm allow`
-    // verb, and this is where it will write.
+    // approval gate was removed; its replacement is to be a dedicated
+    // `epm allow` verb, and this is where it will write.
     String[] approvedFlags
 }
 
-// Output of the Resolver — where a dependency was found (or not).
-// `source` values: "path" (manifest local path), "local" (./<name>/),
-// "lib" (./lib/<name>/), "bin" (./bin/<name>/), "cache" (<cacheDir>/<name>@<version>/),
-// "not_found" (none of the above — caller should fetch remote or error).
+/// Output of the Resolver — where a dependency was found (or not).
+/// `source` values: "path" (manifest local path), "local" (./<name>/),
+/// "lib" (./lib/<name>/), "bin" (./bin/<name>/), "cache" (<cacheDir>/<name>@<version>/),
+/// "envzn_root" and "envzn_root_lib" (under ENVZN_ROOT),
+/// "not_found" (none of the above — caller should fetch remote or error).
 STRUCT ResolvedDep {
+    // The dependency's name.
     String name
+    // The version that was found.
     String version
+    // The resolved module folder.
     String path       // filesystem path to the resolved module folder; "" if not found
+    // Where it was found.
     String source
+    // Whether it was found.
     boolean found
 }
 
-// A parsed GitHub URL split into its user + repo components. Returned by
-// Fetcher.splitGitHubUrl as a single value (Envzn's comma multi-return of
-// class types is not yet supported in emit — see compiler-bugs #3).
+/// A parsed GitHub URL split into its user + repo components. Returned by
+/// Fetcher.splitGitHubUrl as a single value, because a comma multi-return of
+/// class types is not yet supported in emit.
 STRUCT GitHubRepo {
+    // The GitHub user or organization.
     String user
+    // The repository name.
     String repo
 }
 
-// One tag entry returned by the GitHub tags API, used by Fetcher.
+/// One tag entry returned by the GitHub tags API, used by Fetcher.
 STRUCT Tag {
+    // The tag's name.
     String name       // tag name (e.g. "v1.2.0")
+    // The commit the tag points to.
     String commitSha  // commit SHA the tag points to
 }
 
-// ── Semver (Phase 1) ──────────────────────────────────────────────────────────
+// ── Semver ────────────────────────────────────────────────────────────────────
 // Pure-data carriers for the Semver component. All behaviour lives in Semver.ev;
 // these never declare methods (the structs.ev convention).
 
-// A parsed Semantic Version — MAJOR.MINOR.PATCH plus an optional prerelease.
-// Build metadata (`+build`) is ignored for precedence, so it is not retained.
+/// A parsed Semantic Version — MAJOR.MINOR.PATCH plus an optional prerelease.
+/// Build metadata (`+build`) is ignored for precedence, so it is not retained.
 STRUCT SemVersion {
+    // The major version.
     int32 major
+    // The minor version.
     int32 minor
+    // The patch version.
     int32 patch
+    // The prerelease identifiers.
     String prerelease   // "" when none (e.g. "rc.1" for 1.0.0-rc.1)
 }
 
-// A version range normalised to an optional lower + optional upper bound, each
-// inclusive or exclusive. `matchAll` covers `*` / `latest`. `allowPrerelease` is
-// TRUE only when the range explicitly names a prerelease — the sole case in which
-// a prerelease version may satisfy it (§4). Evaluated by Semver.contains.
+/// A version range normalised to an optional lower + optional upper bound, each
+/// inclusive or exclusive. `matchAll` covers `*` / `latest`. `allowPrerelease` is
+/// TRUE only when the range explicitly names a prerelease — the sole case in which
+/// a prerelease version may satisfy it. Evaluated by Semver.contains.
 STRUCT VersionRange {
+    // Whether the range accepts any version.
     boolean matchAll
+    // Whether there is a lower bound.
     boolean hasLower
+    // The lower bound's major version.
     int32 loMajor
+    // The lower bound's minor version.
     int32 loMinor
+    // The lower bound's patch version.
     int32 loPatch
+    // The lower bound's prerelease.
     String loPre
+    // Whether the lower bound is inclusive.
     boolean loInclusive
+    // Whether there is an upper bound.
     boolean hasUpper
+    // The upper bound's major version.
     int32 hiMajor
+    // The upper bound's minor version.
     int32 hiMinor
+    // The upper bound's patch version.
     int32 hiPatch
+    // The upper bound's prerelease.
     String hiPre
+    // Whether the upper bound is inclusive.
     boolean hiInclusive
+    // Whether a prerelease version may satisfy the range.
     boolean allowPrerelease
 }
 
-// Intermediate parse of a (possibly partial) version inside a range token, e.g.
-// `1`, `1.2`, `1.2.3`, `1.2.3-rc1`. `depth` = how many of major/minor/patch were
-// given (1..3); missing trailing components default to 0. `ok` is FALSE on
-// malformed input (the parse-failure signal parsePartial returns in-band).
+/// Intermediate parse of a (possibly partial) version inside a range token, e.g.
+/// `1`, `1.2`, `1.2.3`, `1.2.3-rc1`. `depth` = how many of major/minor/patch were
+/// given (1..3); missing trailing components default to 0. `ok` is FALSE on
+/// malformed input (the parse-failure signal parsePartial returns in-band).
 STRUCT PartialSpec {
+    // Whether the parse succeeded.
     boolean ok
+    // The major version.
     int32 major
+    // The minor version, 0 when not given.
     int32 minor
+    // The patch version, 0 when not given.
     int32 patch
+    // How many of major, minor and patch were given.
     int64 depth
+    // The prerelease identifiers.
     String prerelease
 }
 
-// One external C/C++ dependency as DECLARED by a module, after any
-// platform block has been merged over the base fields.
-//
-// `name` is the manifest's `package` key. It is spelled `name` here because
-// every other struct in this file calls its identity `name`, and because the
-// field feeds an environment-variable name at resolution time.
-//
-// `includeRel` and `libdirRel` are stored exactly as written — relative to the
-// resolved prefix, or to the module root when `form` is "source", or absolute
-// when a manifest insists. Whether one is absolute is asked at the point of
-// use rather than carried as a flag.
+/// One external native-library dependency as DECLARED by a module, after any
+/// platform block has been merged over the base fields.
+///
+/// `name` is the manifest's `package` key. It is spelled `name` here because
+/// every other struct in this file calls its identity `name`, and because the
+/// field feeds an environment-variable name at resolution time.
+///
+/// `includeRel` and `libdirRel` are stored exactly as written — relative to the
+/// resolved prefix, or to the module root when `form` is "source", or absolute
+/// when a manifest insists. Whether one is absolute is asked at the point of
+/// use rather than carried as a flag.
 STRUCT ExternalDep {
+    // The manifest's package key.
     String name
+    // The version constraint.
     String version            // a constraint, or empty
+    // How the library links.
     String link               // "library" | "framework" | "system"
+    // The library's form.
     String form               // "shared" | "static" | "source"; empty unless link is library
+    // The framework name.
     String framework          // the -framework argument
+    // The include directory, as written.
     String includeRel
+    // The library directory, as written.
     String libdirRel
+    // The header macro that states the version.
     String versionMacro       // for form "source": the header macro that states the version
+    // The libraries to link.
     String[] libraries
+    // The headers that witness the package.
     String[] headers
+    // The preprocessor defines to pass.
     String[] defines
 }
 
-// What the ladder found for one package on THIS machine, this build.
-//
-// Nothing persists it. The design has no lock file, so a Resolution lives for
-// the length of a build and is reported rather than recorded.
+/// What the ladder found for one package on THIS machine, this build.
+///
+/// Nothing persists it. External libraries have no lock file, so a Resolution
+/// lives for the length of a build and is reported rather than recorded.
 STRUCT Resolution {
+    // The package's name.
     String name
+    // The prefix the package was found under.
     String prefix
+    // The version found.
     String version            // empty when no rung could supply one
+    // The rung of the ladder that found it.
     String rung               // "env" | "epmrc" | "installer" | "pkg-config" | "candidates" | "in-tree"
+    // Whether it was found.
     boolean found
 }
 
-// One entry of `epm/build-config.json`'s `nativeDeps` registry — how to FIND a
-// package on this machine, as distinct from what a module needs from it.
-//
-// Deliberately smaller than the registry's own shape. The registry also carries
-// `verify` globs, but a declaration already names its headers and libraries, so
-// verification is derived from the declaration rather than duplicated here. The
-// fields that survive are the ones no module could know: which variable
-// overrides the prefix, what pkg-config and the platform installer call the
-// package, where to probe, and what to tell someone who has not installed it.
+/// One entry of `epm/build-config.json`'s `nativeDeps` registry — how to FIND a
+/// package on this machine, as distinct from what a module needs from it.
+///
+/// Deliberately smaller than the registry's own shape. The registry also carries
+/// `verify` globs, but a declaration already names its headers and libraries, so
+/// verification is derived from the declaration rather than duplicated here. The
+/// fields that survive are the ones no module could know: which variable
+/// overrides the prefix, what pkg-config and the platform installer call the
+/// package, where to probe, and what to tell someone who has not installed it.
 STRUCT NativeDep {
+    // The package's name.
     String name
+    // The variable that overrides the prefix.
     String varName            // e.g. OPENSSL_PREFIX
+    // The package's pkg-config name.
     String pkgConfig          // e.g. libpcre2-8
+    // The package's Homebrew formula.
     String brew               // e.g. openssl@3
+    // The prefixes to probe.
     String[] candidates
+    // The Homebrew install command.
     String installBrew        // a whole command, e.g. "brew install pcre2"
+    // The apt install command.
     String installApt
 }
 
@@ -172,32 +239,58 @@ STRUCT NativeDep {
 /// nativeDeps entry a declared library belongs to ("" otherwise), which the
 /// receipt turns into what to install.
 STRUCT RuntimeLibrary {
+    // The install name the image records.
     String installName
+    // How the library was classified.
     RuntimeKind kind
+    // The nativeDeps entry a declared library belongs to.
     String package
 }
 
-/// One file a package produced, as its receipt records it (design §4).
+/// One file a package produced, as its receipt records it.
 STRUCT ReceiptArtifact {
-    String kind       // "tarball" now; "oci" in P5
+    // What kind of file it is.
+    String kind       // "tarball" today
+    // The file's name.
     String file
+    // The file's SHA-256.
     String sha256
+    // The file's size in bytes.
     int64 size
 }
 
 /// One declared runtime library, as a receipt records it: the nativeDeps entry,
 /// the install name the image carries, and the Homebrew formula that provides it.
 STRUCT ReceiptLibrary {
+    // The nativeDeps entry.
     String package
+    // The install name the image records.
     String installName
+    // The Homebrew formula that provides it.
     String brew
 }
 
 /// One declared runtime library, as the SBOM names it: the nativeDeps entry, its
 /// Homebrew formula, and the version found ("" when none was).
 STRUCT SbomLibrary {
+    // The nativeDeps entry.
     String package
+    // The Homebrew formula.
     String brew
+    // The version found.
     String version
 }
 
+
+/// One error that happened: which entry, where, and the facts of this occurrence.
+/// Built only through `ErrorReport.newError`, so a code is named in one place.
+STRUCT EpmError {
+    // A catalog key.
+    String code
+    // "in dep/dep.json, \"dependencies\"" or "at the command line: epm add foo".
+    String location
+    // The specifics; "" when the headline says it all.
+    String detail
+    // The closest match found (§6), or "".
+    String suggestion
+}

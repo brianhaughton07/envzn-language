@@ -1,0 +1,57 @@
+// HandWrittenDocument.ev — a Serializable whose serialize writes a chosen, possibly broken, document
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// The JsonWriter tests drive Codec's serialize entries with it, so each shape of a
+// document that is not JSON reaches the writer through the façade, as a user's own
+// serialize would send it.
+CLASS HandWrittenDocument IMPLEMENTS Serializable, Cloneable {
+
+    // Which document serialize writes: OPEN_ARRAYS, ONE_FLOAT, NOTHING or TWO_NULLS.
+    INTERNAL int64 shape
+    // The float ONE_FLOAT writes.
+    INTERNAL float64 value
+
+    CONSTANT int64 OPEN_ARRAYS = 0
+    CONSTANT int64 ONE_FLOAT = 1
+    CONSTANT int64 NOTHING = 2
+    CONSTANT int64 TWO_NULLS = 3
+
+    /// A document with no event at all.
+    INIT() {
+        .shape = NOTHING
+        .value = 0.0
+    }
+
+    INIT(int64 shape, float64 value) {
+        .shape = shape
+        .value = value
+    }
+
+    AUTO METHOD clone() { }
+
+    /// Writes the chosen shape: `[1,[` (two containers left open), `[<value>]`, no event
+    /// at all, or `null` twice; the first event s refuses is the result.
+    METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS {
+        IF .shape == NOTHING THEN { RETURN (SUCCESS) }
+        IF .shape == TWO_NULLS THEN {
+            STATUS first = s->putNull()
+            IF first IS FAILURE THEN { RETURN (first) }
+            RETURN (s->putNull())
+        }
+        STATUS st = s->beginArray()
+        IF st IS FAILURE THEN { RETURN (st) }
+        IF .shape == ONE_FLOAT THEN {
+            st = s->putFloat64(.value)
+            IF st IS FAILURE THEN { RETURN (st) }
+            RETURN (s->endArray())
+        }
+        st = s->putInt64(1)
+        IF st IS FAILURE THEN { RETURN (st) }
+        RETURN (s->beginArray())
+    }
+}

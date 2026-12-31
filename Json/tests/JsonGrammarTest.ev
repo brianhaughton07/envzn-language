@@ -1,0 +1,330 @@
+// JsonGrammarTest.ev — the RFC 8259 grammar at the edges: numbers, string bytes, and the end of the document
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A number is `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?` and nothing else, on the
+// push side and through every pull read. A string holds no raw control byte, and a \u
+// surrogate comes as a high-low pair. Every Codec entry that reads a whole document refuses
+// content after it, as JsonReader.read does, and accepts trailing whitespace. The tokenizer
+// walks structure two ways, a state machine for pull and a recursive walker for push; every
+// malformed document gets the same error text from both.
+MODULE JsonTest
+
+CLASS JsonGrammarTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("grammar: malformed numbers refused")
+        checkBadNumbers(r)
+        r->beginSection("grammar: well-formed numbers read")
+        checkGoodNumbers(r)
+        r->beginSection("grammar: string bytes and surrogates")
+        checkStrings(r)
+        r->beginSection("grammar: nothing after the document")
+        checkTrailing(r)
+        r->beginSection("grammar: push and pull report the same error")
+        checkSameErrors(r)
+    }
+
+    // ── numbers ─────────────────────────────────────────────────────────────
+
+    METHOD checkBadNumbers(MUTABLE REFERENCE evTest::TestRunner r) {
+        String[] bad := CREATE(16)
+        bad[bad.length] := "1-2"
+        bad[bad.length] := "--5"
+        bad[bad.length] := "1e5-3"
+        bad[bad.length] := "1.5.5"
+        bad[bad.length] := "1e"
+        bad[bad.length] := "1."
+        bad[bad.length] := "007"
+        bad[bad.length] := "-"
+        bad[bad.length] := "+1"
+        bad[bad.length] := ".5"
+        bad[bad.length] := "1e+"
+        bad[bad.length] := "-01"
+        bad[bad.length] := "1+2"
+        FOR k = 0 UNTIL bad.length {
+            REFERENCE String t =@ bad[k]
+            String inArray := ("[$1]")->format(t)
+            r->expectStatusFailure(("push $1")->format(t), pushParse(t))
+            r->expectStatusFailure(("push in array $1")->format(inArray), pushParse(inArray))
+            r->expectStatusFailure(("readNumber $1")->format(inArray), pullOne(inArray, 0))
+            r->expectStatusFailure(("readFloat64 $1")->format(inArray), pullOne(inArray, 1))
+            r->expectStatusFailure(("readInt64 $1")->format(inArray), pullOne(inArray, 2))
+            r->expectStatusFailure(("readUint64 $1")->format(inArray), pullOne(inArray, 3))
+            r->expectStatusFailure(("skipValue $1")->format(inArray), pullOne(inArray, 4))
+        }
+        String where := errorOf("[1-2]")
+        r->expectBool("the error names the position", where->startsWith("Json parse error at line 1, col "), TRUE)
+        r->expectBool("the error says what is wrong", where->contains("number"), TRUE)
+        r->expectStatusFailure("readInt64 past int64", pullOne("[9223372036854775808]", 2))
+        r->expectStatusFailure("readInt64 below int64", pullOne("[-9223372036854775809]", 2))
+        r->expectStatusFailure("readUint64 of a negative", pullOne("[-1]", 3))
+    }
+
+    METHOD checkGoodNumbers(MUTABLE REFERENCE evTest::TestRunner r) {
+        expectNumber(r, "0", 0.0)
+        expectNumber(r, "-0", 0.0)
+        expectNumber(r, "1.5e-3", 0.0015)
+        expectNumber(r, "1E+2", 100.0)
+        expectNumber(r, "-12.25", -12.25)
+        expectNumber(r, "10", 10.0)
+        expectNumber(r, "0.5", 0.5)
+        expectNumber(r, "-0e0", 0.0)
+        expectNumber(r, "123456789012345678901234567890", 123456789012345678901234567890.0)
+        r->expectStatusSuccess("readInt64 0", pullOne("[0]", 2))
+        r->expectStatusSuccess("readInt64 -0", pullOne("[-0]", 2))
+        r->expectStatusSuccess("readInt64 int64 max", pullOne("[9223372036854775807]", 2))
+        r->expectStatusSuccess("readInt64 int64 min", pullOne("[-9223372036854775808]", 2))
+        r->expectStatusSuccess("readUint64 0", pullOne("[0]", 3))
+        r->expectStatusSuccess("skipValue 1.5e-3", pullOne("[1.5e-3]", 4))
+        Json::JsonReader rd := CREATE Json::JsonReader("[-12]")
+        $? = rd->beginArray()
+        boolean more = FALSE
+        IF rd->nextElement() THEN { more = $= }
+        IF rd->readInt64() THEN {
+            int64 got = $=
+            r->expectInt("readInt64 -12", got, -12)
+        }
+        ELSE { r->fail("readInt64 -12", $!) }
+    }
+
+    // The number `text` read by push (DataValue), by readNumber and by readFloat64 equals `want`.
+    PRIVATE METHOD expectNumber(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String text, float64 want) {
+        IF Json::Codec.parseValue(text) THEN {
+            DataValue doc := $=
+            IF doc->asNumber(doc->root()) THEN {
+                number n := $=
+                r->expectFloat(("push $1")->format(text), n INTO float64, want, 0.0)
+            }
+            ELSE { r->fail(("push $1")->format(text), "not a number") }
+        }
+        ELSE { r->fail(("push $1")->format(text), $!) }
+        Json::JsonReader rn := CREATE Json::JsonReader(text)
+        IF rn->readNumber() THEN {
+            number n2 := $=
+            r->expectFloat(("readNumber $1")->format(text), n2 INTO float64, want, 0.0)
+        }
+        ELSE { r->fail(("readNumber $1")->format(text), $!) }
+        Json::JsonReader rf := CREATE Json::JsonReader(text)
+        IF rf->readFloat64() THEN {
+            float64 f = $=
+            r->expectFloat(("readFloat64 $1")->format(text), f, want, 0.0)
+        }
+        ELSE { r->fail(("readFloat64 $1")->format(text), $!) }
+    }
+
+    // Read the one element of the array `text` with read `how` (0 readNumber, 1 readFloat64,
+    // 2 readInt64, 3 readUint64, 4 skipValue), then demand the close.
+    PRIVATE METHOD pullOne(REFERENCE String text, int32 how) RETURNS STATUS {
+        Json::JsonReader rd := CREATE Json::JsonReader(text)
+        $? = rd->beginArray()
+        boolean more = FALSE
+        IF rd->nextElement() THEN { more = $= } ELSE { RETURN (FAILURE($!)) }
+        IF NOT more THEN { RETURN (FAILURE("no element")) }
+        IF how == 0 THEN {
+            IF rd->readNumber() THEN { number ignored := $= } ELSE { RETURN (FAILURE($!)) }
+        }
+        ELSE IF how == 1 THEN {
+            IF rd->readFloat64() THEN { float64 ignored = $= } ELSE { RETURN (FAILURE($!)) }
+        }
+        ELSE IF how == 2 THEN {
+            IF rd->readInt64() THEN { int64 ignored = $= } ELSE { RETURN (FAILURE($!)) }
+        }
+        ELSE IF how == 3 THEN {
+            IF rd->readUint64() THEN { uint64 ignored = $= } ELSE { RETURN (FAILURE($!)) }
+        }
+        ELSE {
+            STATUS skipped = rd->skipValue()
+            IF skipped IS FAILURE THEN { RETURN (skipped) }
+        }
+        IF rd->nextElement() THEN { more = $= } ELSE { RETURN (FAILURE($!)) }
+        IF more THEN { RETURN (FAILURE("a second element")) }
+        RETURN (SUCCESS)
+    }
+
+    // ── strings ─────────────────────────────────────────────────────────────
+
+    METHOD checkStrings(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectStatusFailure("a raw tab in a string", pushParse("\"a\tb\""))
+        r->expectStatusFailure("a raw newline in a string", pushParse("\"a\nb\""))
+        r->expectStatusFailure("a raw tab in an escaped string", pushParse("\"\\n\tb\""))
+        r->expectStatusFailure("a raw tab in a key", pushParse("{\"a\tb\": 1}"))
+        r->expectStatusFailure("readString: a raw newline", pullString("[\"a\nb\"]"))
+        r->expectStatusFailure("a lone high surrogate", pushParse("\"\\ud800\""))
+        r->expectStatusFailure("a lone low surrogate", pushParse("\"\\udc00\""))
+        r->expectStatusFailure("a high surrogate before text", pushParse("\"\\ud800x\""))
+        r->expectStatusFailure("a high surrogate before a non-surrogate", pushParse("\"\\ud800\\u0041\""))
+        r->expectStatusFailure("two high surrogates", pushParse("\"\\ud800\\ud800\""))
+        r->expectStatusFailure("readString: a lone high surrogate", pullString("[\"\\ud800\"]"))
+        r->expectStatusFailure("readString: a lone low surrogate", pullString("[\"\\udc00\"]"))
+        String lone := errorOf("\"\\ud800\"")
+        r->expectBool("the surrogate error names the position", lone->startsWith("Json parse error at line 1, col "), TRUE)
+        IF Json::Codec.parseValue("\"\\ud83d\\ude00\"") THEN {
+            DataValue doc := $=
+            IF doc->asString(doc->root()) THEN {
+                String s := $=
+                r->expectInt("a surrogate pair is one scalar", s->length(), 1)
+                char32 only = s[0]
+                r->expectInt("a surrogate pair is U+1F600", only INTO int64, 0x1F600)
+            }
+            ELSE { r->fail("surrogate pair", "not a string") }
+        }
+        ELSE { r->fail("surrogate pair", $!) }
+        Json::JsonReader rd := CREATE Json::JsonReader("\"\\uD83D\\uDE00\"")
+        IF rd->readString() THEN {
+            String s2 := $=
+            r->expectString("readString: a surrogate pair, upper-case hex", s2, "😀")
+        }
+        ELSE { r->fail("readString: surrogate pair", $!) }
+        r->expectStatusSuccess("escaped tab and newline are fine", pushParse("\"a\\tb\\nc\""))
+    }
+
+    PRIVATE METHOD pullString(REFERENCE String text) RETURNS STATUS {
+        Json::JsonReader rd := CREATE Json::JsonReader(text)
+        $? = rd->beginArray()
+        boolean more = FALSE
+        IF rd->nextElement() THEN { more = $= } ELSE { RETURN (FAILURE($!)) }
+        IF rd->readString() THEN { String ignored := $= } ELSE { RETURN (FAILURE($!)) }
+        RETURN (SUCCESS)
+    }
+
+    // ── the end of the document ─────────────────────────────────────────────
+
+    METHOD checkTrailing(MUTABLE REFERENCE evTest::TestRunner r) {
+        String junk := "[1,2] x"
+        String spaced := "[1,2]   \n"
+        r->expectStatusFailure("parseValue: content after", pushParse(junk))
+        r->expectStatusSuccess("parseValue: whitespace after", pushParse(spaced))
+        r->expectStatusFailure("parse[T]: content after", viaParse(junk))
+        r->expectStatusSuccess("parse[T]: whitespace after", viaParse(spaced))
+        r->expectStatusFailure("parseStrict[T]: content after", viaParseStrict(junk))
+        r->expectStatusSuccess("parseStrict[T]: whitespace after", viaParseStrict(spaced))
+        JsonIntPair a := CREATE JsonIntPair()
+        r->expectStatusFailure("parseInto: content after", Json::Codec.parseInto(junk, a, ParseMode.LENIENT))
+        JsonIntPair b := CREATE JsonIntPair()
+        r->expectStatusSuccess("parseInto: whitespace after", Json::Codec.parseInto(spaced, b, ParseMode.STRICT))
+        r->expectInt("parseInto: second element", b.second, 2)
+        JsonIntPair c := CREATE JsonIntPair()
+        r->expectStatusFailure("parseBytesInto: content after", Json::Codec.parseBytesInto(bytesOf(junk), c, ParseMode.LENIENT))
+        JsonIntPair d := CREATE JsonIntPair()
+        r->expectStatusSuccess("parseBytesInto: whitespace after", Json::Codec.parseBytesInto(bytesOf(spaced), d, ParseMode.LENIENT))
+        r->expectStatusFailure("parseArrayBytes[T]: content after", viaArrayBytes(junk))
+        r->expectStatusSuccess("parseArrayBytes[T]: whitespace after", viaArrayBytes(spaced))
+    }
+
+    PRIVATE METHOD viaParse(REFERENCE String text) RETURNS STATUS {
+        IF Json::Codec.parse[JsonIntPair](text) THEN {
+            JsonIntPair p := $=
+            RETURN (SUCCESS)
+        }
+        ELSE { RETURN (FAILURE($!)) }
+    }
+
+    PRIVATE METHOD viaParseStrict(REFERENCE String text) RETURNS STATUS {
+        IF Json::Codec.parseStrict[JsonIntPair](text) THEN {
+            JsonIntPair p := $=
+            RETURN (SUCCESS)
+        }
+        ELSE { RETURN (FAILURE($!)) }
+    }
+
+    PRIVATE METHOD viaArrayBytes(REFERENCE String text) RETURNS STATUS {
+        IF Json::Codec.parseArrayBytes[JsonIntCell](bytesOf(text)) THEN {
+            Array[JsonIntCell] cells := $=
+            IF cells->size() != 2 THEN { RETURN (FAILURE("expected two cells")) }
+            RETURN (SUCCESS)
+        }
+        ELSE { RETURN (FAILURE($!)) }
+    }
+
+    PRIVATE METHOD bytesOf(REFERENCE String text) RETURNS binary[] {
+        ByteBuffer utf8 := text INTO ByteBuffer
+        binary[] out := CREATE(utf8->data())
+        RETURN (out)
+    }
+
+    // ── shared ──────────────────────────────────────────────────────────────
+
+    PRIVATE METHOD pushParse(REFERENCE String text) RETURNS STATUS {
+        IF Json::Codec.parseValue(text) THEN {
+            DataValue ignored := $=
+            RETURN (SUCCESS)
+        }
+        ELSE { RETURN (FAILURE($!)) }
+    }
+
+    // ── push and pull agree ───────────────────────────────────────────────
+
+    // Each input breaks one rule in one place. Push is Codec.parseValue (the walker, then
+    // expectEnd); pull is JsonTokenizer.next() until it fails or the input ends.
+    METHOD checkSameErrors(MUTABLE REFERENCE evTest::TestRunner r) {
+        String[] bad := CREATE(48)
+        bad[bad.length] := ""
+        bad[bad.length] := "   "
+        bad[bad.length] := "{"
+        bad[bad.length] := "["
+        bad[bad.length] := "{\"a\""
+        bad[bad.length] := "{\"a\":"
+        bad[bad.length] := "{\"a\":1"
+        bad[bad.length] := "{\"a\":1,"
+        bad[bad.length] := "[1"
+        bad[bad.length] := "[1,"
+        bad[bad.length] := "{,}"
+        bad[bad.length] := "[,]"
+        bad[bad.length] := "[1,]"
+        bad[bad.length] := "{\"a\":1,}"
+        bad[bad.length] := "[1,,2]"
+        bad[bad.length] := "{\"a\":1,,\"b\":2}"
+        bad[bad.length] := "[1 2]"
+        bad[bad.length] := "{\"a\":1 \"b\":2}"
+        bad[bad.length] := "{1:2}"
+        bad[bad.length] := "{\"a\" 1}"
+        bad[bad.length] := "[tru]"
+        bad[bad.length] := "[fals]"
+        bad[bad.length] := "[nul]"
+        bad[bad.length] := "[@]"
+        bad[bad.length] := "1 2"
+        bad[bad.length] := "[1]]"
+        bad[bad.length] := "{\"a\":\"x"
+        bad[bad.length] := "[\"a\\qb\"]"
+        bad[bad.length] := "[\"\\ud800\"]"
+        bad[bad.length] := "[01]"
+        bad[bad.length] := "[-]"
+        bad[bad.length] := "[1.]"
+        bad[bad.length] := "[\"a\tb\"]"
+        bad[bad.length] := "[[1,2],[3,]]"
+        bad[bad.length] := "{\"a\":{\"b\":[1,{\"c\":}]}}"
+        bad[bad.length] := "{\"a\":[1,2}"
+        FOR i = 0 UNTIL bad.length {
+            String push := errorOf(bad[i])
+            String pull := pullErrorOf(bad[i])
+            r->expectBool(("push refuses #$1")->format(i), push->length() > 0, TRUE)
+            r->expectString(("pull says what push says, #$1")->format(i), pull, push)
+        }
+    }
+
+    // The tokenizer's error for text, read token by token; "" when every token reads.
+    PRIVATE METHOD pullErrorOf(REFERENCE String text) RETURNS String {
+        Json::JsonTokenizer t := CREATE Json::JsonTokenizer(text)
+        REPEAT {
+            IF t->next() THEN {
+                Json::JsonToken k = $=
+                IF k == Json::JsonToken.END_OF_INPUT THEN { RETURN ("") }
+            }
+            ELSE { RETURN ($!) }
+        }
+        RETURN ("")
+    }
+
+    PRIVATE METHOD errorOf(REFERENCE String text) RETURNS String {
+        IF Json::Codec.parseValue(text) THEN {
+            DataValue ignored := $=
+            RETURN ("")
+        }
+        ELSE { RETURN ($!) }
+    }
+}

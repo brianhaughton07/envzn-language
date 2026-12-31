@@ -74,20 +74,33 @@ PY
   python3 -I -c 'import sys; h = open(sys.argv[1], "rb").read(10); print("gzip header: flags", h[3], "mtime", int.from_bytes(h[4:8], "little"))' "$scratch/a.tar.gz"
   echo "no .tar left beside it: $([ -e "$scratch/a.tar" ] && echo NO || echo yes)"
 
-  # Each refusal exits 1 (2 when called wrong), names the path, and leaves
+  # Each refusal exits 1 (2 when called wrong: the word count, an archive name not
+  # ending in .tar.gz, a folder that is not one, a bad SOURCE_DATE_EPOCH), names
+  # the path, and leaves
   # neither the .tar.gz nor the .tar behind: every header is checked first.
   echo "# refusals"
+  # A refusal is a CES report on stderr, whose location may name the
+  # resolved scratch path (/private/var/… for /var/…): both become SCRATCH.
+  real="$(cd "$scratch" && pwd -P)"
   refuse() {
-    "$epm" selftest tar "$@" | sed "s#$scratch#SCRATCH#g"
+    "$epm" selftest tar "$@" 2>&1 | sed -e "s#$real#SCRATCH#g" -e "s#$scratch#SCRATCH#g"
     local code=${PIPESTATUS[0]} left=0 f
     for f in "$scratch"/r.tar*; do [ -e "$f" ] && left=$((left + 1)); done
     echo "exit=$code left: $left"
   }
-  # The long name's message is cut at 127 bytes, inside its path (gh #241).
+  # The long name is reported whole: a CES report is not a STATUS message, so the
+  # 127-byte cut (gh #241) no longer reaches it.
   mkdir -p "$scratch/long-tree" "$scratch/fifo-tree" "$scratch/big-tree"
   : > "$scratch/long-tree/$(printf 'n%.0s' $(seq 101))"          # one name, no '/' to split at
   mkfifo "$scratch/fifo-tree/pipe"
   dd if=/dev/null of="$scratch/big-tree/huge" bs=1 seek=8589934592 2>/dev/null   # sparse, 8 GiB
+  # A symlink to a directory: one out of the tree, and one back up it (a cycle).
+  mkdir -p "$scratch/out-tree/sub" "$scratch/elsewhere" "$scratch/loop-tree/a"
+  printf 'secret\n' > "$scratch/elsewhere/secret.txt"
+  ln -s "$scratch/elsewhere" "$scratch/out-tree/sub/away"
+  ln -s .. "$scratch/loop-tree/a/up"
+  refuse "$scratch/out-tree" "$scratch/r.tar.gz"
+  refuse "$scratch/loop-tree" "$scratch/r.tar.gz"
   refuse "$scratch/long-tree" "$scratch/r.tar.gz"
   refuse "$scratch/fifo-tree" "$scratch/r.tar.gz"
   refuse "$scratch/big-tree" "$scratch/r.tar.gz"

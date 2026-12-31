@@ -1,0 +1,42 @@
+// diagnostics / core / src (ported from smokes_archived/constantSmoke) / Constants.ev — class with all five CONSTANT shapes:
+// integer, float64, float32 (verifies emit-time `f` suffix),
+// boolean, char, String, plus int-literal-on-float widening.
+//
+// CONSTANT plan Phases 1-4 land together for end-to-end verification:
+//   - Phase 1: lexer + AST shape
+//   - Phase 2: parser + 4 rejection paths (E1080-E1083)
+//   - Phase 3: FloatLit + type-compat (E1084)
+//   - Phase 4: static-constexpr emit + dot-access dispatch +
+//     bare-name access from inside the class.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Constants {
+    CONSTANT int32 ANSWER = 42
+    CONSTANT int32 NEGATIVE = -7
+    CONSTANT float64 PI = 3.14159
+    CONSTANT float32 SHORT_PI = 3.14
+    CONSTANT float64 ZERO = 0
+    CONSTANT String GREETING = "hello"
+    CONSTANT char SEP = ','
+    CONSTANT boolean ENABLED = TRUE
+
+    INIT() { }
+
+    // Internal access: bare-name read should resolve to Constants::ANSWER.
+    METHOD answer() RETURNS int32 {
+        RETURN (ANSWER)
+    }
+
+    METHOD doubled() RETURNS int32 {
+        RETURN (ANSWER + ANSWER)
+    }
+
+    METHOD short_circle_area(float32 r) RETURNS float32 {
+        RETURN (SHORT_PI * r * r)
+    }
+}

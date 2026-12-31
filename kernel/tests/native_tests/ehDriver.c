@@ -19,8 +19,7 @@
  * `ev_probe_cleanup_order` passes with the cleanups in the WRONG order unless
  * the sequence itself is pinned.
  *
- * Design: `docs/specifications-drafted/try-panic-recover-design.md` §5.2-§5.5a,
- * §5.8. Written before `EV_personality.c` exists.
+ * Written before `EV_personality.c` exists.
  */
 #include "../../native/EV_personality.h"
 #include "EV_memory.h"

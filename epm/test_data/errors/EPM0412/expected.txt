@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0412] build:output-missing: the build did not produce a file it promised
+  in lib1
+  'lib1/build/lib1.evir'
+
+  Example:    epm build  (the library it stages was never written)
+  Corrected:  epm build --force
+  See: epm/docs/DESIGN.md §§9 — Build integration & profiles

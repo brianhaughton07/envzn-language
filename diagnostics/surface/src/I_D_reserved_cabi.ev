@@ -1,0 +1,459 @@
+// diagnostics / surface / src/I_D_reserved_cabi.ev — Section I.D parts ix and x: reserved and C-ABI types, the FOREIGN boundary.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// ── module-level, from smokes_archived/cAbiTypesSmoke ──
+FOREIGN BIND write(int32 fd, binary[] data, C.size_t count) RETURNS C.ssize_t
+FOREIGN BIND sysconf(int32 name) RETURNS C.long
+FOREIGN BIND umask(C.mode_t mask) RETURNS C.mode_t
+
+// ── module-level, from smokes_archived/fileLevelBindSmoke ──
+FOREIGN BIND CONSTANT int32 O_RDONLY
+
+// ── module-level, from smokes_archived/foreignOwnedReturnSmoke ──
+FOREIGN BIND strdup(String s) RETURNS String $(free)
+FOREIGN BIND strndup(String s, uint64 n) RETURNS String $(free())
+
+FOREIGN_TYPE BIND opaque Block
+FOREIGN BIND malloc(uint64 size) RETURNS Block
+FOREIGN BIND free(Block b)
+
+// ── module-level, from smokes_archived/foreignSurfaceSmoke ──
+FOREIGN BIND CONSTANT int32 SOCK_STREAM
+FOREIGN BIND fs_echo_len(String s) RETURNS int32
+FOREIGN BIND fs_fill(LOAD char8[] buf, int32 n) RETURNS (int32 count)
+FOREIGN BIND fs_split(String s) RETURNS String[]
+FOREIGN BIND fs_pairs(String s) RETURNS Dictionary[String, String, DefaultHasher[String]]
+// gh #384 — CALLEE-ALLOCATED: `$(freer)` frees every element and then the array.
+FOREIGN BIND fs_split_heap(String s) RETURNS String[] $(fs_counted_free)
+FOREIGN BIND fs_pairs_heap(String s) RETURNS Dictionary[String, String, DefaultHasher[String]] $(fs_counted_free)
+FOREIGN BIND fs_freed_count() RETURNS int32
+
+// ── module-level: where a LOAD array's fill count comes from (I.N (h.iii)) ──
+// A return named `count` is the fill count; without one, C fills exactly the
+// bound. Either way the count is in the unit of the array's bound, and C writes
+// into the array's own storage.
+FOREIGN BIND memcpy(LOAD binary[] dst, binary[] src, C.size_t n) RETURNS UNSAFE.HANDLE
+FOREIGN BIND arc4random_buf(LOAD binary[] buf, C.size_t nbytes)
+FOREIGN BIND getentropy(LOAD binary[] buf, C.size_t length) RETURNS int32
+FOREIGN BIND pipe(LOAD int32[] fds) RETURNS int32
+FOREIGN BIND read(int32 fd, LOAD binary[] data, C.size_t nbyte) RETURNS (C.ssize_t count)
+FOREIGN BIND close(int32 fd) RETURNS int32
+FOREIGN BIND CONSTANT int32 AF_UNIX
+FOREIGN BIND socketpair(int32 domain, int32 kind, int32 protocol, LOAD int32[] sv) RETURNS int32
+FOREIGN BIND send(int32 fd, binary[] data, C.size_t nbytes, int32 flags) RETURNS C.ssize_t
+FOREIGN BIND recv(int32 fd, LOAD binary[] data, C.size_t nbytes, int32 flags) RETURNS (C.ssize_t count)
+
+CLASS SurfIDCabi {
+    INIT() { }
+
+    // cAbiTypesSmoke — the C-ABI boundary types (I.D.x).
+    //
+    // `C.size_t` / `C.ssize_t` / `C.long` / `C.unsignedLong` / `C.mode_t` are five ATOMIC
+    // reserved words that contain a dot; `C` is not a namespace. They lower
+    // VERBATIM to the C spelling, which is the whole point: on LP64 `size_t` is
+    // `unsigned long` while `uint64_t` is `unsigned long long` (Darwin), so a
+    // fixed-width primitive cannot name a `size_t` — and which one *would* match
+    // flips on Linux.
+    //
+    // Deliberately binds only libc (`unistd.h`), so the smoke needs no third-party
+    // library. Both signatures below are the REAL C ones:
+    //     ssize_t write(int fd, const void *buf, size_t count);
+    //     long    sysconf(int name);
+    // Envzn could not spell either correctly before this family existed.
+    //
+    // Ported from smokes/cAbiTypesSmoke.
+    METHOD surf_I_D_x_cAbiTypesSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("cAbiTypesSmoke: positive: C-ABI boundary types (I.D.x)")
+
+        // `C.size_t` as a by-value param, `C.ssize_t` as a return. write()
+        // returns the byte count it wrote.
+        ByteBuffer payload := "abc" INTO ByteBuffer
+        binary[] bytes := payload->view(0, payload->size())->copy()
+        int64 written = 0
+        UNSAFE { written = FOREIGN::write(1, bytes, 3) }
+        r->expectBool("write() returned C.ssize_t byte count 3", written == 3, TRUE)
+
+        // `C.long` as a return — _SC_PAGESIZE (29 on Darwin) is a power of two
+        // and always positive, so assert the shape rather than a fixed value
+        // that would differ across platforms.
+        int64 pageSize = 0
+        UNSAFE { pageSize = FOREIGN::sysconf(29) }
+        r->expectBool("sysconf() returned a positive C.long", pageSize > 0, TRUE)
+
+        // `C.mode_t` both ways. mode_t is 16-bit on Darwin and 32-bit on Linux, so no
+        // fixed-width primitive names it. umask returns the mask it replaces: set
+        // 0o022, then restore the original, and the restore hands back 0o022.
+        // A C.mode_t comes back as the uint64 the boundary converts it to (I.D.x).
+        int64 tight = 18
+        uint64 original = 0
+        uint64 replaced = 0
+        UNSAFE { original = FOREIGN::umask(tight) }
+        UNSAFE { replaced = FOREIGN::umask(original) }
+        r->expectBool("umask() round-trips a C.mode_t", replaced == 18, TRUE)
+
+        // A VARIABLE crossing into `C.size_t` — the case whose absence let a
+        // default-deny conversion check ship green while it blocked every real
+        // FFI call in Networking. A literal takes the constant-folding path in
+        // `_conversion_is_implicit` and proves nothing about a named value.
+        int64 count = 3
+        int64 written2 = 0
+        UNSAFE { written2 = FOREIGN::write(1, bytes, count) }
+        r->expectBool("variable int64 crosses into C.size_t", written2 == 3, TRUE)
+
+        // I.D.x's guard, negative half: a signed value that would REINTERPRET as
+        // a huge unsigned length must raise MathError, not reach C as SIZE_MAX.
+        // The round-trip test alone passes this (`(int64)(size_t)-1 == -1`), so
+        // this case is the only thing standing between a negative length and the
+        // wrapped-size defect the memory-safety floor forbids.
+        boolean raised = FALSE
+        int64 negative = -1
+        TRY {
+            int64 ignored = 0
+            UNSAFE { ignored = FOREIGN::write(1, bytes, negative) }
+        }
+        RECOVER (MathError e) {
+            raised = TRUE
+        }
+        r->expectBool("negative length into C.size_t raises MathError", raised, TRUE)
+    }
+
+    // ffiArraySmoke — drives FfiArrayTest via evTest.
+    //
+    // Ported from smokes/ffiArraySmoke.
+    METHOD surf_I_D_x_ffiArraySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("ffiArraySmoke")
+        FfiArrayTest t := CREATE FfiArrayTest()
+        t->runAll(r)
+    }
+
+    // fileLevelBindSmoke — a module binds, at FILE level, C names the kernel also
+    // binds at file level (File.ev binds O_RDONLY, SEEK_SET, SEEK_END). Before
+    // Phase 3.5(d) (2026-09-08) every file-level bind was emitted into a global
+    // anonymous namespace in a header every consumer includes, so this module
+    // redefined the kernel's `_ev_fbc_O_RDONLY` and clang refused the translation
+    // unit. A bound constant is now a member of the module namespace: the
+    // kernel owns `ENVZN::_ev_fbc_O_RDONLY`, this module owns
+    // `fileLevelBindSmoke::_ev_fbc_O_RDONLY`, and the module's own member wins
+    // lookup inside its own namespace. Whence.ev binds O_RDONLY a second time,
+    // which under per-file FOREIGN scope (§17) is one member, not two.
+    //
+    // Ported from smokes/fileLevelBindSmoke.
+    METHOD surf_I_D_x_fileLevelBindSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("fileLevelBindSmoke: file-level FOREIGN BIND CONSTANT beside the kernel's own bind")
+
+        Whence w := CREATE Whence()
+        int32 zero = 0
+        int32 two = 2
+
+        r->expectBool("O_RDONLY read in this file is POSIX 0", O_RDONLY == zero, TRUE)
+        r->expectBool("O_RDONLY read in the second file is the same member", w->readOnlyFlag() == O_RDONLY, TRUE)
+        r->expectBool("SEEK_SET bound in the second file is 0", w->fromStart() == zero, TRUE)
+        r->expectBool("SEEK_END bound in the second file is 2", w->fromEnd() == two, TRUE)
+    }
+
+
+    // foreignOwnedReturnSmoke — the named-freer owned return and a named opaque handle.
+    //
+    // COVERS: I.N.h.v (`$(freer)`), bind-spec §5 (`FOREIGN_TYPE BIND opaque <Name>`)
+    //
+    // Found by the 2026-10-12 parser coverage trace: the kernel writes `$*` (free with
+    // ::free) but nothing wrote the named-freer marker `$(name)`, in either of its two
+    // spellings, and nothing declared a named opaque handle type.
+    //   - `strdup` returns memory the caller owns; `$(free)` names its freer
+    //   - `$(free())` is the accepted call-shaped spelling of the same marker
+    //   - `FOREIGN_TYPE BIND opaque Block` names a handle type. It is passed back to
+    //     `free`, whose parameter is `void*`: a C function taking a TYPED pointer
+    //     (`fclose(FILE*)`) needs a native shim (bind-spec §5), so none is used here.
+    //
+    // Ported from smokes/foreignOwnedReturnSmoke.
+    METHOD surf_I_D_x_foreignOwnedReturnSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreignOwnedReturnSmoke")
+
+        String copy := FOREIGN::strdup("envzn")
+        r->expectBool("copy->equals(\"envzn\")", copy->equals("envzn"), TRUE)
+        String head := FOREIGN::strndup("envzn", 3)
+        r->expectBool("head->equals(\"env\")", head->equals("env"), TRUE)
+
+        Block scratch := FOREIGN::malloc(64)
+        FOREIGN::free(scratch)
+    }
+
+    // foreignSurfaceSmoke — full FOREIGN / FFI surface coverage.
+    //
+    // TDD spec (Bug #204 follow-on). Exercises every shape the second-gen (evir)
+    // emitter must lower across the FOREIGN boundary. Per Brian: the goal is to
+    // COMPILE — runtime correctness is verified by other tests, so the stub
+    // natives (native/native.c) return trivial deterministic data.
+    //
+    //   1. char*       — a String arg marshalled to `const char*`
+    //   2. C constant  — FOREIGN BIND CONSTANT -> `_ev_fbc_<NAME>` (sys/socket.h
+    //                    SOCK_STREAM, the example from the Networking socket path)
+    //   3. LOAD        — a caller-allocated `char8[]` out-param (File::read has the
+    //                   same SHAPE, though its buffer is `binary[]` since Phase 4)
+    //   4. char** (2D) — a `String[]` return marshalled from a NULL-terminated
+    //                    `const char**`
+    //   5. Dictionary  — a `Dictionary[String,String]` return marshalled from a
+    //                    NULL-terminated alternating-key/value `const char**`
+    //
+    // (4) and (5) are the shapes Regex DEFERRED (Regex.ev: "String[] / Dictionary
+    // cannot cross the FFI boundary today") — neither emitter supported them; this
+    // smoke is the spec that drives building them into the second-gen emitter.
+    //
+    // Ported from smokes/foreignSurfaceSmoke.
+    METHOD surf_I_D_x_foreignSurfaceSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── 1) char* — String arg crosses as const char* ──
+        r->beginSection("foreignSurfaceSmoke: char* — String arg marshals to const char*")
+        int32 n := FOREIGN::fs_echo_len("hello")
+        r->expectInt("fs_echo_len(\"hello\")", n, 5)
+
+        // ── 2) C constant — FOREIGN BIND CONSTANT -> _ev_fbc_SOCK_STREAM ──
+        r->beginSection("foreignSurfaceSmoke: C constant — a bound SOCK_STREAM is in scope")
+        int32 st := FOREIGN::SOCK_STREAM
+        r->expectBool("SOCK_STREAM is a positive constant", st > 0, TRUE)
+
+        // ── 3) LOAD — caller-allocated char8[] out-param (File::read shape) ──
+        r->beginSection("foreignSurfaceSmoke: LOAD — char8[] out-param filled by the callee")
+        char8[] buf = CREATE(8)
+        int32 got := FOREIGN::fs_fill(buf, 8)
+        r->expectInt("fs_fill filled 8 bytes", got, 8)
+
+        // ── 4) char** — String[] return from a NULL-terminated const char** ──
+        r->beginSection("foreignSurfaceSmoke: char** — const char** marshals to String[]")
+        String[] parts := FOREIGN::fs_split("a,b,c")
+        r->expectInt("fs_split returned 3 tokens", parts.length, 3)
+
+        // ── 5) Dictionary — Dictionary[String,String] from alternating-kv char** ──
+        r->beginSection("foreignSurfaceSmoke: Dictionary — const char** kv marshals to Dictionary")
+        Dictionary[String, String, DefaultHasher[String]] pairs := FOREIGN::fs_pairs("x")
+        r->expectInt("fs_pairs returned 2 entries", pairs->size(), 2)
+
+        // ── 6) $(freer) on the array shapes — every element, then the array (gh #384) ──
+        r->beginSection("foreignSurfaceSmoke: $(freer) — a callee-allocated String[] is freed whole")
+        int32 before := FOREIGN::fs_freed_count()
+        String[] heapParts := FOREIGN::fs_split_heap("x")
+        r->expectInt("fs_split_heap returned 3 tokens", heapParts.length, 3)
+        r->expectBool("its middle token survived the free", heapParts[1]->equals("beta"), TRUE)
+        r->expectInt("3 strings and the array were freed", FOREIGN::fs_freed_count(), 4)
+        r->beginSection("foreignSurfaceSmoke: $(freer) — a callee-allocated Dictionary is freed whole")
+        Dictionary[String, String, DefaultHasher[String]] heapPairs := FOREIGN::fs_pairs_heap("x")
+        r->expectInt("fs_pairs_heap returned 2 entries", heapPairs->size(), 2)
+        r->expectInt("4 strings and the array were freed", FOREIGN::fs_freed_count(), 5)
+        r->expectInt("nothing was freed before the calls", before, 0)
+    }
+
+
+    //
+    // Ported from smokes/namespaceBindSmoke.
+    // opaqueHandleStore — a typed FOREIGN_TYPE handle stored in an `opaque` (I.I.viii (c.i)/(d)).
+    //
+    // `opaque` is the carrier for TYPED storage; `UNSAFE.HANDLE` holds an untyped
+    // `void*`. Inside UNSAFE the compiler wraps a typed handle into an `opaque` on
+    // assignment and unwraps it at each FOREIGN call, so a field or local reads and
+    // assigns as though it were the typed pointer. Until 2026-10-19 only the
+    // call-result form (`.f = FOREIGN::fopen(...)`, TLSSocket's) was ever compiled;
+    // a typed local on the right reached clang as `this->file = f;` (E9028).
+    // Request: translate/REQUEST_opaque_handle_assign-DELIVERED.md, rows 2, 3, 4 and 6.
+    METHOD surf_I_D_x_opaqueHandleStore(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("opaqueHandleStore: typed local -> opaque field, read back at FOREIGN")
+        OpaqueFile held := CREATE OpaqueFile()
+        held->open("/dev/null")
+        r->expectInt("fputc through the opaque field", held->put(65), 65)
+        r->expectInt("fclose through the opaque field", held->close(), 0)
+
+        r->beginSection("opaqueHandleStore: typed local -> opaque local")
+        r->expectInt("fputc + fclose through the opaque local", held->putThroughLocal("/dev/null", 66), 66)
+
+        r->beginSection("opaqueHandleStore: explicit opaque[CFile]->wrap / ->unwrap")
+        r->expectInt("fputc + fclose through wrap then unwrap", held->putExplicit("/dev/null", 67), 67)
+
+        r->beginSection("opaqueHandleStore: LOAD out-param straight into an opaque field")
+        OpaqueMem block := CREATE OpaqueMem()
+        r->expectInt("posix_memalign into the opaque field", block->allocate(64), 0)
+        r->expectBool("memset through the opaque field", block->clear(64), TRUE)
+    }
+
+    //
+    // opaqueMove — an `opaque` moves at every ownership transfer, a declaration's
+    // initializer wraps a typed handle, and a C handle in an `opaque` cannot be
+    // cloned (I.D.v (c)). Request: translate/REQUEST_opaque_move.md, items 1-3.
+    METHOD surf_I_D_x_opaqueMove(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("opaqueMove: INIT argument, then := into a field")
+        opaque first := opaque[int32]->wrap(41)
+        OpaqueBox box := CREATE OpaqueBox(first)
+        r->expectInt("the box holds what was moved in", box->peek(), 41)
+
+        r->beginSection("opaqueMove: plain parameter, then := into a field")
+        opaque second := opaque[int32]->wrap(42)
+        box->replace(second)
+        r->expectInt("the replacement arrived", box->peek(), 42)
+
+        r->beginSection("opaqueMove: := from a local into a local")
+        opaque third := opaque[int32]->wrap(43)
+        opaque moved := third
+        int32 got = -1
+        IF opaque[int32]->unwrap(moved) THEN { got = $= }
+        r->expectInt("the moved local carries the value", got, 43)
+
+        r->beginSection("opaqueMove: RETURN of a local, then a store into an opaque[]")
+        opaque returned := box->fresh(44)
+        opaque[] shelf := []
+        shelf[shelf.length] := returned
+        r->expectInt("the array holds the moved opaque", shelf.length, 1)
+        r->expectBool("loaded() through the element", shelf[0]->loaded(), TRUE)
+        opaque copied := shelf[0]->clone()
+        int32 fromCopy = -1
+        IF opaque[int32]->unwrap(copied) THEN { fromCopy = $= }
+        r->expectInt("clone() through the element", fromCopy, 44)
+
+        r->beginSection("opaqueMove: a declaration's initializer wraps a typed handle")
+        OpaqueFile held := CREATE OpaqueFile()
+        r->expectInt("opaque o = f, then fputc + fclose through it",
+                     held->putThroughDeclaration("/dev/null", 68), 68)
+        r->expectInt("opaque o := f, then fputc + fclose through it",
+                     held->putThroughMoveDeclaration("/dev/null", 69), 69)
+
+        r->beginSection("opaqueMove: clone() of a C handle PANICs")
+        r->expectBool("the clone was refused with a CloneError naming the C handle",
+                      held->cloneHandleRefused("/dev/null"), TRUE)
+    }
+
+    //
+    // foreignNativeArraySmoke — gh #412: a native array crosses a FOREIGN BIND as a
+    // pointer to its element's C type (`const T*` read, `T*` under LOAD), and the
+    // binding's length parameter is checked against the array before C runs.
+    // FOREIGN BIND scope is per file and a C name has ONE signature per module
+    // (E2097), so each element type gets its own file and its own C functions
+    // (native/typed_arrays.c); text crosses through libc in CText.
+    //
+    // Ported from smokes/foreignNativeArraySmoke.
+    METHOD surf_I_D_x_foreignNativeArraySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("foreignNativeArraySmoke")
+        Int8Io t1 := CREATE Int8Io()
+        t1->run(r)
+        Int16Io t2 := CREATE Int16Io()
+        t2->run(r)
+        Int32Io t3 := CREATE Int32Io()
+        t3->run(r)
+        Int64Io t4 := CREATE Int64Io()
+        t4->run(r)
+        Uint8Io t5 := CREATE Uint8Io()
+        t5->run(r)
+        Uint16Io t6 := CREATE Uint16Io()
+        t6->run(r)
+        Uint32Io t7 := CREATE Uint32Io()
+        t7->run(r)
+        Uint64Io t8 := CREATE Uint64Io()
+        t8->run(r)
+        Float32Io t9 := CREATE Float32Io()
+        t9->run(r)
+        Float64Io t10 := CREATE Float64Io()
+        t10->run(r)
+        Char16Io t11 := CREATE Char16Io()
+        t11->run(r)
+        CText t12 := CREATE CText()
+        t12->run(r)
+    }
+
+    // loadFillCount — a LOAD array's length after the call is what C wrote
+    // (I.N (h.iii)). Request: translate/REQUEST_load_fill_count.md, option C.
+    METHOD surf_I_D_x_loadFillCount(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("loadFillCount: a pointer return — C fills exactly n")
+        binary[] source := [0x01, 0x02, 0x03, 0x04]
+        binary[] copy := CREATE(4)
+        UNSAFE { UNSAFE.HANDLE ignored = FOREIGN::memcpy(copy, source, 4) }
+        r->expectInt("memcpy leaves the length at n", copy.length, 4)
+        r->expectBool("holding the source's bytes", copy[0] == 0x01 AND copy[3] == 0x04, TRUE)
+
+        r->beginSection("loadFillCount: an array longer than n is never shrunk")
+        binary[] longer := [0x09, 0x09, 0x09, 0x09, 0x07, 0x08]
+        UNSAFE { UNSAFE.HANDLE ignored2 = FOREIGN::memcpy(longer, source, 4) }
+        r->expectInt("memcpy of 4 leaves all 6 elements", longer.length, 6)
+        r->expectBool("the first 4 are C's", longer[0] == 0x01 AND longer[3] == 0x04, TRUE)
+        r->expectBool("the rest keep their values", longer[4] == 0x07 AND longer[5] == 0x08, TRUE)
+
+        r->beginSection("loadFillCount: no return — C fills exactly n")
+        binary[] random := CREATE(16)
+        UNSAFE { FOREIGN::arc4random_buf(random, 16) }
+        r->expectInt("arc4random_buf leaves the length at n", random.length, 16)
+
+        r->beginSection("loadFillCount: a status return — the length is n, the return is the status")
+        binary[] entropy := CREATE(32)
+        int32 rc = -1
+        UNSAFE { rc = FOREIGN::getentropy(entropy, 32) }
+        r->expectInt("getentropy succeeds", rc, 0)
+        r->expectInt("and the length is n, not the status", entropy.length, 32)
+        boolean anyNonZero = FALSE
+        FOR i = 0 UNTIL 32 {
+            IF entropy[i] != 0x00 THEN { anyNonZero = TRUE }
+        }
+        r->expectBool("and C's bytes are there", anyNonZero, TRUE)
+
+        r->beginSection("loadFillCount: a count return — the length is what read() returned")
+        int32[] fds := CREATE(2)
+        fds[1] = 0
+        binary[] payload := [0x68, 0x65, 0x6C, 0x6C, 0x6F]
+        binary[] got := CREATE(64)
+        int64 first = -1
+        int64 atEnd = -1
+        UNSAFE {
+            int32 opened = FOREIGN::pipe(fds)
+            int64 wrote = FOREIGN::write(fds[1], payload, 5)
+            first = FOREIGN::read(fds[0], got, 64)
+        }
+        r->expectBool("read returns the five bytes", first == 5, TRUE)
+        r->expectInt("and the length is the count", got.length, 5)
+        r->expectBool("holding the bytes written", got[0] == 0x68 AND got[4] == 0x6F, TRUE)
+
+        r->beginSection("loadFillCount: at end of file the length is 0, with no stale bytes")
+        UNSAFE {
+            int32 closedWrite = FOREIGN::close(fds[1])
+            atEnd = FOREIGN::read(fds[0], got, 64)
+            int32 closedRead = FOREIGN::close(fds[0])
+        }
+        r->expectBool("read returns 0 at end of file", atEnd == 0, TRUE)
+        r->expectInt("and the length is 0", got.length, 0)
+
+        r->beginSection("loadFillCount: a socket's recv count is the length")
+        // Only a byte array crosses as `void *` (E2165), so a count and a byte bound
+        // are one unit here. An int16[] is sent as its bytes (ByteOrderCodec.toBytes,
+        // gh #457), never as itself.
+        binary[] outgoing := [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
+        int32[] pair := CREATE(2)
+        pair[1] = 0
+        binary[] received := CREATE(32)
+        int64 bytesIn = -1
+        UNSAFE {
+            int32 made = FOREIGN::socketpair(AF_UNIX, SOCK_STREAM, 0, pair)
+            int64 sent = FOREIGN::send(pair[0], outgoing, 6, 0)
+            bytesIn = FOREIGN::recv(pair[1], received, 32, 0)
+            int32 c1 = FOREIGN::close(pair[0])
+            int32 c2 = FOREIGN::close(pair[1])
+        }
+        r->expectBool("recv returns 6 bytes", bytesIn == 6, TRUE)
+        r->expectInt("and the length is the count", received.length, 6)
+        r->expectBool("holding the bytes sent", received[0] == 0x01 AND received[5] == 0x06, TRUE)
+    }
+
+    METHOD surf_I_D_x_namespaceBindSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("namespaceBindSmoke: FOREIGN BIND CONSTANT inside a NAMESPACE")
+
+        int8 lowest = -128
+        int64 highest = 9223372036854775807
+        uint8 top = 255
+        int128 wideLow = Limits.INT128_MIN
+        int128 wideHigh = Limits.INT128_MAX
+
+        r->expectBool("Limits.INT8_MIN reads the C macro", lowest == Limits.INT8_MIN, TRUE)
+        r->expectBool("Limits.INT64_MAX reads the C macro", highest == Limits.INT64_MAX, TRUE)
+        r->expectBool("Limits.UINT8_MAX reads the C macro", top == Limits.UINT8_MAX, TRUE)
+        r->expectBool("INT128_MIN is below INT128_MAX", wideLow < wideHigh, TRUE)
+        r->expectBool("INT128_MIN is below every int64", (Limits.INT64_MAX INTO int128) > wideLow, TRUE)
+        r->expectBool("a second namespace binds INT8_MIN without colliding", SignedFloor.INT8_MIN == Limits.INT8_MIN, TRUE)
+        r->expectBool("a second namespace binds INT64_MAX without colliding", SignedFloor.INT64_MAX == highest, TRUE)
+    }
+}

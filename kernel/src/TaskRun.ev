@@ -1,0 +1,49 @@
+/*
+ TaskRun.ev — the TaskRun class, what a TaskScope task's thread runs around its body.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// What a TaskScope task's thread runs: the task's body, then the count that lets the scope
+/// join. TaskScope.spawn wraps each body in one and hands it to RawThread.spawn (D1(a)).
+///
+/// Counting here, and not in the body, means no path through a body can miss the count: the
+/// body the compiler writes catches and records its own panic, and returns to this.
+INTERNAL CLASS TaskRun IMPLEMENTS TaskStarter {
+
+    // The task's body, owned.
+    PRIVATE TaskStarter body
+
+    // The scope's core, co-owned; SHARED is allowed because TaskScopeCore is a SHARED CLASS.
+    PRIVATE SHARED MUTABLE REFERENCE TaskScopeCore core
+
+
+    /// Creates the run of body, taking ownership of it, counted against core.
+    INIT(TaskStarter body, MUTABLE REFERENCE TaskScopeCore core) {
+        .body := body
+        .core =@ core
+    }
+
+
+    CLEANUP {
+        // Nothing to do: .body frees itself, and dropping this share frees the core once its
+        // last owner is gone.
+    }
+
+
+    /// Runs the body, then counts the task finished; nothing here touches the body's captures
+    /// after that.
+    ///
+    /// Returns: SUCCESS always; a task body is VOID, and its own panic is already recorded.
+    /// Fails:   never.
+    METHOD start() RETURNS STATUS {
+        $? := .body->start()
+        .core->taskFinished()
+        RETURN (SUCCESS)
+    }
+}

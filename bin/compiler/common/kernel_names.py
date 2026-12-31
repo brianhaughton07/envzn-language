@@ -36,12 +36,11 @@ RESERVED_EV_NAMES: frozenset[str] = frozenset(
 
 
 # 4B.1b carve-out: kernel type names a module IS still allowed to declare.
-# `NetworkError` — the kernel's `kernel/src/NetworkError.ev` is a
-# self-documented vestigial placeholder ("the production NetworkError lives in
-# the Networking module … will likely be removed"); the legitimate definition
-# is `Networking/NetworkError.ev`. TODO: remove the kernel placeholder (regen
-# ENVZN.headers), then drop this exemption so the rule has no holes.
-_KERNEL_SHADOW_EXEMPT: frozenset[str] = frozenset({"NetworkError"})
+# DEAD-CANDIDATE 2026-12-16 — the kernel's placeholder `NetworkError` was removed
+# (error-groups-design.md G4), so nothing is exempt; remove the set and its one
+# use in analyze/cross_module_diagnostics.py after a clean full-suite run.
+#     _KERNEL_SHADOW_EXEMPT: frozenset[str] = frozenset({"NetworkError"})
+_KERNEL_SHADOW_EXEMPT: frozenset[str] = frozenset()
 
 
 # Return-shape syntax — reserved at the namespace level (cannot be used

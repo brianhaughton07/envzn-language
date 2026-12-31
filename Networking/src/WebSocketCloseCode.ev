@@ -1,0 +1,36 @@
+// WebSocketCloseCode.ev — the rule for which close codes a WebSocket close frame may carry.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Networking
+
+/// The close codes a close frame may carry (RFC 6455 §7.4) — one rule for
+/// both ends: the reader refuses a peer's close that breaks it, and a
+/// session or client refuses to send one.
+NAMESPACE WebSocketCloseCode {
+
+    /// TRUE when a close frame may carry code.
+    ///
+    /// That is 1000–1003 and 1007–1014 of the registered codes, and
+    /// 3000–4999 for libraries and apps. Below 1000 is unused; 1004 is
+    /// reserved; 1005, 1006 and 1015 only describe a missing code and are
+    /// never sent; 1016–2999 are unassigned; 5000 and above are out of range.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   never.
+    INTERNAL METHOD isSendable(int32 code) RETURNS boolean {
+        IF (code >= 1000) AND (code <= 1003) THEN { RETURN (TRUE) }
+        IF (code >= 1007) AND (code <= 1014) THEN { RETURN (TRUE) }
+        RETURN ((code >= 3000) AND (code <= 4999))
+    }
+
+    /// SUCCESS when a close frame may carry code (isSendable).
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE("close code <code> may not be sent") otherwise.
+    INTERNAL METHOD checkSendable(int32 code) RETURNS STATUS {
+        IF isSendable(code) THEN { RETURN (SUCCESS) }
+        RETURN (FAILURE(("close code $1 may not be sent")->format(code)))
+    }
+}

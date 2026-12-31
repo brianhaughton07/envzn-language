@@ -1,0 +1,101 @@
+// diagnostics / core / src/interfaces.ev — the interfaces the I.K cases use,
+// and the GROUP the I.J.v case uses (GROUPs live here too).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+INTERFACE CoreShape {
+    METHOD area() RETURNS int32
+}
+
+INTERFACE CoreLabelled {
+    METHOD label() RETURNS String
+}
+
+// A GROUP for I.J.v: a closed set of types that MATCH dispatches over.
+GROUP CoreShapes { CoreSquare, CoreRect }
+
+// ── ported from smokes_archived/groupOfGroupsSmoke ──
+// A GROUP whose members are THEMSELVES groups. This is what #14 added: the
+// compiler now answers membership TRANSITIVELY, so a type reaches `Anything`
+// through `Numbers` or `Words` without either group knowing about `Anything`
+// (P2 — a group is declared externally to its elements).
+GROUP Numbers { int32, int64, float64 }
+GROUP Words   { String, ByteBuffer }
+GROUP Anything { Numbers, Words }
+
+// ── ported from smokes_archived/recoveryJoinSmoke ──
+INTERFACE RecoveryJoinConveyance {
+    METHOD payloadKg() RETURNS int32
+}
+
+// ── ported from smokes_archived/recoveryPlacementSmoke ──
+INTERFACE Dog { METHOD bark() RETURNS int32 }
+
+// ── ported from smokes_archived/recoverySmoke ──
+INTERFACE RecoveryConveyance {
+    METHOD payloadKg() RETURNS int32
+}
+
+// ── ported from smokes_archived/refRecoverySmoke ──
+INTERFACE RefRecoveryConveyance {
+    METHOD payloadKg() RETURNS int32
+}
+
+// ── ported from smokes_archived/arrayIfaceDispatch ──
+// ArrayIfaceDispatchDrawable — a Cloneable-bounded element interface (I.K.ix.e): EXTENDS Cloneable
+// and NARROWS clone() to its own type, as a heterogeneous Array element requires.
+
+INTERFACE ArrayIfaceDispatchDrawable EXTENDS Cloneable {
+    METHOD draw() RETURNS String
+    METHOD clone() RETURNS ArrayIfaceDispatchDrawable
+}
+
+// ── ported from smokes_archived/polySmoke ──
+// polySmoke interfaces — an INTERFACE DIAMOND: Speaker and Mover both EXTENDS
+// PolyNamed, so a class implementing both reaches PolyNamed.name() via two lenses. This
+// is allowed: name() has ONE unique signature across the hierarchy (the shared
+// PolyNamed.name()). Two fraternal interfaces contributing the SAME method with a
+// conflicting signature would be the error.
+
+INTERFACE PolyNamed {
+    METHOD name() RETURNS String
+}
+
+INTERFACE Speaker EXTENDS PolyNamed {
+    METHOD speak() RETURNS String
+}
+
+INTERFACE Mover EXTENDS PolyNamed {
+    METHOD move() RETURNS String
+}
+
+// ── the lens fixtures (LENS_LOWERING_DESIGN.md §14 F-B, F-C) ──
+// F-B: three interfaces; LnI1 and LnI2 share `shared()`.
+INTERFACE LnI1 {
+    METHOD one() RETURNS int32
+    METHOD shared() RETURNS int32
+}
+
+INTERFACE LnI2 {
+    METHOD two() RETURNS int32
+    METHOD shared() RETURNS int32
+}
+
+INTERFACE LnI3 {
+    METHOD three() RETURNS int32
+}
+
+// LnSink — the interface lens a SHARED object is held through (X18, Phase 2).
+INTERFACE LnSink {
+    MODIFY METHOD add(int32 n)
+    METHOD sum() RETURNS int32
+}
+
+// What a value class in an array slot answers through a lens (I.J.vi).
+INTERFACE CoreCounted {
+    METHOD count() RETURNS int64
+}

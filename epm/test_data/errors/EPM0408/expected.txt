@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0408] build:toolchain-clean: make cleans the toolchain, not epm
+  at the command line: epm clean Networking
+  'Networking' is in lib/toolchain.list; make cleans it: gmake clean Networking
+
+  Example:    epm clean Networking
+  Corrected:  gmake clean Networking
+  See: epm/README.md §The toolchain is make's

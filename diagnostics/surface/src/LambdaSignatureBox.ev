@@ -1,0 +1,26 @@
+// diagnostics / surface / src/LambdaSignatureBox.ev — a generic class the I.F.v lambda cases pass lambdas to.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A GENERIC class declared in the same module as the lambdas passed to it. Its
+// `apply` invokes the lambda with a T and owes a T back, so a lambda passed to a
+// LambdaSignatureBox[int32] receives an int32 and must give back an int32: the
+// type parameter is replaced with the receiver's argument before the result is
+// checked (I.F.v). Used by SurfIFLambdas.
+
+MODULE surface
+
+TEMPLATE: GIVEN TYPE T IS PRIMITIVE:
+CLASS LambdaSignatureBox[T] {
+    PRIVATE T held
+    /// Holds the value `apply` hands to its lambda.
+    INIT(T v) { .held = v }
+
+    /// Invokes `f` with the held T and returns what it gives back, which must be a T.
+    METHOD apply(LAMBDA f) RETURNS T {
+        T result := f(.held)
+        RETURN (result)
+    }
+}

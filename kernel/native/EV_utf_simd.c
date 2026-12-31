@@ -5,12 +5,19 @@
 // SPDX-License-Identifier: MIT
 //
 // Written as C11 with no dependency: it replaced a vendored C++ library
-// (2026-12-01; docs/specifications-drafted/kernel-utf-codec-design.md).
+// (2026-12-01).
 //
 // ARCHITECTURE. One portable scalar core, plus a vector front end chosen at
 // COMPILE time from what the architecture guarantees: NEON on arm64, SSE2 on
 // x86-64. There is no run-time dispatch and no -march flag. -DEV_UTF_SIMD_SCALAR
-// forces the scalar core everywhere, so the oracle proves it on every host.
+// forces the scalar core everywhere, so the oracle proves it on every host
+// (-DEV_SIMD_SCALAR, which turns off every kernel vector path, does too).
+//
+// THE BLOCK CLASSIFIER IS WRITTEN IN EV_simd.h's LANES, the kernel's one SIMD
+// vocabulary, which EV_bytescan.c shares (2026-12-10; kernel-utf-codec-design.md
+// §B planned the move). The widening, narrowing and length helpers below are
+// still per-architecture intrinsics: they work on 32-bit lanes, which EV_simd.h
+// does not have yet.
 //
 // THE FAST PATHS ARE ALL ASCII PATHS. Decode classifies 16 bytes at a time into a
 // mask of the bytes with their high bit set; an all-ASCII block is widened whole,
@@ -33,17 +40,18 @@
 // definition per architecture carries the block on each definition.
 
 #include "EV_utf_simd.h"
+#include "EV_simd.h"
 
 #include <string.h>
 
+/* The target is EV_simd.h's choice (which -DEV_SIMD_SCALAR turns off for every
+   kernel unit); -DEV_UTF_SIMD_SCALAR turns it off for this file alone. */
 #if defined(EV_UTF_SIMD_SCALAR)
 /* the scalar core alone */
-#elif defined(__aarch64__) && defined(__ARM_NEON)
+#elif defined(EV_SIMD_NEON)
 #define EV_UTF_SIMD_NEON 1
-#include <arm_neon.h>
-#elif defined(__x86_64__) && defined(__SSE2__)
+#elif defined(EV_SIMD_SSE2)
 #define EV_UTF_SIMD_SSE2 1
-#include <emmintrin.h>
 #endif
 
 #if defined(EV_UTF_SIMD_NEON) || defined(EV_UTF_SIMD_SSE2)
@@ -192,26 +200,26 @@ static inline size_t ev_utf_simd_encode_one(uint32_t c, uint8_t* d, size_t room)
     return 4;
 }
 
-/* ── block helpers: one definition per architecture ─────────────────────── */
+/* ── the block classifier: EV_simd.h's lanes, every vector target ───────── */
 
-#if defined(EV_UTF_SIMD_NEON)
-
-// Does:    the 16-bit mask of the bytes in p[0..16) whose high bit is set; bit i
-//          is byte i. NEON: an arithmetic shift spreads each high bit over its
-//          byte, a weight per lane picks one bit, and two horizontal adds pack them.
+#if defined(EV_UTF_SIMD_VECTOR)
+// Does:    the lane bits (ev_u8x16_bits) of the bytes in p[0..16) whose high bit
+//          is set: an unsigned 0x7F < byte compare, packed. ev_u8x16_first on a
+//          nonzero result is the first such byte.
 // When:    decode, once per 16-byte block.
 // Expects: p: 16 readable bytes, any alignment.
-// Returns: the mask; 0 when the block is all ASCII.
+// Returns: the bits; 0 when the block is all ASCII.
 // Frees:   nothing.
 // Fails:   never.
 // Panics:  never.
-static inline uint32_t ev_utf_simd_class_mask16(const uint8_t* p) {
-    const uint8x16_t v = vld1q_u8(p);
-    const uint8x16_t hi = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(v), 7));
-    const uint8x8_t w = vcreate_u8(0x8040201008040201ull);
-    const uint8x16_t bits = vandq_u8(hi, vcombine_u8(w, w));
-    return (uint32_t)vaddv_u8(vget_low_u8(bits)) | ((uint32_t)vaddv_u8(vget_high_u8(bits)) << 8);
+static inline uint64_t ev_utf_simd_class_mask16(const uint8_t* p) {
+    return ev_u8x16_bits(ev_u8x16_lt(ev_u8x16_splat(0x7F), ev_u8x16_load(p)));
 }
+#endif
+
+/* ── block helpers: one definition per architecture ─────────────────────── */
+
+#if defined(EV_UTF_SIMD_NEON)
 
 // Does:    widens the 16 bytes at p to 16 code points at d. NEON: two widening
 //          moves per half.
@@ -291,18 +299,6 @@ static uint64_t ev_utf_simd_length_blocks(const uint32_t* p, size_t n, uint32_t*
 }
 
 #elif defined(EV_UTF_SIMD_SSE2)
-
-// Does:    the 16-bit mask of the bytes in p[0..16) whose high bit is set; bit i
-//          is byte i. SSE2: one movemask.
-// When:    decode, once per 16-byte block.
-// Expects: p: 16 readable bytes, any alignment.
-// Returns: the mask; 0 when the block is all ASCII.
-// Frees:   nothing.
-// Fails:   never.
-// Panics:  never.
-static inline uint32_t ev_utf_simd_class_mask16(const uint8_t* p) {
-    return (uint32_t)_mm_movemask_epi8(_mm_loadu_si128((const __m128i*)(const void*)p));
-}
 
 // Does:    widens the 16 bytes at p to 16 code points at d. SSE2: unpack with
 //          zero, twice.
@@ -458,7 +454,7 @@ int64_t ev_utf_simd_decode(const uint8_t* src, size_t n, uint32_t* dst, size_t d
     size_t o = 0;   /* code points written; o <= i always, since a character is at least one byte */
 #if defined(EV_UTF_SIMD_VECTOR)
     while (n - i >= 16 && dstcap - o >= 16) {
-        const uint32_t m = ev_utf_simd_class_mask16(src + i);
+        const uint64_t m = ev_utf_simd_class_mask16(src + i);
         if (m == 0) {
             ev_utf_simd_widen16(src + i, dst + o);
             i += 16;
@@ -467,7 +463,7 @@ int64_t ev_utf_simd_decode(const uint8_t* src, size_t n, uint32_t* dst, size_t d
         }
         /* Widen the whole block, commit only the ASCII prefix before the first
            high-bit byte, and hand that one character to the validator. */
-        const unsigned k = (unsigned)__builtin_ctz(m);
+        const unsigned k = ev_u8x16_first(m);
         if (k > 0) {
             ev_utf_simd_widen16(src + i, dst + o);
             i += k;

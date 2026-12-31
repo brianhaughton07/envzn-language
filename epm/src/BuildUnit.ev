@@ -9,23 +9,43 @@
 
 MODULE epm
 
+/// One compilation unit from `module_plan.json`: a source path, its language
+/// and the object path it produces.
 CLASS BuildUnit IMPLEMENTS Cloneable {
+    // The source file's absolute path.
     INTERNAL String src          // absolute path to the source
+    // The source language.
     INTERNAL String lang         // "c" | "cxx" | "ll"
+    // The object file's absolute path.
     INTERNAL String obj          // absolute path to the object it produces
 
+    /// Creates a unit from copies of the source path s, language l and object path o.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String s, REFERENCE String l, REFERENCE String o) {
         .src := DUPLICATE s
         .lang := DUPLICATE l
         .obj := DUPLICATE o
     }
 
+    /// Returns a deep copy.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS Cloneable {
         BuildUnit c := CREATE BuildUnit(.src, .lang, .obj)
         RETURN (c)
     }
 
+    /// A copy of the absolute source path.
+    ///
+    /// Fails:   never.
     METHOD sourcePath() RETURNS String { RETURN (DUPLICATE .src) }
+    /// A copy of the language: "c", "cxx" or "ll".
+    ///
+    /// Fails:   never.
     METHOD language()   RETURNS String { RETURN (DUPLICATE .lang) }
+    /// A copy of the absolute path of the object the unit produces.
+    ///
+    /// Fails:   never.
     METHOD objectPath() RETURNS String { RETURN (DUPLICATE .obj) }
 }

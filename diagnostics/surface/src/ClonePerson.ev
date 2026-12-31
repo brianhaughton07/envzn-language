@@ -1,0 +1,31 @@
+// ClonePerson.ev — a type the surf_I_K_iv_cloneSmoke case uses, ported from smokes/cloneSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// cloneSmoke / ClonePerson.ev — class with primitive + String fields plus
+// AUTO METHOD clone(). Exercises the simple cascade.
+//
+// AUTO requires a zero-arg INIT() so the synthesised clone() body can
+// allocate a fresh instance via `CREATE ClonePerson()`. The args path is
+// expressed via setter methods (V1 supports a single INIT per class).
+
+MODULE surface
+
+CLASS ClonePerson IMPLEMENTS Cloneable {
+    INTERNAL String name
+    INTERNAL int32 age
+
+    INIT() {
+        .name = ""
+        .age = 0
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD setName(REFERENCE String n) { .name := DUPLICATE n }
+    MODIFY METHOD setAge(int32 a)   { .age = a }
+    METHOD getName() RETURNS String { RETURN (.name) }
+    METHOD getAge()  RETURNS int32  { RETURN (.age) }
+}

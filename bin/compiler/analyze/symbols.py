@@ -477,6 +477,16 @@ class SymbolTables:
     # The nids of the lambda literals whose results the
     # typer judged and admitted (the positive branch of E7027 / E7028 / E7032).
     lambda_results_accepted: set = field(default_factory=set)
+    # Each lambda literal's signature, read from the LAMBDA parameter it is passed to
+    # (lambda nid -> (param TypeRefs, return TypeRef)): from the receiving method's body
+    # or the signature a dependency exported, never the element-type fallback, which is
+    # E7030. build_ir states it on IrLambda (`param_types`, `return_type`).
+    lambda_signatures: dict = field(default_factory=dict)
+    # Each dependency's PUBLISHED template, whole (bare name -> the declaration with
+    # every body), from `Program.published_templates`. The declaration in `classes` is
+    # cut to its signatures; this is where a consumer reads a generic method's body,
+    # to infer a lambda's signature from how that body invokes it (I.F.v).
+    published_templates: dict = field(default_factory=dict)
     # The module's FOREIGN BIND declarations by bound name,
     # and its FOREIGN BIND CONSTANTs by name -> declared type, so the typer types a
     # `FOREIGN::name(...)` call's result and a constant read as the bind declares.
@@ -938,6 +948,8 @@ def build_symbol_tables(
     # a dep class regardless of this table. So the bare dep entry is a resolution
     # convenience for already-qualified references, not a bare-lookup surface.
     for ns, dp in (dep_programs or {}).items():
+        for t in getattr(dp, "published_templates", None) or ():
+            tables.published_templates.setdefault(t.name, t)
         # A dependency's UNIONs — the storage of a PRIMITIVE whose generic members
         # are instantiated here (the `.headers` writer exports them).
         for u in getattr(dp, "unions", []) or []:

@@ -1,0 +1,31 @@
+// diagnostics / core / src/AssignmentRecoveryShelf.ev — ported from smokes_archived/assignmentRecoverySmoke/Shelf.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+// The LEGAL directions, which must keep compiling with no run-time check: a
+// store whose value type is WIDER than the field is a checked narrowing (I.K.iii(d));
+// everything here is same-type or an UPCAST, and is free.
+CLASS AssignmentRecoveryShelf {
+
+    // exact type — the ordinary case
+    PRIVATE TightCrate[int32] tight
+    // the PARENT type holding a child value — an UPCAST, always legal
+    PRIVATE Crate[int32] wide
+
+    INIT(TightCrate[int32] t, TightCrate[int32] u) {
+        .tight := t          // same type
+        .wide := u           // upcast: TightCrate into a Crate field
+    }
+
+    METHOD tightSize() RETURNS int32 {
+        RETURN (.tight->size())
+    }
+
+    METHOD wideSize() RETURNS int32 {
+        RETURN (.wide->size())
+    }
+}

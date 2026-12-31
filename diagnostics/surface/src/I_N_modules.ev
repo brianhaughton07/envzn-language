@@ -1,0 +1,180 @@
+// diagnostics / surface / src/I_N_modules.ev — Section I.N, modules and linkage.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIN {
+    INIT() { }
+
+    // a1_I_N_d_ii_namespace — bare `Array` IS `ENVZN::Array` (I.N(d.ii)).
+    //
+    // COVERS: I.N.d.ii
+    //
+    // Verbatim from Constitution Article I, line 4485. The rule is an identity claim:
+    // the unqualified kernel name and the explicitly-qualified one are the SAME type,
+    // not two types that happen to behave alike.
+    //
+    // Asserted by assigning across the two spellings — if they were distinct types
+    // this would not typecheck, which makes the compile itself part of the assertion.
+    //
+    // Ported from smokes/a1_I_N_d_ii_namespace.
+    METHOD surf_I_N_d_ii_namespace(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("a1_I_N_d_ii_namespace")
+
+        // ── the example, verbatim ───────────────────────────────────────────
+        Array[int32] a := CREATE Array[int32]()   // bare Array == ENVZN::Array
+        ENVZN::Array[int32] b := CREATE ENVZN::Array[int32]()   // same type, explicit
+        // ── end verbatim ────────────────────────────────────────────────────
+
+        $? := a->append(7)
+        $? := b->append(7)
+        r->expectBool("a->size() != 1", a->size() != 1, FALSE)
+        r->expectBool("b->size() != 1", b->size() != 1, FALSE)
+
+        // NOTE — `Array[T]` subscript is FALLIBLE and yields a pipe-XOR, unlike the
+        // value-array `int32[]` of I.J.i(b) which yields the element directly. So it
+        // is consumed by an IF, not read as an expression. (Writing `a[0] != b[0]`
+        // instead compiles through analyze and dies at clang comparing two
+        // `_EvTuple<int*, _EvStatus>` — recorded as a negatives case, not papered over.)
+        int32 av = 0
+        int32 bv = 0
+        IF a[0] THEN { av = $= }
+        ELSE { r->fail("a[0]", "the index failed") }
+        IF b[0] THEN { bv = $= }
+        ELSE { r->fail("b[0]", "the index failed") }
+        r->expectBool("av != bv", av != bv, FALSE)
+        r->expectBool("av != 7", av != 7, FALSE)
+    }
+
+    // hiddenClassSmoke — the HIDDEN class modifier (I.J.ii(a)).
+    //
+    // COVERS: I.J.ii.a
+    //
+    // `HIDDEN` was exercised by no smoke (bin/run_smoke_conformance.sh), despite
+    // being the shape the whole kernel collection toolbox is built on — I.J.ii(a)
+    // describes Dictionary as an "interface; pluggable hasher `H`; pure-Envzn
+    // HIDDEN impls behind it (ChainedHashDictionary unordered;
+    // RedBlackTreeDictionary ordered; ProHashDictionary SipHash-128 …)".
+    //
+    // The shape: a HIDDEN concrete class is an implementation detail behind an
+    // interface — constructed here, then held and used THROUGH the interface handle,
+    // which is how every kernel dictionary is consumed.
+    //
+    // Ported from smokes/hiddenClassSmoke.
+    METHOD surf_I_N_hiddenClassSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("hiddenClassSmoke")
+
+        // Held as the INTERFACE; the HIDDEN class names only the construction.
+        HiddenClassCounter c := CREATE TallyImpl()
+        c->bump(5)
+        c->bump(7)
+        r->expectBool("c->total() != 12", c->total() != 12, FALSE)
+
+        HiddenClassCounter d := CREATE TallyImpl()
+        r->expectBool("d->total() != 0", d->total() != 0, FALSE)
+        d->bump(3)
+        r->expectBool("d->total() != 3", d->total() != 3, FALSE)
+
+        // Independent instances behind one interface.
+        r->expectBool("c->total() != 12", c->total() != 12, FALSE)
+    }
+
+    // internal_smoke — Bug #24 same-module INTERNAL access regression.
+    //
+    // Demonstrates that a class in the same module as the declaring class can
+    // freely read INTERNAL fields and call INTERNAL methods. Cross-module
+    // access is rejected by the analyzer (verified during the Bug #24 fix
+    // session; not exercised here because that requires an expected-failure
+    // harness).
+    //
+    // (publicValue 100 + internalValue 42 + internalDoubled 84 = 226)
+    //
+    // Ported from smokes/internal_smoke.
+    METHOD surf_I_N_internal_smoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("internal_smoke")
+        InternalHolder holder := CREATE InternalHolder()
+        int32 raw = holder.internalValue                // INTERNAL field, same module: OK
+        int32 doubled = holder->internalDoubled()       // INTERNAL method, same module: OK
+        int32 total = holder.publicValue + raw + doubled
+        r->expectInt("an INTERNAL field, read inside its module", raw, 42)
+        r->expectInt("an INTERNAL method, called inside its module", doubled, 84)
+        r->expectInt("public + INTERNAL reads add up", total, 226)
+    }
+
+    // namespaceConstSmoke — regression for a NAMESPACE that carries
+    // CONSTANT data (Phase B: namespaces gained CONSTANT fields/arrays + `.`-access).
+    // Authored against the shared evTest module per the working rules.
+    //
+    // Ported from smokes/namespaceConstSmoke.
+    METHOD surf_I_N_namespaceConstSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("namespaceConstSmoke: namespace constants + functions")
+
+        // CONSTANT scalar read from outside the namespace — `.` access.
+        r->expectInt("Tbl.BASE", Tbl.BASE, 100)
+
+        // Free function reading the public constant (bare inside).
+        r->expectInt("basePlus(5)", Tbl.basePlus(5), 105)
+
+        // Free function reading the private constant array (bare inside).
+        r->expectInt("sizeAt(2)", Tbl.sizeAt(2), 7)
+
+        // INTERNAL function calling a sibling.
+        r->expectInt("doubleSizeAt(0)", Tbl.doubleSizeAt(0), 6)
+    }
+
+
+    //
+    // Ported from smokes/namespaceFacadeSmoke.
+    METHOD surf_I_N_namespaceFacadeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("namespaceFacadeSmoke: Bug #235 — NAMESPACE facade over a sibling class")
+        int32 got = Facade.apply(21)
+        r->expectInt("Facade.apply(21) == 42", got, 42)
+    }
+
+    // namespaceSmoke — regression for the NAMESPACE construct.
+    // Authored against the shared evTest module per the working rules.
+    //
+    // Ported from smokes/namespaceSmoke.
+    METHOD surf_I_N_namespaceSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("namespaceSmoke: namespace free functions")
+
+        // primitive return
+        r->expectInt("square(7)", IntUtil.square(7), 49)
+
+        // class (String) return — exercises the owning-handle wrap
+        r->expectString("label(42)", IntUtil.label(42), "42")
+
+        // pipe / STATUS return — success path
+        IF (IntUtil.half(10)) THEN {
+            int32 h = $RETURNED
+            r->expectInt("half(10)", h, 5)
+        }
+        ELSE {
+            r->expectBool("half(10) should succeed", FALSE, TRUE)
+        }
+
+        // pipe / STATUS return — failure path
+        IF (IntUtil.half(7)) THEN {
+            r->expectBool("half(7) should fail", FALSE, TRUE)
+        }
+        ELSE {
+            r->expectBool("half(7) rejected odd input", TRUE, TRUE)
+        }
+    }
+
+    // qualifiedUpcastSmoke — #48 #4, a qualified cross-module interface upcast. The
+    // smoke used Json only as the other module; it is linkpeer now (design §5,
+    // decision 5).
+    //
+    // Ported from smokes/qualifiedUpcastSmoke.
+    METHOD surf_I_N_qualifiedUpcastSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("qualifiedUpcastSmoke: #48 #4 — qualified cross-module interface upcast")
+        linkpeer::Figure s := CREATE linkpeer::Square(3)
+        r->expectInt("a qualified CREATE upcasts to the other module's interface", s->area(), 9)
+        linkpeer::Square back := s
+        r->expectInt("and back down to the qualified concrete type", back->area(), 9)
+    }
+}

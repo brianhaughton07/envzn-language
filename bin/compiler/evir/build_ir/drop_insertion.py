@@ -146,6 +146,130 @@ def _lock_let(s) -> "_LockLet":
     )
 
 
+# A STATUS MATCH ARM'S READ BINDING is the same kind of obligation. `WHEN FAILURE(msg)`
+# builds `msg` as a String from the STATUS's 128 message bytes at the arm's entry, so it
+# is an owned local declared at the top of the arm body and going out of scope at the
+# arm's end. It rides the arm's frame like a declared local, and every rule above places
+# it: the exit drops of a RETURN / BREAK / CONTINUE leaving the arm, the arm's trailing
+# drops, the pad of every statement in it, MOVE-OUT exclusion (`String kept := msg`), and
+# the fresh-binding discard on each entry to the arm. An arm that binds but never reads
+# (`bind_read` False) builds nothing and owes nothing, so it stands nothing in the frame.
+# A RECOVER's read binding stands the same way, as a `_RecoverLet` (below).
+@dataclass(frozen=True)
+class _BindLet(ir.IrLet):
+    """A STATUS MATCH arm's read binding standing in the arm's frame as a local. Never
+    emitted; its drop is an ordinary owned `IrDrop` of `bind_name`."""
+
+
+def _bind_lets(arm) -> tuple:
+    """Does:    builds the implicit local that stands for a STATUS MATCH arm's read binding in
+             the arm's frame.
+    When:    _rebuild_nested, giving each IrMatch arm body its region's `slot_lets`.
+    Expects: arm: an IrMatchArm.
+    Returns: a 1-tuple holding a DEEP _BindLet named `bind_name`, typed `bind_type`, with an
+             EMPTY init, spanned at the arm body's first statement; an empty tuple when the
+             arm binds nothing, never reads its binding, or carries no bind type (every
+             non-STATUS arm).
+    Mutates: nothing.
+    Fails:   returns an empty tuple whenever nothing is owed.
+    Errors:  never.
+    """
+    if not (arm.bind_name and arm.bind_read and arm.bind_type is not None):
+        return ()
+    # `init` is never read for a binding (it is not emitted); EMPTY of the String type
+    # fills the required field honestly rather than with a None it does not admit.
+    span = getattr(arm.body[0], "span", None) if arm.body else None
+    span = ir.Span() if span is None else span
+    return (
+        _BindLet(
+            name=arm.bind_name,
+            type=arm.bind_type,
+            init=ir.IrEmpty(type=arm.bind_type, span=span),
+            kind=ir.AssignKind.DEEP,
+            span=span,
+        ),
+    )
+
+
+# A RECOVER that reads its binding OWNS the Error it caught, as a local of the handler
+# bound at its entry (translate/REQUEST_recover_binding_drop.md): dropped where the
+# handler falls through, ahead of every exit that leaves it, and in the pad of every
+# statement in it; a move out of it ends its ownership like any local's. The C++
+# backend never needed this — `EvRaised`'s destructor drops the object however the
+# catch block ends — but LLVM has no destructors. Its drop goes through the object's
+# TAG (`drop_dispatch`), because `RECOVER (Error e)` may hold a `MathError` and the
+# static type's `_drop` would tear down the wrong class. A binding that is never read
+# stands nothing here: translate drops that Error before the handler runs (gh #318).
+@dataclass(frozen=True)
+class _RecoverLet(ir.IrLet):
+    """A RECOVER's read binding standing in the handler's frame as a local. Never
+    emitted; its drop is an owned `IrDrop` of `bind_name` through the object's tag."""
+
+
+def _recover_lets(c) -> tuple:
+    """Does:    builds the implicit local that stands for a RECOVER's read binding in the
+             handler's frame.
+    When:    _rebuild_nested, giving each IrRecover body its _TRY region's `slot_lets`.
+    Expects: c: an IrRecover.
+    Returns: a 1-tuple holding a DEEP _RecoverLet named `bind_name`, typed `bind_type`, with
+             an EMPTY init, spanned at the clause; an empty tuple when the clause binds
+             nothing, never reads its binding, or carries no bind type.
+    Mutates: nothing.
+    Fails:   returns an empty tuple whenever nothing is owed.
+    Errors:  never.
+    """
+    if not (c.bind_name and c.bind_read and c.bind_type is not None):
+        return ()
+    span = c.span if c.span is not None else ir.Span()
+    return (
+        _RecoverLet(
+            name=c.bind_name,
+            type=c.bind_type,
+            init=ir.IrEmpty(type=c.bind_type, span=span),
+            kind=ir.AssignKind.DEEP,
+            span=span,
+        ),
+    )
+
+
+# A FOR IN's ITERATOR is a temporary of the LOOP (translate/REQUEST_for_in_protocol.md):
+# `iterator()` builds it before the first `hasNext()`, and it is owed a drop however the
+# loop ends. So it stands in the ENCLOSING frame — not the body's, which is entered once
+# per iteration — from the loop statement on: in the loop's own pad (its `hasNext()` /
+# `next()` can unwind; the slot starts EMPTY, so a drop before `iterator()` ran is the
+# null check's no-op), in every pad inside the body, and in the drops of every jump that
+# leaves the enclosing frame (a RETURN, a labelled BREAK past the loop). A bare BREAK
+# stops at the loop body and lands after the loop, where the loop's own drop is placed;
+# then it leaves the frame, so nothing later drops it again.
+@dataclass(frozen=True)
+class _IterLet(ir.IrLet):
+    """A FOR IN's iterator standing in the enclosing frame while its loop runs. Never
+    emitted; its drop is an ordinary owned `IrDrop` of `iter_temp`."""
+
+
+def _iter_let(s) -> "_IterLet | None":
+    """Does:    builds the implicit local that stands for a FOR IN's iterator.
+    When:    _insert_body, at a FOR IN loop, before the loop's pad is stamped.
+    Expects: s: an IrLoop.
+    Returns: a DEEP _IterLet named `iter_temp`, typed `iter_type`, with an EMPTY init,
+             spanned at the loop; None for any other loop, a FOR IN that states no
+             iterator, and an iterator that owns nothing (a value class).
+    Mutates: nothing.
+    Fails:   returns None whenever nothing is owed.
+    Errors:  never.
+    """
+    if not (isinstance(s, ir.IrLoop) and s.iter_temp and s.iter_type is not None):
+        return None
+    let = _IterLet(
+        name=s.iter_temp,
+        type=s.iter_type,
+        init=ir.IrEmpty(type=s.iter_type, span=s.span),
+        kind=ir.AssignKind.DEEP,
+        span=s.span,
+    )
+    return let if _droppable(let) else None
+
+
 def _slot_key(temp: str, i: int) -> str:
     """Does:    spells the frame name of slot `i` of the pipe temp `temp`.
     When:    _slot_lets and _slot_reads, so a slot's declaration and its read name the same
@@ -510,11 +634,12 @@ def _drops_for(let, skip, idx, span, marked: bool = False) -> list:
              struct — each object it still holds.
     When:    _exit_drops, _pad_for, _insert_body (a scope's end, a `WHILE NOT` loop's slots)
              and _insert_branching.
-    Expects: let: a frame entry (an IrLet, _SlotLet or _LockLet). skip: whole names and
-             field paths already moved out. idx: the method index. span: each drop's span.
-             marked: True when the local carries a storage-end marker (_marks_scope).
-    Returns: one slot IrDrop for a _SlotLet; one IrSynchRelease for a _LockLet; one IrDrop
-             for a droppable local (non-owning for a `=@`); otherwise an IrDrop per held
+    Expects: let: a frame entry (an IrLet, _SlotLet, _LockLet, _BindLet or _RecoverLet). skip: whole
+             names and field paths already moved out. idx: the method index. span: each
+             drop's span. marked: True when the local carries a storage-end marker
+             (_marks_scope).
+    Returns: one slot IrDrop for a _SlotLet; one IrSynchRelease for a _LockLet; one
+             dispatched IrDrop for a _RecoverLet; one IrDrop for a droppable local (non-owning for a `=@`); otherwise an IrDrop per held
              object not moved out, then, when `marked`, a non-owning marker for the struct's
              own storage.
     Mutates: nothing.
@@ -530,6 +655,8 @@ def _drops_for(let, skip, idx, span, marked: bool = False) -> list:
         return [
             ir.IrSynchRelease(sync_id=let.sync_id, release_symbol=let.release_symbol, span=span)
         ]
+    if isinstance(let, _RecoverLet):  # the caught Error: torn down through its tag
+        return [ir.IrDrop(var=let.name, type=let.type, span=span, drop_dispatch=True)]
     if _droppable(let):
         return [_drop(let.name, let.type, span, owns=let.kind is not ir.AssignKind.REFBIND)]
     held = [
@@ -674,8 +801,13 @@ class _Region(NamedTuple):
     # A TRY BODY only (never its RECOVER / FINALLY, whose TRY does not catch what
     # they raise): the `_Handler` a pad stopping here catches with.
     handler: "_Handler | None" = None
-    # The SUCCESS body of a pipe statement: the owned slots it owns as implicit
-    # locals declared at its top (`_slot_lets`).
+    # A TRY BODY or RECOVER body of a TRY that has a FINALLY (never the FINALLY
+    # itself, which its own TRY does not re-run): `(try_id, pad_id)` of that TRY, the
+    # FINALLY a pad stopping here runs and the pad the unwind goes to after it.
+    finally_of: tuple[int, int | None] | None = None
+    # The implicit locals declared at the body's top: a pipe statement's SUCCESS body
+    # owns its owned slots (`_slot_lets`), a SYNCHRONIZED body its lock (`_lock_let`),
+    # a STATUS MATCH arm its read binding (`_bind_lets`).
     slot_lets: tuple = ()
 
 
@@ -1123,7 +1255,8 @@ def _exit_drops(stack, s, ctx, leaves=None) -> list:
             # drop audit: `String.view`/`ByteBuffer.view`/`StringView.view`.)
             if let.kind is not ir.AssignKind.REFBIND and let.name in skip:
                 continue
-            if isinstance(let, (_SlotLet, _LockLet)):  # a pipe slot / a lock: named apart
+            # a pipe slot / a lock: named apart; a RECOVER binding: dropped through its tag
+            if isinstance(let, (_SlotLet, _LockLet, _RecoverLet)):
                 out.extend(_drops_for(let, skip, ctx.idx, s.span))
                 continue
             out.append(
@@ -1482,7 +1615,9 @@ def _pad_for(stack, ctx, temps=()) -> int | None:
              IrDrops, in creation order.
     Returns: the pad's `pad_id`.
     Mutates: ctx.pads, gaining an IrCleanupPad (a CATCH pad, with the TRY's handler facts,
-             when the walk stops at a TRY body) when none has this key: the stop frame's
+             when the walk stops at a TRY body; stating the TRY's FINALLY and the pad after
+             it, when it stops at the body or a RECOVER body of a TRY with a FINALLY) when
+             none has this key: the stop frame's
              serial when it dispatches or belongs to another function, the live
              declarations' serials, and the temporaries' names.
     Fails:   returns None when the unwinder has nothing to do here: no live owned local, no
@@ -1547,6 +1682,12 @@ def _pad_for(stack, ctx, temps=()) -> int | None:
                 span=h.span,
                 catch_all=h.catch_all,
             )
+        f = stop.region.finally_of if (in_try and stop is not None) else None
+        if f is not None:
+            # The TRY's FINALLY runs on the way out — after the drops, and on a
+            # catching row only when no clause matches — then the unwind goes on to
+            # the TRY statement's own pad (`on_no_match`'s value on a catching row).
+            pad = dc.replace(pad, finally_try_id=f[0], then_pad=f[1])
         ctx.pads[key] = pad
     return pad.pad_id
 
@@ -1624,20 +1765,35 @@ def _rebuild_nested(s, fn):
     elif isinstance(s, ir.IrMatch):
         out = dc.replace(
             s,
-            arms=tuple(dc.replace(a, body=fn(a.body, _PLAIN)) for a in s.arms),
+            # A STATUS arm that reads its binding owns it, as a local of the arm
+            # (`_bind_lets`); every other arm's region is plain.
+            arms=tuple(
+                dc.replace(a, body=fn(a.body, _PLAIN._replace(slot_lets=_bind_lets(a))))
+                for a in s.arms
+            ),
             default_body=opt(s.default_body),
         )
     elif isinstance(s, ir.IrTry):
-        # F4 — `IrRecover.bind_name` is NOT a frame local: `catch (E& name)` borrows
-        # the EH runtime's object and owes no teardown. It is a field on the clause,
-        # not an `IrLet` in the body, so it stays out of every frame by construction.
+        # A RECOVER that READS its binding owns the caught Error as a local of the
+        # handler (`_recover_lets`). F4 held that the binding borrows the EH runtime's
+        # object and owes nothing — true of the C++ backend, where `EvRaised`'s
+        # destructor drops it, and false under LLVM, which has no destructor to lean on.
         #
         # All three bodies are `_TRY` regions: a pad inside one stops at the TRY.
         # Only the BODY's catches with the RECOVERs; a stamped TRY says so.
         out = dc.replace(
             s,
-            body=fn(s.body, _TRY._replace(handler=_handler(s))),
-            catches=tuple(dc.replace(c, body=fn(c.body, _TRY)) for c in s.catches),
+            body=fn(s.body, _TRY._replace(handler=_handler(s), finally_of=_finally_of(s))),
+            catches=tuple(
+                dc.replace(
+                    c,
+                    body=fn(
+                        c.body,
+                        _TRY._replace(slot_lets=_recover_lets(c), finally_of=_finally_of(s)),
+                    ),
+                )
+                for c in s.catches
+            ),
             finally_body=opt(s.finally_body, _TRY),
             catch_all=opt(s.catch_all, _TRY),
         )
@@ -1680,6 +1836,23 @@ def _handler(s) -> "_Handler | None":
         span=s.catches[0].span if s.catches else s.span,
         catch_all=s.catch_all is not None,
     )
+
+
+def _finally_of(s) -> tuple[int, int | None] | None:
+    """Does:    gathers the FINALLY facts a pad stopping at a TRY body or RECOVER body needs.
+    When:    _rebuild_nested, building an IrTry body's and each RECOVER body's _TRY region.
+    Expects: s: an IrTry.
+    Returns: `(try_id, pad_id)`: the TRY whose FINALLY the unwind runs, and the TRY
+             statement's own pad, where the unwind continues after it (None: resume out of
+             the function).
+    Mutates: nothing.
+    Fails:   returns None before _insert_body numbers the TRY, on the strip / unstamp walks
+             (which clear the number first), and for a TRY with no FINALLY.
+    Errors:  never.
+    """
+    if s.try_id is None or s.finally_body is None:
+        return None
+    return (s.try_id, s.pad_id)
 
 
 def _owned_param_lets(params, span=None) -> list:
@@ -1790,6 +1963,14 @@ def _insert_body(stmts, region=_PLAIN, stack=None, ctx=None, params=(), params_s
         # drops-only body back into None for the C++ view).
         if isinstance(s, ir.IrPipeIf) and s.negated and s.else_body is None and any(s.slot_owns):
             s = dc.replace(s, else_body=())
+        # A FOR IN's iterator enters the frame BEFORE the loop's own stamp, so the loop's
+        # pad and every pad and exit inside it hold it (`_IterLet`).
+        iter_let = _iter_let(s)
+        if iter_let is not None:
+            ctx.moved.discard(iter_let.name)
+            ctx.lets += 1
+            frame.lets.append(iter_let)
+            frame.decls.append(ctx.lets)
         # THE UNWIND STAMP — before recursing, so a compound statement's pad covers
         # its own expressions (a condition, an iterable) in the scope they run in.
         # `IrUnreachable` aborts without unwinding; an `IrDrop` is never input here.
@@ -1824,6 +2005,12 @@ def _insert_body(stmts, region=_PLAIN, stack=None, ctx=None, params=(), params_s
         else:
             s = _rebuild_nested(s, sub)
         out.append(s)
+        if iter_let is not None:
+            # the loop's end, where a BREAK out of it lands too; then out of the frame
+            out.extend(_drops_for(iter_let, set(), ctx.idx, s.span))
+            at = next(i for i, x in enumerate(frame.lets) if x is iter_let)
+            del frame.lets[at]
+            del frame.decls[at]
         if isinstance(s, ir.IrPipeWhile) and s.negated:
             # `WHILE NOT call()` EXITS on success: no branch can bind the value, so
             # it is dropped as the loop ends. A BREAK leaves on FAILURE, where the

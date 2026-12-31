@@ -8,6 +8,15 @@
 
 MODULE ENVZN
 
+// The first byte of src[start, n) in the set of setLen bytes (or below `below`; 0
+// for none), or not in it; n when there is none. The index is absolute, from src.
+// EV_bytescan.{c,h}; Json binds the same two functions (ByteScanner.ev). The
+// names `n` and `setLen` are length names, so the call checks n against src's
+// length and setLen against set's (I.N.ii); a bare `k` would not be one.
+FOREIGN BIND ev_bytescan_first_in(binary[] src, int64 start, int64 n, binary[] set, int64 setLen, binary below) RETURNS int64
+FOREIGN BIND ev_bytescan_first_not_in(binary[] src, int64 start, int64 n, binary[] set, int64 setLen) RETURNS int64
+
+
 /// A non-owning, read-only window on part of a byte array, the byte
 /// counterpart of StringView. Choose it to search or scan a ByteBuffer, or
 /// part of one, without copying.
@@ -17,8 +26,8 @@ MODULE ENVZN
 /// source must outlive the view and must not change while the view is live.
 FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
 
-    // One slot per possible byte value: the skip and membership tables are
-    // indexed by the byte itself.
+    // One slot per possible byte value: find's skip table is indexed by the
+    // byte itself.
     PRIVATE CONSTANT int64 SKIP_TABLE_SIZE = 256
 
     PRIVATE REFERENCE binary[] source
@@ -249,8 +258,12 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     /// Cost:    O(n + k), k the length of set.
     /// Fails:   STATUS FAILURE when no byte of set occurs.
     METHOD find_first_of(REFERENCE binary[] set) RETURNS (int64 index | STATUS s) {
-        IF firstMatch(set, TRUE) THEN {
-            index = $RETURNED
+        // The window [.start, end) lies inside .source (INIT checked it), so the
+        // search reads nothing outside it.
+        int64 end = .start + .length
+        int64 at = FOREIGN::ev_bytescan_first_in(.source, .start, end, set, set.length, 0)
+        IF at < end THEN {
+            index = at - .start
             RETURN (index)
         }
         s = FAILURE("ByteBufferView.find_first_of: no set member found")
@@ -261,8 +274,10 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     ///
     /// Fails:   STATUS FAILURE when every byte is in set.
     METHOD find_first_not_of(REFERENCE binary[] set) RETURNS (int64 index | STATUS s) {
-        IF firstMatch(set, FALSE) THEN {
-            index = $RETURNED
+        int64 end = .start + .length
+        int64 at = FOREIGN::ev_bytescan_first_not_in(.source, .start, end, set, set.length)
+        IF at < end THEN {
+            index = at - .start
             RETURN (index)
         }
         s = FAILURE("ByteBufferView.find_first_not_of: every byte is in the set")
@@ -315,28 +330,6 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (iter)
     }
 
-
-    /// Finds the first index whose membership in set equals wantMember, using a 256-entry table.
-    PRIVATE METHOD firstMatch(REFERENCE binary[] set, boolean wantMember) RETURNS (int64 index | STATUS s) {
-        int64[] inSet
-        FOR c = 0 UNTIL SKIP_TABLE_SIZE { 
-            inSet[c] = 0 
-        }
-        int64 sn = set.length
-        FOR k = 0 UNTIL sn {
-            inSet[set[k] INTO int64] = 1
-        }
-        int64 n = .length
-        FOR i = 0 UNTIL n {
-            boolean member = inSet[.source[.start + i] INTO int64] == 1
-            IF member == wantMember THEN {
-                index = i
-                RETURN (index)
-            }
-        }
-        s = FAILURE("ByteBufferView.firstMatch: no match")
-        RETURN (s)
-    }
 
     /// Whether needle matches at view-relative index at; the caller guarantees it fits.
     PRIVATE METHOD matchesAt(int64 at, REFERENCE binary[] needle) RETURNS boolean {

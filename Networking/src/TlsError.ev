@@ -1,12 +1,15 @@
-// TlsError.ev
+// TlsError.ev — the Error class for TLS failures.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
+/// An error raised for a TLS failure; it carries only a message.
 CLASS TlsError EXTENDS Error {
+    /// Creates the error with the message msg.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String msg) {
         SUPER(msg)
     }

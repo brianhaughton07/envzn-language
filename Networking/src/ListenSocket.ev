@@ -1,27 +1,37 @@
-// ListenSocket.ev
+// ListenSocket.ev — a listening TCP socket that binds, listens and accepts with a deadline.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// A listening TCP socket (design §4.2): bind + listen on host:port (port 0 =
-// any free port, read back by port()), and accept with a deadline. A timeout
-// is the distinct FAILURE("accept timed out"), so a caller polling for a stop
-// request can tell it from a real failure.
-//
-// accept() is not MODIFY: accepting changes only the kernel's queue, so a
-// pool job — whose start() may not change its fields (F15) — can accept on a
-// listener it holds. Every C call goes through Posix.
+/// A listening TCP socket: bind + listen on host:port (port 0 = any free
+/// port, read back by port()), and accept with a deadline. A timeout is the
+/// distinct FAILURE("accept timed out"), so a caller polling for a stop
+/// request can tell it from a real failure.
+///
+/// accept() is not MODIFY: accepting changes only the kernel's queue, so a
+/// pool job — whose start() may not change its fields — can accept on a
+/// listener it holds. Every C call goes through Posix.
 CLASS ListenSocket {
+    // The host to bind.
     PRIVATE String host
+    // The port asked for; 0 means any free port.
     PRIVATE int32 requestedPort
+    // The accept backlog passed to listen.
     PRIVATE int32 backlog
+    // The listening descriptor; -1 while not open.
     PRIVATE int32 fd
+    // The port actually bound; 0 while not open.
     PRIVATE int32 boundPort
+    // TRUE once close() has run, until the next open().
     PRIVATE boolean closed
 
+    /// Creates a listener for host:port with the given accept backlog.
+    ///
+    /// It does not bind until open().
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String host, int32 port, int32 backlog) {
         .host := DUPLICATE host
         .requestedPort = port
@@ -31,7 +41,14 @@ CLASS ListenSocket {
         .closed = FALSE
     }
 
-    // bind + listen; refused with the kernel's reason ("Address already in use").
+    /// Binds and listens, then reads the bound port back.
+    ///
+    /// A closed listener may be opened again.
+    ///
+    /// Fails:   STATUS FAILURE("listener is already open") when it is open;
+    ///          STATUS FAILURE with the kernel's reason ("Address already in
+    ///          use", …) when bind or listen fails; STATUS FAILURE when the
+    ///          bound port cannot be read, after which the listener is closed.
     MODIFY METHOD open() RETURNS STATUS {
         IF .fd >= 0 THEN { RETURN (FAILURE("listener is already open")) }
         IF Posix.openListener(.host, .requestedPort, .backlog) THEN { .fd = $RETURNED }
@@ -47,21 +64,37 @@ CLASS ListenSocket {
         RETURN (SUCCESS)
     }
 
-    // The bound port once open() succeeded; 0 before.
+    /// The bound port once open() succeeded.
+    ///
+    /// Returns: 0 before open() and after close().
+    /// Fails:   never.
     METHOD port() RETURNS int32 {
         RETURN (.boundPort)
     }
 
-    // One connection within timeoutMillis, as a connected Socket that owns
-    // its descriptor from here.
+    /// One connection accepted within timeoutMillis.
+    ///
+    /// Returns: a connected Socket that owns its descriptor from here.
+    /// Fails:   STATUS FAILURE("listener is closed") or FAILURE("listener is
+    ///          not open") without a descriptor; STATUS FAILURE("accept timed
+    ///          out") when nothing arrives in time; STATUS FAILURE("accept:
+    ///          poll: <why>") when the wait itself fails; STATUS
+    ///          FAILURE("accept: <why>") when accept fails.
     METHOD accept(int32 timeoutMillis) RETURNS (Socket s | STATUS st) {
         IF .fd < 0 THEN {
             IF .closed THEN { st = FAILURE("listener is closed") }
             ELSE { st = FAILURE("listener is not open") }
             RETURN (st)
         }
-        IF NOT Posix.waitReadable(.fd, timeoutMillis) THEN {
-            st = FAILURE("accept timed out")
+        IF Posix.waitReadable(.fd, timeoutMillis) THEN {
+            boolean pending := $RETURNED
+            IF NOT pending THEN {
+                st = FAILURE("accept timed out")
+                RETURN (st)
+            }
+        }
+        ELSE {
+            st = FAILURE(("accept: $1")->format($ERR_MESSAGE), $ERR_CODE)
             RETURN (st)
         }
         IF Posix.acceptOne(.fd) THEN {
@@ -75,7 +108,9 @@ CLASS ListenSocket {
         }
     }
 
-    // Stops listening; accept() fails from here on.
+    /// Stops listening; accept() fails from here on until open() again.
+    ///
+    /// Fails:   never.
     MODIFY METHOD close() {
         Posix.closeFd(.fd)
         .fd = -1
@@ -83,7 +118,11 @@ CLASS ListenSocket {
         .closed = TRUE
     }
 
-    // F14: a CLEANUP may call a namespace method; closeFd ignores -1.
+    /// Closes the listening descriptor if it is still open.
+    ///
+    /// A CLEANUP may call a namespace method; closeFd ignores -1.
+    ///
+    /// Fails:   never.
     CLEANUP {
         Posix.closeFd(.fd)
     }

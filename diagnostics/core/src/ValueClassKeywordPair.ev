@@ -1,0 +1,53 @@
+// diagnostics / core / src/ValueClassKeywordPair.ev — ported from smokes_archived/valueClassKeywordSmoke/Pair.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+/// A generic VALUE CLASS. Strict when K,V are primitive (inline _ValueArray);
+/// managed when K is a class (e.g. String key → owning handle field, the compiler
+/// synthesizes the deep-copy ctor). IMPLEMENTS Cloneable so it can be an Array[T]
+/// element (the dict's CollisionNode shape).
+TEMPLATE: GIVEN TYPES K, V;
+            K IS (Hashable AND Equatable[K] AND Cloneable);
+            V IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+VALUE CLASS ValueClassKeywordPair[K, V] IMPLEMENTS Cloneable {
+    INTERNAL K key
+    INTERNAL V val
+
+    // An array slot is default-constructed (I.J.vi(e), E1159).
+    INIT() {
+        K k0
+        V v0
+        .key := k0
+        .val := v0
+    }
+
+    INIT(K k, V v) {
+        .key := k
+        .val := v
+    }
+
+    METHOD value() RETURNS V {
+        V v2 := DUPLICATE .val
+        RETURN (v2)
+    }
+
+    METHOD matches(REFERENCE K other) RETURNS boolean {
+        WHEN K IMPLEMENTS Equatable[K] {
+            RETURN (.key->equals(other))
+        }
+        ELSE {
+            RETURN (.key == other)
+        }
+    }
+
+    METHOD clone() RETURNS ValueClassKeywordPair[K, V] {
+        K k2 := DUPLICATE .key
+        V v2 := DUPLICATE .val
+        ValueClassKeywordPair[K, V] result := CREATE ValueClassKeywordPair[K, V](k2, v2)
+        RETURN (result)
+    }
+}

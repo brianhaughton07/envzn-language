@@ -7,22 +7,33 @@
 // One place for the wire text of dates and timestamps, shared by CSV inference
 // (`CsvSource`), canonical writing (`TemporalColumn`) and, later, cloud result
 // sets. Parsing rides the kernel's `DateTimeFactory->parseDateTime` for the
-// calendar arithmetic and range checks; this file only recognises the shapes
+// calendar arithmetic and range checks; this file only recognizes the shapes
 // and handles the zone suffix the kernel pattern language has no token for.
 //
-// Shapes recognised:
+// Shapes recognized:
 //   date       YYYY-MM-DD
 //   timestamp  YYYY-MM-DDTHH:MM:SS[.fff]          → zone class NTZ (no zone)
 //              YYYY-MM-DDTHH:MM:SS[.fff]Z         → LTZ (a true instant)
 //              YYYY-MM-DDTHH:MM:SS[.fff]±HH:MM    → TZ  (instant + offset)
 // Fractions are exactly three digits (the kernel's `SSS`); any other width is
-// not a recognised shape and stays text.
+// not a recognized shape and stays text.
 MODULE Data
 
+/// The ISO-8601 text of dates, times and timestamps: recognizing the shapes,
+/// parsing them into a temporal column's int64 units, and writing them back.
 NAMESPACE Iso8601 {
-    /// Zone class of a timestamp cell: 0 = not a timestamp shape, 2 = no zone
-    /// (NTZ), 3 = `Z` (LTZ), 4 = `±HH:MM` offset (TZ). The codes match
-    /// `TemporalKind`'s order so callers can `MATCH` on the kind they build.
+    /// The zone class of a timestamp cell, or 0 when it is not a timestamp shape.
+    ///
+    /// Codes: 0 = not a timestamp shape, 2 = no zone (NTZ), 3 = `Z` (LTZ), 4 =
+    /// `±HH:MM` offset (TZ). The codes match `TemporalKind`'s order so callers can
+    /// `MATCH` on the kind they build.
+    ///
+    /// An offset must be in RFC 3339's range — hours 00-23, minutes 00-59 — or the
+    /// cell is not a timestamp (class 0): `+99:99` would otherwise move the instant by
+    /// days. The calendar fields are left to `parseWallMs`.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD zoneClassOf(REFERENCE String text) RETURNS int64 {
         int64 len = text->length()
         IF len < 19 THEN {
@@ -66,12 +77,19 @@ NAMESPACE Iso8601 {
             IF NOT digitsAt(text, at + 4, 2) THEN {
                 RETURN (0)
             }
+            IF (twoDigitsAt(text, at + 1) > 23) OR (twoDigitsAt(text, at + 4) > 59) THEN {
+                RETURN (0)
+            }
             RETURN (4)
         }
         RETURN (0)
     }
 
     /// Whether the first 19 code points are `dddd-dd-dd` `T` `dd:dd:dd`.
+    ///
+    /// Expects: text has at least 19 code points.
+    /// Cost:    O(1).
+    /// Fails:   PANIC IndexOutOfBoundsError when text ends before a check fails.
     PRIVATE METHOD wallShapeAt(REFERENCE String text) RETURNS boolean {
         IF NOT digitsAt(text, 0, 4) THEN {
             RETURN (FALSE)
@@ -106,6 +124,12 @@ NAMESPACE Iso8601 {
         RETURN (digitsAt(text, 17, 2))
     }
 
+    /// Whether the count code points from start are all ASCII digits.
+    ///
+    /// Expects: start ..< start + count lies within text.
+    /// Cost:    O(count).
+    /// Fails:   PANIC IndexOutOfBoundsError when it reads past the end of text
+    ///          before finding a non-digit.
     PRIVATE METHOD digitsAt(REFERENCE String text, int64 start, int64 count) RETURNS boolean {
         int64 k = start
         int64 stop = start + count
@@ -119,7 +143,12 @@ NAMESPACE Iso8601 {
         RETURN (TRUE)
     }
 
-    /// Whether the cell is exactly `YYYY-MM-DD`.
+    /// Whether the cell is exactly `YYYY-MM-DD` in shape.
+    ///
+    /// The date itself is not checked.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD isDateShape(REFERENCE String text) RETURNS boolean {
         IF text->length() != 10 THEN {
             RETURN (FALSE)
@@ -139,7 +168,11 @@ NAMESPACE Iso8601 {
         RETURN (digitsAt(text, 8, 2))
     }
 
-    /// `YYYY-MM-DD` → days since 1970-01-01 (FAILURE on a bad calendar date).
+    /// Parses `YYYY-MM-DD` into days since 1970-01-01.
+    ///
+    /// Cost:    O(length of text).
+    /// Fails:   STATUS FAILURE when text does not match `YYYY-MM-DD` exactly or
+    ///          names a date that does not exist.
     METHOD parseDate(REFERENCE String text) RETURNS (int64 days | STATUS s) {
         String pattern := "YYYY-MM-DD"
         String copy := text->clone()
@@ -154,8 +187,16 @@ NAMESPACE Iso8601 {
         }
     }
 
-    /// The wall clock of a timestamp cell (any zone class), read as if UTC, in
-    /// epoch millis. The zone suffix is ignored here — see `offsetMinutesOf`.
+    /// The wall clock of a timestamp cell (any zone class), read as if UTC, in epoch millis.
+    ///
+    /// The zone suffix is ignored here — see `offsetMinutesOf`.
+    ///
+    /// Expects: zoneClassOf(text) != 0.
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when a field is out of range or names a day its
+    ///          month lacks; PANIC IndexOutOfBoundsError when text is shorter
+    ///          than 19 code points, or has a `.` at index 19 and is shorter
+    ///          than 23.
     METHOD parseWallMs(REFERENCE String text) RETURNS (int64 ms | STATUS s) {
         int64 len = text->length()
         boolean hasFraction = FALSE
@@ -182,13 +223,17 @@ NAMESPACE Iso8601 {
         }
     }
 
-    /// The `±HH:MM` suffix of a zone-class-4 cell in minutes (0 for any other).
+    /// The `±HH:MM` suffix of a zone-class-4 cell in minutes, negative west of UTC.
+    ///
+    /// Returns: the offset for a zone-class-4 cell; 0 for any other text (no
+    ///          offset, `Z`, or not a timestamp), which it checks itself.
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD offsetMinutesOf(REFERENCE String text) RETURNS int32 {
-        int64 len = text->length()
-        IF len < 6 THEN {
+        IF zoneClassOf(text) != 4 THEN {
             RETURN (0)
         }
-        int64 at = len - 6
+        int64 at = text->length() - 6
         char32 sign = text[at]
         IF (sign != 0x2B) AND (sign != 0x2D) THEN {
             RETURN (0)
@@ -202,6 +247,13 @@ NAMESPACE Iso8601 {
         RETURN (total)
     }
 
+    /// The two-digit number at code points at and at + 1.
+    ///
+    /// The code points are not checked to be digits.
+    ///
+    /// Expects: both code points are ASCII digits.
+    /// Cost:    O(1).
+    /// Fails:   PANIC IndexOutOfBoundsError when at + 1 is past the end of text.
     PRIVATE METHOD twoDigitsAt(REFERENCE String text, int64 at) RETURNS int32 {
         char32 a = text[at]
         char32 b = text[at + 1]
@@ -212,14 +264,23 @@ NAMESPACE Iso8601 {
 
     // ── writing ──────────────────────────────────────────────────────────
 
-    /// Days since epoch → `YYYY-MM-DD`.
+    /// Formats days since epoch as `YYYY-MM-DD`.
+    ///
+    /// Expects: the day falls in years 1 to 9999; nothing checks it.
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD formatDate(int64 days) RETURNS String {
         DateTime dt := CREATE DateTime(days * 86400000)
         String pattern := "YYYY-MM-DD"
         RETURN (dt->format(pattern))
     }
 
-    /// Millis of day → `HH:MM:SS`, with `.fff` only when the millis are non-zero.
+    /// Formats millis of day as `HH:MM:SS`, with `.fff` only when the millis are non-zero.
+    ///
+    /// Expects: 0 <= millisOfDay < 86400000; nothing checks it. A larger value
+    ///          prints an hour past 23.
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD formatTime(int64 millisOfDay) RETURNS String {
         int64 ms = floorMod(millisOfDay, 1000)
         int64 totalSeconds = floorDiv(millisOfDay, 1000)
@@ -240,7 +301,13 @@ NAMESPACE Iso8601 {
         RETURN (out->toString())
     }
 
-    /// A wall clock (epoch millis read as UTC) → `YYYY-MM-DDTHH:MM:SS[.fff]`.
+    /// Formats a wall clock (epoch millis read as UTC) as `YYYY-MM-DDTHH:MM:SS[.fff]`.
+    ///
+    /// The `.fff` appears only when the millis are non-zero.
+    ///
+    /// Expects: the instant falls in years 1 to 9999; nothing checks it.
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD formatWall(int64 ms) RETURNS String {
         DateTime dt := CREATE DateTime(ms)
         String pattern := "YYYY-MM-DDTHH:mm:ss"
@@ -250,7 +317,10 @@ NAMESPACE Iso8601 {
         RETURN (dt->format(pattern))
     }
 
-    /// Offset minutes → `±HH:MM`.
+    /// Formats offset minutes as `±HH:MM`; zero writes `+00:00`.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   never.
     METHOD formatOffset(int32 minutes) RETURNS String {
         int32 mag = minutes
         DynamicString out := CREATE DynamicString()
@@ -269,6 +339,11 @@ NAMESPACE Iso8601 {
         RETURN (out->toString())
     }
 
+    /// v in decimal, zero-padded to at least two digits.
+    ///
+    /// Expects: v >= 0.
+    /// Cost:    O(1).
+    /// Fails:   never.
     PRIVATE METHOD pad2(int64 v) RETURNS String {
         IF v < 10 THEN {
             RETURN (("0$1")->format(v))
@@ -276,6 +351,11 @@ NAMESPACE Iso8601 {
         RETURN (v INTO String)
     }
 
+    /// v in decimal, zero-padded to at least three digits.
+    ///
+    /// Expects: v >= 0.
+    /// Cost:    O(1).
+    /// Fails:   never.
     PRIVATE METHOD pad3(int64 v) RETURNS String {
         IF v < 10 THEN {
             RETURN (("00$1")->format(v))
@@ -286,8 +366,13 @@ NAMESPACE Iso8601 {
         RETURN (v INTO String)
     }
 
-    /// Division rounding toward negative infinity (a pre-1970 instant divides
-    /// into a negative day count without drifting by one).
+    /// Division rounding toward negative infinity.
+    ///
+    /// A pre-1970 instant divides into a negative day count without drifting by one.
+    ///
+    /// Expects: b != 0; nothing checks it.
+    /// Cost:    O(1).
+    /// Fails:   never when b != 0.
     METHOD floorDiv(int64 a, int64 b) RETURNS int64 {
         int64 q = a / b
         IF ((a % b) != 0) AND ((a < 0) != (b < 0)) THEN {
@@ -296,7 +381,13 @@ NAMESPACE Iso8601 {
         RETURN (q)
     }
 
-    /// The non-negative remainder that pairs with `floorDiv`.
+    /// The remainder that pairs with `floorDiv`.
+    ///
+    /// It takes b's sign, so it is non-negative for a positive b.
+    ///
+    /// Expects: b != 0; nothing checks it.
+    /// Cost:    O(1).
+    /// Fails:   never when b != 0.
     METHOD floorMod(int64 a, int64 b) RETURNS int64 {
         RETURN (a - (floorDiv(a, b) * b))
     }

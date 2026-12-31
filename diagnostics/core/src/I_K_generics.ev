@@ -1,0 +1,103 @@
+// diagnostics / core / src/I_K_generics.ev — Part I.K.ix, template qualifier
+// expressions: a constrained type parameter, and WHEN K IMPLEMENTS narrowing
+// at compile time, with both arms shown reachable.
+// (Decision 1, 2026-10-17: the non-sample cases of I.K.ix are level 2.)
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIKGenerics {
+    INIT() { }
+
+    // I.K.ix — one instantiation cannot show a compile-time dispatch: it
+    // always lands on the same arm. So CoreBox[CoreTag] (CoreLabelled) takes
+    // the WHEN arm and CoreBox[CoreItem] (not) takes the ELSE arm.
+    METHOD core_I_K_ix_whenImplementsBothArms(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ix WHEN K IMPLEMENTS takes each arm by type")
+        CoreTag tag := CREATE CoreTag("tagged")
+        CoreBox[CoreTag] labelled := CREATE CoreBox[CoreTag](tag)
+        r->expectString("CoreBox[CoreTag] takes the WHEN arm", labelled->describe(), "tagged")
+        CoreItem item := CREATE CoreItem(1)
+        CoreBox[CoreItem] bare := CREATE CoreBox[CoreItem](item)
+        r->expectString("CoreBox[CoreItem] takes the ELSE arm", bare->describe(), "unlabelled")
+    }
+
+    // I.K.ix — a template is type-preserving: what goes in as K comes out as K.
+    METHOD core_I_K_ix_typePreserving(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ix a template class preserves its element type")
+        CoreItem item := CREATE CoreItem(42)
+        CoreBox[CoreItem] box := CREATE CoreBox[CoreItem](item)
+        CoreItem out := box->copyOut()
+        r->expectInt("CoreItem in, CoreItem out", out->value(), 42)
+        Array[String] words := CREATE Array[String]()
+        $? := words->append("alpha")
+        $? := words->append("beta")
+        IF words[1] THEN {
+            REFERENCE String got =@ $=
+            r->expectString("Array[String] hands back a String", got, "beta")
+        }
+        ELSE {
+            r->fail("Array[String] hands back a String", "index 1 missing")
+        }
+    }
+
+    // I.K.ix — the same template instantiated over a primitive and a class.
+    METHOD core_I_K_ix_primitiveAndClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ix one template, primitive and class elements")
+        Array[int64] nums := CREATE Array[int64]()
+        $? := nums->append(10)
+        $? := nums->append(32)
+        int64 sum = 0
+        FOR n IN nums {
+            sum = sum + n
+        }
+        r->expectInt("Array[int64] sums", sum, 42)
+        Array[CoreItem] items := CREATE Array[CoreItem]()
+        $? := items->append(CREATE CoreItem(5))
+        r->expectInt("Array[CoreItem] holds one", items->size(), 1)
+    }
+
+    // Ported from smokes_archived/genericCloneInheritanceSmoke (I.K.ix).
+    METHOD core_I_K_ix_genericCloneInheritanceSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ix genericCloneInheritanceSmoke: clone through a generic parent keeps every field")
+        GenericCloneInheritanceHolder[int32] h := CREATE GenericCloneInheritanceHolder[int32](7)
+        GenericCloneInheritanceHolder[int32] hc := h->clone()
+
+        Tagged[int32] t := CREATE Tagged[int32](11, 2)
+        Tagged[int32] tc := t->clone()
+
+        Labelled[int32] l := CREATE Labelled[int32](13, 3, 5)
+        Labelled[int32] lc := l->clone()
+
+        r->expectInt("the base's clone keeps its value", hc->get(), 7)
+        r->expectInt("a subclass clone keeps the inherited value", tc->get(), 11)
+        r->expectInt("... and its own field", tc->tagOf(), 2)
+        r->expectInt("a grandchild clone keeps the inherited value", lc->get(), 13)
+        r->expectInt("... the parent's field", lc->tagOf(), 3)
+        r->expectInt("... and its own field", lc->rankOf(), 5)
+    }
+
+    // Ported from smokes_archived/genericCreateSmoke (I.K.ix).
+    METHOD core_I_K_ix_genericCreateSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ix genericCreateSmoke: CREATE T() in a method generic constructs the object (gh #365)")
+        r->expectInt("makeRead[Thing](7): the object was built and filled", Gen.makeRead[Thing](7), 7)
+        IF Gen.make[Thing](42) THEN {
+            Thing g := $=
+            r->expectInt("make[Thing](42) through the pipe return", g->read(), 42)
+        }
+        ELSE {
+            r->expectBool("make[Thing](42) succeeded", FALSE, TRUE)
+        }
+    }
+
+    // Ported from smokes_archived/genericSmoke (I.K.ix).
+    METHOD core_I_K_ix_genericSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ix genericSmoke: a template class over int32")
+        GenericCell[int32] c1 := CREATE GenericCell[int32](42, 7)
+        r->expectInt("the non-generic field", c1->getIdx(), 7)
+        r->expectInt("the T field", c1->getValue(), 42)
+    }
+}

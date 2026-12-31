@@ -1,0 +1,7 @@
+exit: 2
+error [EPM0109] cli:path-needs-folder: --path needs a folder
+  at the command line: epm add foo --path
+
+  Example:    epm add foo --path ""
+  Corrected:  epm add foo --path ../foo
+  See: epm/README.md §Examples

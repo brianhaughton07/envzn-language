@@ -1,0 +1,196 @@
+// diagnostics / core / src/I_D_conversions.ev — Part I.D.viii, conversion with
+// AS and INTO. INTO is lossless, AS is lossy; a total conversion yields a
+// value, a fallible one is pipe-XOR and must be consumed as a condition.
+// (Decision 1, 2026-10-17: the non-sample cases of I.D.viii are level 2.)
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIDConversions {
+    INIT() { }
+
+    // I.D.viii(b) — widening INTO is total.
+    METHOD core_I_D_viii_wideningInto(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii widening INTO is total")
+        int8 small = -100
+        int64 wide = small INTO int64
+        r->expectInt("int8 INTO int64 keeps the value and sign", wide, -100)
+        int32 i = 7
+        float64 f = i INTO float64
+        r->expectFloat("int32 INTO float64", f, 7.0, 0.0)
+    }
+
+    // I.D.viii(b)(e) — narrowing AS succeeds in range and refuses out of range.
+    METHOD core_I_D_viii_narrowingAs(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii narrowing AS is range-checked")
+        int64 fits = 120
+        IF (fits AS int8) THEN {
+            int8 got = $=
+            r->expectInt("120 AS int8", got, 120)
+        }
+        ELSE { r->fail("120 AS int8", "refused an in-range value") }
+        int64 tooBig = 300
+        boolean refused = FALSE
+        IF (tooBig AS int8) THEN { refused = FALSE }
+        ELSE { refused = TRUE }
+        r->expectBool("300 AS int8 is refused, not wrapped", refused, TRUE)
+        int64 negative = -1
+        boolean signRefused = FALSE
+        IF (negative AS uint32) THEN { signRefused = FALSE }
+        ELSE { signRefused = TRUE }
+        r->expectBool("-1 AS uint32 is refused", signRefused, TRUE)
+    }
+
+    // I.D.viii — float to integer is lossy: AS, and a non-finite value fails.
+    METHOD core_I_D_viii_floatToInt(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii float AS int truncates toward zero, in range")
+        float64 f = 7.9
+        IF (f AS int32) THEN {
+            int32 got = $=
+            r->expectInt("7.9 AS int32", got, 7)
+        }
+        ELSE { r->fail("7.9 AS int32", "refused an in-range value") }
+        float64 huge = 1.0e30
+        boolean refused = FALSE
+        IF (huge AS int32) THEN { refused = FALSE }
+        ELSE { refused = TRUE }
+        r->expectBool("1e30 AS int32 is refused", refused, TRUE)
+    }
+
+    // I.D.viii, I.D.vii(d) — text conversions: value INTO String is total;
+    // parsing String INTO a number is fallible.
+    METHOD core_I_D_viii_text(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii INTO String renders, String INTO T parses")
+        int32 n = 42
+        String s := n INTO String
+        r->expectString("42 INTO String", s, "42")
+        float64 tenth = 0.1
+        String t := tenth INTO String
+        r->expectString("0.1 INTO String is the shortest round trip", t, "0.1")
+        String digits = "-315"
+        IF (digits INTO int32) THEN {
+            int32 got = $=
+            r->expectInt("\"-315\" INTO int32", got, -315)
+        }
+        ELSE { r->fail("\"-315\" INTO int32", "parse failed") }
+        String junk = "12x"
+        boolean refused = FALSE
+        IF (junk INTO int32) THEN { refused = FALSE }
+        ELSE { refused = TRUE }
+        r->expectBool("\"12x\" INTO int32 is refused", refused, TRUE)
+    }
+
+
+
+    // Ported from smokes_archived/convWidenSmoke (I.D.viii).
+    METHOD core_I_D_viii_convWidenSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii convWidenSmoke")
+        ConvWidenTest t := CREATE ConvWidenTest()
+        t->runAll(r)
+    }
+
+    /// Did `s` parse as an int32? A pipe-XOR result is consumed with `IF`;
+    /// `IS VALID` is for absence on a class handle, not a fallible return (E6042).
+    METHOD radixParseParsesI32(REFERENCE String s) RETURNS boolean {
+        IF (s INTO int32) THEN { RETURN (TRUE) }
+        RETURN (FALSE)
+    }
+
+    METHOD radixParseParsesU32(REFERENCE String s) RETURNS boolean {
+        IF (s INTO uint32) THEN { RETURN (TRUE) }
+        RETURN (FALSE)
+    }
+
+    // Ported from smokes_archived/radixParseSmoke (I.D.viii).
+    METHOD core_I_D_viii_radixParseSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii radixParseSmoke: radix prefixes mirror the lexer")
+        IF ("0xFF" INTO int32) THEN {
+            int32 a = $RETURNED
+            r->expectInt("0xFF", a, 255)
+        }
+        ELSE { r->expectBool("0xFF parses", FALSE, TRUE) }
+        IF ("0XfF" INTO int32) THEN {
+            int32 b = $RETURNED
+            r->expectInt("0XfF mixed case", b, 255)
+        }
+        ELSE { r->expectBool("0XfF parses", FALSE, TRUE) }
+        IF ("0b1101" INTO int64) THEN {
+            int64 c = $RETURNED
+            r->expectInt("0b1101", c, 13)
+        }
+        ELSE { r->expectBool("0b1101 parses", FALSE, TRUE) }
+        IF ("-0x10" INTO int32) THEN {
+            int32 d = $RETURNED
+            r->expectInt("sign precedes prefix", d, -16)
+        }
+        ELSE { r->expectBool("-0x10 parses", FALSE, TRUE) }
+
+        r->beginSection("I.D.viii radixParseSmoke: underscores between digits, as in a literal")
+        IF ("1_000" INTO int32) THEN {
+            int32 e = $RETURNED
+            r->expectInt("1_000", e, 1000)
+        }
+        ELSE { r->expectBool("1_000 parses", FALSE, TRUE) }
+        IF ("0xFF_FF" INTO uint32) THEN {
+            uint32 f = $RETURNED
+            r->expectInt("0xFF_FF", f INTO int64, 65535)
+        }
+        ELSE { r->expectBool("0xFF_FF parses", FALSE, TRUE) }
+
+        r->beginSection("I.D.viii radixParseSmoke: NO octal — lexer parity, so a leading zero stays decimal")
+        IF ("010" INTO int32) THEN {
+            int32 g = $RETURNED
+            r->expectInt("010 is decimal 10", g, 10)
+        }
+        ELSE { r->expectBool("010 parses", FALSE, TRUE) }
+
+        r->beginSection("I.D.viii radixParseSmoke: MIN is reachable (was rejected as overflow before 2026-08-21)")
+        IF ("-2147483648" INTO int32) THEN {
+            int32 h = $RETURNED
+            r->expectInt("INT32_MIN", h, -2147483647 - 1)
+        }
+        ELSE { r->expectBool("INT32_MIN parses", FALSE, TRUE) }
+        IF ("-9223372036854775808" INTO int64) THEN {
+            int64 i = $RETURNED
+            r->expectInt("INT64_MIN", i, -9223372036854775807 - 1)
+        }
+        ELSE { r->expectBool("INT64_MIN parses", FALSE, TRUE) }
+        IF ("2147483647" INTO int32) THEN {
+            int32 j = $RETURNED
+            r->expectInt("INT32_MAX still ok", j, 2147483647)
+        }
+        ELSE { r->expectBool("INT32_MAX parses", FALSE, TRUE) }
+
+        r->beginSection("I.D.viii radixParseSmoke: rejects")
+        r->expectBool("0xG1 invalid digit", radixParseParsesI32("0xG1"), FALSE)
+        r->expectBool("0x no digits after prefix", radixParseParsesI32("0x"), FALSE)
+        r->expectBool("0b2 invalid for base 2", radixParseParsesI32("0b2"), FALSE)
+        r->expectBool("_1 leading underscore", radixParseParsesI32("_1"), FALSE)
+        r->expectBool("1_ trailing underscore", radixParseParsesI32("1_"), FALSE)
+        r->expectBool("0x_1 underscore after prefix", radixParseParsesI32("0x_1"), FALSE)
+        r->expectBool("MAX+1 overflows", radixParseParsesI32("2147483648"), FALSE)
+        r->expectBool("MIN-1 overflows", radixParseParsesI32("-2147483649"), FALSE)
+        r->expectBool("-1 into uint32", radixParseParsesU32("-1"), FALSE)
+    }
+    // I.D.viii — char32 INTO String is total: a code point that is not text
+    // (NUL, a surrogate) becomes the one-character String U+FFFD.
+    METHOD core_I_D_viii_charIntoStringReplacement(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.D.viii char32 INTO String replaces what is not text")
+        int32 nulCode = 0
+        char32 nul = nulCode INTO char32
+        String fromNul := nul INTO String
+        r->expectInt("NUL gives one character", fromNul->length(), 1)
+        r->expectInt("and it is U+FFFD", fromNul[0] INTO int32, 0xFFFD)
+        int32 surrogateCode = 0xD800
+        char32 surrogate = surrogateCode INTO char32
+        String fromSurrogate := surrogate INTO String
+        r->expectInt("a surrogate gives one character", fromSurrogate->length(), 1)
+        r->expectInt("and it is U+FFFD", fromSurrogate[0] INTO int32, 0xFFFD)
+        char32 a = 'a'
+        String fromA := a INTO String
+        r->expectString("'a' gives \"a\"", fromA, "a")
+    }
+}

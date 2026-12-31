@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0705] package:undeclared-formula: a Homebrew package is not declared as a runtime need
+  in <root>/epm/build-config.json, "nativeDeps"
+  'hello' needs the formula 'libpng' (/opt/homebrew/opt/libpng/lib/libpng16.16.dylib)
+
+  Example:    epm package  (links /opt/homebrew/opt/pcre2/lib/libpcre2-8.dylib)
+  Corrected:  in "nativeDeps" → "<name>": "runtimePackages": { "brew": ["<formula>"] }
+  See: docs/specifications-drafted/epm-package-publish-design.md §10.1 Runtime libraries: declared, and checked against the binary (R9)

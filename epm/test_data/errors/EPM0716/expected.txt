@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0716] package:copy-failed: epm can't copy a file into the package
+  in hi/README.md
+  cp: <case>/hi/README.md: Permission denied
+
+  Example:    epm package  (dist/ is on a full disk)
+  Corrected:  df -h . && epm package after freeing space
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.4 Steps

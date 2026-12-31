@@ -1,0 +1,72 @@
+// FfiArrayTest.ev — a type the surf_I_D_x_ffiArraySmoke case uses, ported from smokes/ffiArraySmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// FfiArrayTest.ev — exercises the migrated `T[]` storage across the three
+// array forms that touch a C boundary, proving the object-array migration
+// left the FFI / variadic paths intact:
+//
+//   (1) a value-array (`char32[]`) passed across a real `FOREIGN BIND`
+//       (`ev_str_find32`) — the array's raw `.data()` is marshaled to C.
+//       This is the SAME mechanism `ByteBuffer`'s `binary[]` uses; char32
+//       just has a live kernel bind to lean on without a new C shim.
+//   (2) `opaque[]` — the variadic-format carve-out kept on `std::vector`
+//       (NOT flipped to `EvArray`), driven through `String.format`.
+//   (3) `ByteBuffer` — the `binary[]` value-array, built and read back.
+
+MODULE surface
+
+// Same symbol the kernel's StringView.ev declares — lives in
+// EV_strfind_native.h at global scope, so any kernel-linked module
+// binds it. Identical redeclaration across files is allowed.
+FOREIGN BIND ev_str_find32(char32[] src, int64 start, int64 hlen, char32[] needle, int64 nlen) RETURNS int64
+
+CLASS FfiArrayTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("ffiArraySmoke: T[] across the C boundary (FFI / opaque[] / ByteBuffer)")
+
+        // (1) char32[] value-array across the FOREIGN BIND boundary.
+        // Build "hello world" + needle "world" with HWM proxy writes
+        // (primitive element → plain `=`), then pass both arrays to C.
+        char32[] hay
+        hay[0] = 'h'
+        hay[1] = 'e'
+        hay[2] = 'l'
+        hay[3] = 'l'
+        hay[4] = 'o'
+        hay[5] = ' '
+        hay[6] = 'w'
+        hay[7] = 'o'
+        hay[8] = 'r'
+        hay[9] = 'l'
+        hay[10] = 'd'
+        char32[] needle
+        needle[0] = 'w'
+        needle[1] = 'o'
+        needle[2] = 'r'
+        needle[3] = 'l'
+        needle[4] = 'd'
+        int64 hit = FOREIGN::ev_str_find32(hay, 0, hay.length, needle, needle.length)
+        r->expectInt("ev_str_find32 over a char32[] FFI bind", hit, 6)
+
+        char32[] miss
+        miss[0] = 'z'
+        miss[1] = 'z'
+        int64 nohit = FOREIGN::ev_str_find32(hay, 0, hay.length, miss, miss.length)
+        r->expectInt("ev_str_find32 miss returns -1", nohit, -1)
+
+        // (2) opaque[] — variadic format packs its args into the
+        // `std::vector<_Opaque>` carve-out (NOT EvArray).
+        String msg := ("$1 plus $2 is $3")->format(2 INTO String, 3 INTO String, 5 INTO String)
+        r->expectString("opaque[] format args", msg, "2 plus 3 is 5")
+
+        // (3) ByteBuffer — binary[] value-array via String->ByteBuffer
+        // conversion (TextConverter), then read its length.
+        ByteBuffer bb := "ABC" INTO ByteBuffer
+        r->expectInt("ByteBuffer (binary[]) length", bb->size(), 3)
+    }
+}

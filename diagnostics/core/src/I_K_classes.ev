@@ -1,0 +1,287 @@
+// diagnostics / core / src/I_K_classes.ev — Parts I.K.i, ii, iii, v and vi:
+// classes, interfaces, abstract classes, inheritance, SUPER, OVERRIDE.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIKClasses {
+    INIT() { }
+
+    METHOD totalArea(REFERENCE CoreShape a, REFERENCE CoreShape b) RETURNS int32 {
+        RETURN (a->area() + b->area())
+    }
+
+    // I.K.ii — a call through an interface handle reaches the implementing
+    // class's method.
+    METHOD core_I_K_ii_interfaceDispatch(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ii a call through an interface dispatches to the class")
+        CoreShape sq := CREATE CoreSquare(3)
+        CoreShape rc := CREATE CoreRect(2, 5)
+        r->expectInt("CoreSquare through CoreShape", sq->area(), 9)
+        r->expectInt("CoreRect through CoreShape", rc->area(), 10)
+        r->expectInt("both through REFERENCE CoreShape parameters", totalArea(sq, rc), 19)
+    }
+
+    // I.K.ii — an abstract class supplies a concrete method built on an
+    // abstract one; the subclass supplies the abstract one.
+    METHOD core_I_K_ii_abstractClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ii an abstract method is supplied by the subclass")
+        CoreAnimal a := CREATE CoreDog()
+        r->expectInt("the subclass's method", a->legs(), 4)
+        r->expectInt("the base's concrete method calls it", a->pairsOfLegs(), 2)
+    }
+
+    // I.K.iii, vi — OVERRIDE replaces a concrete method, and a base-typed
+    // handle dispatches to the override, also from inside the base.
+    METHOD core_I_K_iii_overrideDispatch(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii/vi OVERRIDE dispatches through a base handle")
+        CoreBase plain := CREATE CoreBase(1)
+        CoreBase derived := CREATE CoreDerived(1, 10)
+        r->expectInt("the base's own method", plain->greet(), 1)
+        r->expectInt("the override, through a base handle", derived->greet(), 11)
+        r->expectInt("a base method's self-call reaches the override", derived->twice(), 22)
+    }
+
+    // I.K.v — SUPER(...) in INIT passes arguments to the base INIT, and
+    // SUPER->m() reaches the base's version.
+    METHOD core_I_K_v_superInit(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.v SUPER(...) constructs the base part")
+        CoreDerived d := CREATE CoreDerived(7, 3)
+        r->expectInt("the base field set through SUPER(...)", d.seed, 7)
+        r->expectInt("the subclass field", d.bonus, 3)
+        r->expectInt("SUPER->greet() inside the override", d->greet(), 10)
+    }
+
+    // I.K.i, vi — a class's fields are read with '.', changed only through a
+    // MODIFY method.
+    METHOD core_I_K_i_fieldsAndModify(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.i/vi fields change only through MODIFY methods")
+        CoreItem item := CREATE CoreItem(1)
+        item->set(5)
+        r->expectInt("MODIFY changed the field", item->value(), 5)
+        CorePoint p := CREATE CorePoint(1, 1)
+        p->moveBy(2, 3)
+        r->expectInt("x after MODIFY", p.x, 3)
+        r->expectInt("y after MODIFY", p.y, 4)
+    }
+
+    // Ported from smokes_archived/singletonSmoke (I.K.i).
+    METHOD core_I_K_i_singletonSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.i singletonSmoke: a SINGLETON CLASS answers through ->")
+        // SINGLETON method call (arrow syntax) — primitive return.
+        int32 d := Greeter->doubled(21)
+
+        // SINGLETON method call (arrow syntax) — String return.
+        String shouted := Greeter->shout("hi")
+
+        r->expectInt("a primitive return", d, 42)
+        r->expectString("a String return", shouted, "hi!")
+    }
+
+    // Ported from smokes_archived/abstractClassSmoke (I.K.ii).
+    METHOD core_I_K_ii_abstractClassSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.ii abstractClassSmoke: ABSTRACT CLASS — partial class with abstract methods")
+
+        Conveyance a := CREATE Aircraft()
+        r->expectString("abstract slot dispatches to subclass", a->move(), "flies")
+        r->expectString("Q2: interface slot declared ABSTRACT, filled by subclass", a->draw(), "wings")
+        r->expectString("ABC concrete method reached via base handle", a->describe(), "a conveyance")
+
+        Conveyance b := CREATE Boat()
+        r->expectString("polymorphism over the same base handle", b->move(), "sails")
+        r->expectString("shared concrete method", b->describe(), "a conveyance")
+
+        Drawable d := CREATE Aircraft()
+        r->expectString("same object via the interface handle (Q2)", d->draw(), "wings")
+    }
+
+    // Ported from smokes_archived/assignmentRecoverySmoke (I.K.iii).
+    METHOD core_I_K_iii_assignmentRecoverySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii assignmentRecoverySmoke: storing a concrete type, same-type and upcast")
+        TightCrate[int32] a := CREATE TightCrate[int32]()
+        TightCrate[int32] b := CREATE TightCrate[int32]()
+        AssignmentRecoveryShelf s := CREATE AssignmentRecoveryShelf(a, b)
+
+        r->expectInt("same-type store", s->tightSize(), 3)
+        r->expectInt("upcast store", s->wideSize(), 3)
+    }
+
+    // Ported from smokes_archived/protectedFieldSmoke (I.K.iii).
+    METHOD core_I_K_iii_protectedFieldSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii protectedFieldSmoke: checks")
+        Derived d := CREATE(21)
+
+        // The subclass reached the inherited PROTECTED field.
+        r->expectBool("d->doubled() != 42", d->doubled() != 42, FALSE)
+
+        // The base still sees its own fields, protected and private alike.
+        r->expectBool("d->baseLevel() != 21", d->baseLevel() != 21, FALSE)
+        r->expectBool("d->baseSecret() != 99", d->baseSecret() != 99, FALSE)
+    }
+
+    // Visibility is the analyzer's alone (lens lowering Phase 3, step 1): every
+    // access this case makes is legal, and the battery's e6009_inherited* /
+    // e6088_inherited* cases are the refused ones.
+    METHOD core_I_K_iii_visibilityAllowed(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii visibility: what a class, a subclass and an outsider may reach")
+        CoreVisSafe s := CREATE CoreVisSafe(5)
+        r->expectInt("a subclass reaches its parent's PROTECTED field and method", s->inherited(), 18)
+        r->expectInt("a public method uses its own class's PRIVATE members, through a subclass", s->reveal(), 20)
+        CoreVisVault v := CREATE CoreVisVault(5)
+        r->expectBool("PRIVATE is class-scoped: another instance's field is readable", v->sameAs(v), TRUE)
+    }
+
+    // Ported from smokes_archived/recoveryJoinSmoke (I.K.iii).
+    METHOD core_I_K_iii_recoveryJoinSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii recoveryJoinSmoke: concrete type recovered across a join")
+        RecoveryJoinConveyance c := CREATE RecoveryJoinAircraft()      // interface lens; provenance = RecoveryJoinAircraft
+        int32 n := 1
+        IF n > 0 THEN {
+            c := CREATE RecoveryJoinAircraft()             // re-create on the taken path
+        }                                      // fall-through keeps the original RecoveryJoinAircraft
+        RecoveryJoinAircraft a := c                        // RECOVERY across the join — flow proves RecoveryJoinAircraft
+        int32 ceil := a->altitudeCeiling()     // concrete-only method reachable after recovery
+        int32 load := a->payloadKg()           // contract method still works
+        r->expectInt("a concrete-only method after recovery", ceil, 12000)
+        r->expectInt("the contract method", load, 5000)
+    }
+
+    // Ported from smokes_archived/recoveryPlacementSmoke (I.K.iii).
+    METHOD core_I_K_iii_recoveryPlacementSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii recoveryPlacementSmoke")
+        RecoveryPlacementTest t := CREATE RecoveryPlacementTest()
+        t->runAll(r)
+    }
+
+    // Ported from smokes_archived/recoverySmoke (I.K.iii).
+    METHOD core_I_K_iii_recoverySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii recoverySmoke: concrete type recovered from an interface binding")
+        RecoveryConveyance c := CREATE RecoveryAircraft()      // interface lens; provenance = RecoveryAircraft
+        RecoveryAircraft a := c                        // RECOVERY — no cast, statically proven
+        int32 ceil := a->altitudeCeiling()     // concrete-only method reachable after recovery
+        int32 load := a->payloadKg()           // contract method still works
+        r->expectInt("a concrete-only method after recovery", ceil, 12000)
+        r->expectInt("the contract method", load, 5000)
+    }
+
+    // Ported from smokes_archived/refRecoverySmoke (I.K.iii).
+    METHOD core_I_K_iii_refRecoverySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii refRecoverySmoke: concrete type recovered through a REFERENCE")
+        RefRecoveryConveyance c := CREATE RefRecoveryAircraft()      // interface lens; provenance = RefRecoveryAircraft
+        REFERENCE RefRecoveryAircraft a =@ c              // REFERENCE RECOVERY — borrow, no ownership transfer
+        int32 ceil := a->altitudeCeiling()     // concrete-only method reachable after recovery
+        int32 load := a->payloadKg()           // contract method still works
+        r->expectInt("a concrete-only method after recovery", ceil, 12000)
+        r->expectInt("the contract method", load, 5000)
+    }
+
+    // Ported from smokes_archived/concreteOverrideSmoke (I.K.v).
+    METHOD core_I_K_v_concreteOverrideSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.v concreteOverrideSmoke: concrete-class OVERRIDE — dispatch through a parent-class lens")
+
+        ConcreteOverrideShape sq := CREATE ConcreteOverrideSquare(5)
+        r->expectInt("overridden area() dispatches to ConcreteOverrideSquare via a ConcreteOverrideShape handle", sq->area(), 25)
+        r->expectString("inherited (non-overridden) name() reaches ConcreteOverrideShape", sq->name(), "shape")
+
+        ConcreteOverrideShape base := CREATE ConcreteOverrideShape()
+        r->expectInt("base ConcreteOverrideShape.area() still resolves to ConcreteOverrideShape's own", base->area(), 0)
+    }
+
+    // Ported from smokes_archived/covariantDelegateReturnSmoke (I.K.v).
+    METHOD core_I_K_v_covariantDelegateReturnSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.v covariantDelegateReturnSmoke: Bug #317: covariant override return via a self-delegate returning the interface")
+        CovariantDelegateReturnCrate c := CREATE CovariantDelegateReturnCrate(41)
+        Reboxable nb := c->rebuild()
+        r->expectInt("rebuild() delegates through make() RETURNS Reboxable", nb->tag(), 42)
+    }
+
+    // Ported from smokes_archived/nestedBaseArgSmoke (I.K.v).
+    METHOD core_I_K_v_nestedBaseArgSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.v nestedBaseArgSmoke: IMPLEMENTS through an interface whose parent nests NestedBaseArgCrate[Tag[int32]]")
+        Ranked low := CREATE Ranked(3)
+        NestedBaseArgCrate[Tag[int32]] heavy := CREATE NestedBaseArgCrate[Tag[int32]](10)
+        NestedBaseArgCrate[Tag[int32]] light := CREATE NestedBaseArgCrate[Tag[int32]](1)
+        r->expectBool("3 is less than a crate of heft 10", low->isLessThan(heavy), TRUE)
+        r->expectBool("3 is not less than a crate of heft 1", low->isLessThan(light), FALSE)
+        r->expectInt("the interface's own method dispatches", low->rank(), 3)
+
+        r->beginSection("I.K.v nestedBaseArgSmoke: EXTENDS NestedBaseArgBase OF Tag[int32] with SUPER(...)")
+        Sub s := CREATE Sub(7)
+        r->expectInt("SUPER reached the nested-argument base", s->seedValue(), 7)
+    }
+
+    // Ported from smokes_archived/superMethodSmoke (I.K.v).
+    METHOD core_I_K_v_superMethodSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.v superMethodSmoke: SUPER->method() — calling a parent's version + SUPER(args)")
+
+        SuperMethodDerived d := CREATE SuperMethodDerived(10)
+        r->expectString("override wins on a direct call", d->label(), "derived")
+        r->expectString("SUPER->method() reaches the parent's version despite the override", d->parentLabel(), "base")
+        r->expectInt("SUPER->method(args) runs the parent with args + parent field", d->scaledViaSuper(5), 16)
+
+        SuperMethodBase b := CREATE SuperMethodDerived(0)
+        r->expectString("dispatch through a SuperMethodBase lens still hits the override", b->label(), "derived")
+    }
+
+    // Ported from smokes_archived/arrayIfaceDispatch (I.K.vi).
+    METHOD core_I_K_vi_arrayIfaceDispatch(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.vi arrayIfaceDispatch: heterogeneous Array[ArrayIfaceDispatchDrawable] element dispatch (#87)")
+        Array[ArrayIfaceDispatchDrawable] arr := CREATE Array[ArrayIfaceDispatchDrawable]()
+        arr->append(CREATE CircleD())
+        arr->append(CREATE SquareD())
+        String combined = ""
+        FOR d IN arr {
+            combined := ("$1$2;")->format(combined, d->draw())
+        }
+        r->expectString("each element dispatched to its concrete draw()", combined, "circle;square;")
+    }
+
+    // Ported from smokes_archived/modifyContractSmoke (I.K.vi).
+    METHOD core_I_K_vi_modifyContractSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.vi modifyContractSmoke: MODIFY matches the slot it fills")
+
+        Tally t := CREATE Tally()
+        r->expectInt("MODIFY implementation of a MODIFY interface method",
+                       t->bump(), 1)
+        r->expectInt("read-only implementation of a read-only interface method",
+                       t->peek(), 1)
+
+        DoubleTally d := CREATE DoubleTally()
+        r->expectInt("MODIFY override of a MODIFY parent method",
+                       d->bump(), 2)
+        r->expectInt("read-only override of a read-only parent method",
+                       d->peek(), 20)
+    }
+
+    // Ported from smokes_archived/polySmoke (I.K.vi).
+    METHOD core_I_K_vi_polySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── lens dispatch: same Speaker lens, different concrete ──
+        r->beginSection("I.K.vi polySmoke: interface (vtable) dispatch — same lens, different concrete")
+        Speaker d := CREATE PolyDog()
+        Speaker c := CREATE Cat()
+        r->expectString("Speaker lens dispatches to PolyDog", d->speak(), "woof")
+        r->expectString("Speaker lens dispatches to Cat", c->speak(), "meow")
+        r->expectString("Speaker.name() reaches the PolyDog", d->name(), "dog")
+
+        // ── one class, MANY interfaces (Speaker + Mover) ──
+        r->beginSection("I.K.vi polySmoke: one class implementing many interfaces")
+        Speaker rs := CREATE Robot()
+        Mover rm := CREATE Robot()
+        r->expectString("Robot via Speaker lens: speak()", rs->speak(), "beep")
+        r->expectString("Robot via Mover lens: move()", rm->move(), "roll")
+
+        // ── interface diamond: PolyNamed shared by Speaker AND Mover, one signature ──
+        r->beginSection("I.K.vi polySmoke: interface diamond — shared PolyNamed.name(), one unique signature")
+        r->expectString("PolyNamed.name() via Speaker lens", rs->name(), "R2")
+        r->expectString("SAME PolyNamed.name() via Mover lens", rm->name(), "R2")
+
+        // ── statically-provable recovery (free downcast — flow proves the concrete) ──
+        r->beginSection("I.K.vi polySmoke: provable recovery (free downcast)")
+        Speaker d2 := CREATE PolyDog()
+        PolyDog dog := d2
+        r->expectString("recovered concrete PolyDog reaches its own method", dog->speak(), "woof")
+    }
+}

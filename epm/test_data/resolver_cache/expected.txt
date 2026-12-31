@@ -1,0 +1,10 @@
+resolver: 4 deps vs baseDir=test_data/resolver_cache/base cacheDir=test_data/resolver_cache/cache
+  foo@1.2.0 -> cache at test_data/resolver_cache/cache/foo@v1.2.0
+  baz@1.1.0 -> cache at test_data/resolver_cache/cache/baz@v1.1.0
+  qux@1.0.0 -> cache at test_data/resolver_cache/cache/qux@1.0.0
+  gone@^1.0.0 -> NOT FOUND
+      tried: test_data/resolver_cache/base/gone
+      tried: test_data/resolver_cache/base/lib/gone
+      tried: test_data/resolver_cache/base/bin/gone
+      tried: test_data/resolver_cache/cache/gone@* (no cached tag satisfies '^1.0.0')
+      tried: (ENVZN_ROOT unset or not absolute — set it to an Envzn tree as a last resort)

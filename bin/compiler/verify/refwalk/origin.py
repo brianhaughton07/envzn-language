@@ -185,6 +185,12 @@ def root_origin(expr, param_names=(), pipes=None) -> Origin:
 
         if isinstance(cur, ir.IrCall):
             return Origin("CALL", call=cur)
+        if isinstance(cur, ir.IrStaticValue) and isinstance(cur.value, ir.IrStringLit):
+            # A String literal lent to a borrow is STORED as a static (#706), but the
+            # language has not promised it lives for the program: it is judged as the
+            # literal it was (literal-string-borrow-static-design.md §5, Option A).
+            cur = cur.value
+            continue
         if isinstance(cur, ir.IrStaticValue):
             # An IDENTITY static: one instance built once and
             # alive for the whole program. A borrow of it borrows nothing that can die.

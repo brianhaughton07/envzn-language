@@ -1,5 +1,5 @@
 // EV_strfind_native.c — scalar substring-search accelerator (see
-// EV_strfind_native.hpp). Written as C. It depends on <string.h> (memcmp) only.
+// EV_strfind_native.h). Written as C. It depends on <string.h> (memcmp) only.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -11,12 +11,12 @@
 // is sound. Any other needle falls to an anchor linear scan. For ev_str_find8
 // the table is unconditionally sound (bytes are below 256).
 
-#include "EV_strfind_native.hpp"
+#include "EV_strfind_native.h"
 
 #include <string.h>   // memcmp
 #include <stdbool.h>
 
-/* The contract is in EV_strfind_native.hpp. */
+/* The contract is in EV_strfind_native.h. */
 int64_t ev_str_find32(const char32_t* src, int64_t start, int64_t hlen,
                       const char32_t* needle, int64_t nlen) {
     if (nlen <= 0) return 0;          // empty needle matches at view start
@@ -64,7 +64,7 @@ int64_t ev_str_find32(const char32_t* src, int64_t start, int64_t hlen,
     return -1;
 }
 
-/* The contract is in EV_strfind_native.hpp. */
+/* The contract is in EV_strfind_native.h. */
 int64_t ev_str_find8(const uint8_t* src, int64_t start, int64_t hlen,
                      const uint8_t* needle, int64_t nlen) {
     if (nlen <= 0) return 0;

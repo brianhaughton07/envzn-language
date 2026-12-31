@@ -31,6 +31,10 @@ CLASS ClientTest {
         testTheTotalDeadlineCutsASlowResponse(r)
         testARoomyTotalDeadlineLetsItFinish(r)
         testTheIdleConnectionSeams(r)
+        r->beginSection("Client: a response cut off is not an answer")
+        testAShortContentLengthBodyIsCutOff(r)
+        testABrokenChunkIsCutOff(r)
+        testABodyReadToEofIsTheAnswer(r)
     }
 
     // A loopback port nothing listens on: bound, read back, closed again.
@@ -179,5 +183,50 @@ CLASS ClientTest {
             r->expectBool("closeIdle leaves none", client->hasIdle(), FALSE)
         }
         h->finish(r, pool, control, log)
+    }
+
+    // ── a server that sends a fixed reply, then closes ───────────────────
+
+    // One GET to a CannedResponseJob replying with reply; the response. The
+    // server closes after its reply, so the client must never keep the
+    // connection — checked here, under label. Status 0 "Server Not Started"
+    // when the listener does not open.
+    METHOD getFromCanned(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label, REFERENCE String reply) RETURNS HttpResponse {
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        HttpResponse resp := CREATE HttpResponse(0, "Server Not Started")
+        IF listener->open() THEN {
+            int32 port = listener->port()
+            IF pool->submit(CREATE CannedResponseJob(listener, reply)) THEN {
+                PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", port)
+                client->setTimeouts(1000, 2000)
+                resp := client->get("/")
+                r->expectBool(("$1$: the connection is not kept")->format(label), client->hasIdle(), FALSE)
+            }
+        }
+        pool->awaitIdle()
+        pool->shutdown()
+        RETURN (resp)
+    }
+
+    // Content-Length 10, four bytes, then EOF: status 0 naming the cut, not
+    // a 200 with a partial body.
+    METHOD testAShortContentLengthBodyIsCutOff(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse resp := getFromCanned(r, "a short body", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcd")
+        r->expectInt("a short Content-Length body is status 0", resp->getStatusCode() INTO int64, 0)
+        r->expectString("and names the cut", resp->getStatusText(), "Receive Failed: the response body was cut off")
+    }
+
+    METHOD testABrokenChunkIsCutOff(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse resp := getFromCanned(r, "a broken chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n\r\n")
+        r->expectInt("a broken chunk size is status 0", resp->getStatusCode() INTO int64, 0)
+        r->expectString("and names the cut", resp->getStatusText(), "Receive Failed: the response body was cut off")
+    }
+
+    // No Content-Length and not chunked: EOF is where the body ends.
+    METHOD testABodyReadToEofIsTheAnswer(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse resp := getFromCanned(r, "a body read to EOF", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nall of it")
+        r->expectInt("a body read to EOF is 200", resp->getStatusCode() INTO int64, 200)
+        r->expectString("with all of it", TestBytes.textOf(resp->getBody()), "all of it")
     }
 }

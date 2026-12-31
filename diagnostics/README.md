@@ -39,8 +39,7 @@ Levels are cumulative: `--level 2` runs level 1 first.
   because `epm` skips the builds.
 
 - **Level 3** is the *surface* tier, `diagnostics/surface/`: does every rule the
-  constitution states hold, one case each? It is being built
-  (`docs/specifications-drafted/diagnostics-level3-build-plan.md`); its budget is
+  constitution states hold, one case each? It is being built; its budget is
   under 5 minutes, build included, for levels 1–3 together.
 
 - **Level 4** is the *exhaustive* tier, `diagnostics/exhaustive/`: boundary values at
@@ -59,9 +58,7 @@ method named `core_<clause>_<name>`, called by name from `src/Main.ev`:
 - **Sample cases**, written from the constitution: one check of each thing an
   ordinary program does on most days.
 - **Ported smokes**, named `core_<clause>_<formerSmoke>`. The smokes the
-  consolidation plan sends to level 2 were moved here with every check they had;
-  `docs/specifications-drafted/smoke-migration.tsv` records where each one went
-  and how many checks it carries.
+  consolidation plan sends to level 2 were moved here with every check they had.
 
 A case's first section names its clause, and a ported case's names its former
 smoke, so a failure says where to look without opening the source. `--clause`
@@ -153,16 +150,6 @@ adds: **the semantics a program leans on daily hold here.**
 Not that the compiler is correct. Not that the standard library is complete.
 Not that the program you are about to write will work. It is a smoke test for an
 installation, and it should be described in exactly those words.
-
-## Design
-
-`docs/specifications-drafted/diagnostics-suite-design.md` — the tier map, the
-level selectors, the case-naming scheme, and the allocation of all 16 sections
-and 59 parts of Article I across the four tiers.
-`docs/specifications-drafted/diagnostics-levels-2-3-design.md` — levels 2 and 3:
-the case shape, the driver lint, and the clause allocation.
-`docs/specifications-drafted/diagnostics-level2-build-plan.md` — how level 2 was
-built, what it found, and its measured build times.
 
 ## Level 3: `diagnostics/surface/`
 

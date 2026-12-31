@@ -1,60 +1,90 @@
-// PoolSlot.ev
+// PoolSlot.ev — one slot of HttpClient's connection pool.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// One place in HttpClient's pool: the SecureHttpClient for one host:port
-// and that key (design §13, M2). The client keeps its own one idle
-// connection and replaces a stale one itself; the slot only says which host
-// it serves. A slot is free when its key is empty, and freeing it drops the
-// client, which closes the connection it kept.
-//
-// This is a class of its own, held four times as fields, because a client is
-// not Cloneable: no kernel container can hold one, and an object array's
-// element assignment clones. Fields move, so the pool is fields.
+/// One place in HttpClient's pool: the SecureHttpClient for one host:port
+/// and that key. The client keeps its own one idle connection and replaces a
+/// stale one itself; the slot only says which host it serves. A slot is free
+/// when its key is empty, and freeing it drops the client, which closes the
+/// connection it kept.
+///
+/// This is a class of its own, held four times as fields, because a client is
+/// not Cloneable: no kernel container can hold one, and an object array's
+/// element assignment clones. Fields move, so the pool is fields.
 CLASS PoolSlot {
+    // The client serving this slot's host.
     SecureHttpClient client     // EMPTY while the slot is free
+    // The "host:port" this slot serves; "" while free.
     String key
 
+    /// Creates a free slot.
+    ///
+    /// Fails:   never.
     INIT() {
         .client = EMPTY
     }
 
+    /// Whether the slot serves no host.
+    ///
+    /// Fails:   never.
     METHOD isFree() RETURNS boolean {
         RETURN (.key->isEmpty())
     }
 
+    /// Whether the slot serves key k ("host:port").
+    ///
+    /// Fails:   never.
     METHOD matches(REFERENCE String k) RETURNS boolean {
         RETURN (.key->equals(k))
     }
 
+    /// Puts client c, serving key k, into the slot, taking ownership of c.
+    ///
+    /// Whatever the slot held is dropped.
+    ///
+    /// Expects: k is not empty; an empty key leaves the slot reading as free.
+    /// Fails:   never.
     MODIFY METHOD fill(SecureHttpClient c, REFERENCE String k) {
         .client := c
         .key := k->clone()
     }
 
+    /// Empties the slot, dropping its client and the connection it kept.
+    ///
+    /// Fails:   never.
     MODIFY METHOD free() {
         .client = EMPTY
         .key = ""
     }
 
-    // TRUE while the slot's client keeps a connection for the next request.
+    /// TRUE while the slot's client keeps a connection for the next request.
+    ///
+    /// Fails:   never.
     METHOD hasIdle() RETURNS boolean {
         IF .client IS VALID THEN { RETURN (.client->hasIdle()) }
         RETURN (FALSE)
     }
 
-    // Connections the slot's client has opened in its lifetime.
+    /// Connections the slot's client has opened in its lifetime.
+    ///
+    /// Returns: 0 when the slot is free.
+    /// Fails:   never.
     METHOD opened() RETURNS int64 {
         IF .client IS VALID THEN { RETURN (.client->connectionsOpened() INTO int64) }
         RETURN (0)
     }
 
-    // One request through the slot's client, under HttpClient's current
-    // timeouts (they can change between requests).
+    /// One request through the slot's client, under HttpClient's current
+    /// timeouts.
+    ///
+    /// The timeouts can change between requests. The body is copied.
+    ///
+    /// Expects: the slot is filled.
+    /// Returns: the response; a transport failure is a status 0 response.
+    /// Fails:   UNREACHABLE when the slot is free.
     MODIFY METHOD send(HttpMethod m, REFERENCE String path, REFERENCE Array[HttpHeader] headers, REFERENCE ByteBuffer body, int32 connectMillis, int32 ioMillis, int32 totalMillis) RETURNS HttpResponse {
         IF .client IS VALID THEN {
             .client->setTimeouts(connectMillis, ioMillis)
@@ -64,7 +94,11 @@ CLASS PoolSlot {
         UNREACHABLE! => "a request through a free pool slot"
     }
 
-    // The test seam: see Client.dropIdleTransport.
+    /// The test seam: closes the client's kept descriptor.
+    ///
+    /// See Client.dropIdleTransport; a free slot does nothing.
+    ///
+    /// Fails:   never.
     MODIFY METHOD dropIdle() {
         IF .client IS VALID THEN { .client->dropIdleTransport() }
     }

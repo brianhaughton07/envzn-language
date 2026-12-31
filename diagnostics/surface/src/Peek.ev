@@ -1,0 +1,14 @@
+// Peek.ev — a type the surf_I_I_v_refLifetimeSmoke case uses, ported from smokes/refLifetimeSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// A holder: it keeps a REFERENCE to a String it does not own.
+CLASS Peek {
+    PRIVATE REFERENCE String s
+    INIT(REFERENCE String src) { .s =@ src }
+    METHOD len() RETURNS int64 { RETURN (.s->length()) }
+}

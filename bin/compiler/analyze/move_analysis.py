@@ -130,6 +130,8 @@ from compiler.common.ast_nodes import (
     DoWhileStmt,
     NdForEachStmt,
     ValueMatchStmt,
+    StatusLit,
+    TypeRef,
     WhenImplementsStmt,
     BlockStmt,
     SynchronizedStmt,
@@ -789,7 +791,11 @@ def _walk_body(owner, c, mname, mbody, mparams, class_names, ref_fields, owning_
     _cur_body = (owner, c, mname)
     state = MoveState()
     for p in mparams:
-        if _is_class_type(p.type, class_names) or _is_move_only_value(p.type):
+        if (
+            _is_class_type(p.type, class_names)
+            or _is_interface_type(p.type)
+            or _is_move_only_value(p.type)
+        ):
             state.owning_locals[p.name] = p.type
         # Every parameter's declared type, class-typed or not — the
         # consumption path filters with `_is_owning_type` and needs
@@ -1895,6 +1901,18 @@ def _walk_stmt(
         branch_states = [try_state]
         for cc in getattr(stmt, "catch_clauses", None) or []:
             cc_state = state.copy()
+            # A RECOVER's binding is the Error the handler OWNS, bound at its entry
+            # (translate/REQUEST_recover_binding_drop.md): an owning local of the
+            # handler, as a STATUS arm's message is of its arm. So `kept := e` moves it,
+            # a read after that is E3010, and drop_insertion drops it on every way out
+            # that did not move it.
+            bound = getattr(cc, "bind_name", None)
+            if bound:
+                _unpoison(cc_state, bound)
+                cc_state.owning_locals[bound] = TypeRef(
+                    name=cc.error_type, namespace=getattr(cc, "error_type_namespace", None)
+                )
+                cc_state.local_types[bound] = cc_state.owning_locals[bound]
             _walk_block(
                 cc.body, cc_state, class_decl, method_name, class_names, ref_fields, owning_fields
             )
@@ -1922,20 +1940,34 @@ def _walk_stmt(
     # expressions and never walks its body: a use-after-move inside any of them
     # would not be seen.
     if isinstance(stmt, (ValueMatchStmt, WhenImplementsStmt)):
+        # A STATUS arm's bound message (`WHEN FAILURE(msg)`) is a String the arm OWNS:
+        # both backends build it at the arm's entry. So it is an owning local of that
+        # arm, declared fresh on each entry — `String kept := msg` moves it, and a read
+        # after that is E3010, exactly as for a declared local.
+        binds: list = []
         if isinstance(stmt, ValueMatchStmt):
             _check_reads(stmt.expr, state, class_decl, method_name, stmt)
             arms = [wc.body for wc in (stmt.when_clauses or [])]
             for wc in stmt.when_clauses or []:
                 pattern = getattr(wc, "pattern", None)
                 if pattern is not None and not isinstance(pattern, list):
+                    if isinstance(pattern, StatusLit) and isinstance(pattern.msg, VarRef):
+                        binds.append(pattern.msg.name)
+                        continue  # the bind is a declaration, not a read
                     _check_reads(pattern, state, class_decl, method_name, stmt)
+                binds.append(None)
             otherwise = getattr(stmt, "default_body", None)
         else:
             arms = [stmt.if_body or []]
             otherwise = getattr(stmt, "else_body", None)
         branch_states = []
-        for body in arms + ([otherwise] if otherwise else []):
+        for i, body in enumerate(arms + ([otherwise] if otherwise else [])):
             arm_state = state.copy()
+            bound = binds[i] if i < len(binds) else None
+            if bound is not None:
+                _unpoison(arm_state, bound)
+                arm_state.owning_locals[bound] = TypeRef(name="String")
+                arm_state.local_types[bound] = arm_state.owning_locals[bound]
             _walk_block(
                 body, arm_state, class_decl, method_name, class_names, ref_fields, owning_fields
             )
@@ -2014,6 +2046,7 @@ def _walk_stmt(
                 state.ref_into[stmt.name] = _slot
         if op == ":=" and (
             _is_class_type(stmt.type, class_names)
+            or _is_interface_type(stmt.type)
             or _is_array_local_type(stmt.type)
             or _is_move_only_value(stmt.type)
         ):
@@ -2029,13 +2062,16 @@ def _walk_stmt(
             state.local_types[stmt.name] = stmt.type
             state.moved.pop(stmt.name, None)
             state.possibly_moved.pop(stmt.name, None)
-        elif op == "=@" and _is_class_type(stmt.type, class_names):
+        elif op == "=@" and (
+            _is_class_type(stmt.type, class_names) or _is_interface_type(stmt.type)
+        ):
             state.owning_locals.pop(stmt.name, None)
             state.moved.pop(stmt.name, None)
             state.possibly_moved.pop(stmt.name, None)
         else:
             if (
                 _is_class_type(stmt.type, class_names)
+                or _is_interface_type(stmt.type)
                 or _is_array_local_type(stmt.type)
                 or _is_move_only_value(stmt.type)
             ):
@@ -2377,6 +2413,36 @@ def _is_class_type(t, class_names: set) -> bool:
     if getattr(t, "is_array", False):
         return False
     return getattr(t, "name", None) in class_names
+
+
+def _is_interface_type(t) -> bool:
+    """Does:    tests whether a TypeRef is a non-array INTERFACE type: a lens, which owns its
+             object exactly as a class handle does, so a local or parameter of it is an owning
+             local and a `:=` from it is a MOVE (translate/REQUEST_derived_e9_interface_move.md).
+    When:    _walk_body, for each parameter; _walk_stmt, for each declaration.
+    Expects: t: a TypeRef, or None.
+    Returns: True for such a type; False for an array, None, or when the active program has
+             no symbol tables.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Kept apart from `_is_class_type`, which also drives class-only rules (which RHS may be
+    moved, field presence); only owning-local admission reads this.
+    """
+    if (
+        t is None
+        or getattr(t, "is_array", False)
+        or getattr(t, "fixed_dims", None)
+        or getattr(t, "is_ndarray", False)
+    ):
+        return False
+    name = getattr(t, "name", None)
+    tables = getattr(_program, "symbols", None) if _program is not None else None
+    if name is None or tables is None:
+        return False
+    ns = getattr(t, "namespace", None)
+    return bool(tables.is_interface((name, ns) if ns else name))
 
 
 def _is_move_only_value(t) -> bool:

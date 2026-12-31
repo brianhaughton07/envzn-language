@@ -1,6 +1,10 @@
 // StepLine.ev — the one formatter for epm's progress lines.
 //
-// epm's progress output takes make's form (design §23, T1): two spaces, `[`,
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// epm's progress output takes make's form: two spaces, `[`,
 // the tag left-justified and padded to exactly 7 characters, `] `, then the
 // subject. One place builds that line, so no call site pads a tag by hand and
 // the column cannot drift between commands:
@@ -10,32 +14,36 @@
 //     [cxx    ] Regex.cpp
 //     [link   ] libRegex.dylib
 //
-// The tags are a closed vocabulary — a new one is a change to this list (and to
-// §23.3's table), never invented at a call site:
+// The tags are a closed vocabulary — a new one is a change to this list,
+// never invented at a call site:
 //
 //     tool, evc, cxx, cc, ll, link, current, clean, extern, fetch, install,
 //     lock, remove, package
 //
-// Progress lines only (T5). Refusals, errors, usage and help keep their
+// Progress lines only. Refusals, errors, usage and help keep their
 // sentence form and never come through here.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
 
 MODULE epm
 
+/// The formatter for epm's `  [tag    ] subject` progress lines.
 NAMESPACE StepLine {
 
     /// `  [<tag padded to 7>] <text>` — make's bracket form.
+    ///
+    /// Fails:   never.
     METHOD line(REFERENCE String tag, REFERENCE String text) RETURNS String {
         RETURN (("  [$1:<7] $2")->format(tag, text))
     }
 
-    /// The tag for compiling one plan unit, by its language: `c` → `cc`,
-    /// `ll` → `ll`, anything else (`cxx`) → `cxx`. Here rather than at the two
-    /// call sites (`Builder.compileAndLink`, `epm plan`) so a build and a plan
-    /// can never label the same unit differently.
+    /// The step tag for compiling one plan unit, by its language.
+    ///
+    /// The tag for compiling one plan unit, by its language: `c` → `cc`, `ll` →
+    /// `ll`, anything else (`cxx`) → `cxx`.
+    ///
+    /// Here rather than at the two call sites (`Builder.compileAndLink`, `epm
+    /// plan`) so a build and a plan can never label the same unit differently.
+    ///
+    /// Fails:   never.
     METHOD tagForLanguage(REFERENCE String lang) RETURNS (String tag) {
         tag = "cxx"
         IF lang->equals("c") THEN { tag = "cc" }

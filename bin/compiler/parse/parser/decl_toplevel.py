@@ -242,6 +242,8 @@ class DeclToplevelMixin(_MixinBase):
                     "DEPRECATED",
                     "SINGLETON",
                     "IMMUTABLE",
+                    "VALUE",
+                    "SHARED",  # INTERNAL SHARED CLASS (a kernel monitor, TaskScopeCore)
                 ):
                     self._check_decl_placement("CLASS", t)
                     if self._file_placement_rule == "regular":

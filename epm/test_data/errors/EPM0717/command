@@ -1,0 +1,1 @@
+EV_EVBUILD=$CASE/tools/evbuild.py REAL_EVBUILD=$ROOT/epm/tools/evbuild.py FX_PATCH=tools.strip="$CASE/tools/strip" package hi

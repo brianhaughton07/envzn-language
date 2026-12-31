@@ -84,6 +84,15 @@ CLASS Main IMPLEMENTS TaskStarter {
         JsonPullTest jsonPullTest := CREATE JsonPullTest()
         jsonPullTest->runAll(r)
 
+        JsonGrammarTest jsonGrammarTest := CREATE JsonGrammarTest()
+        jsonGrammarTest->runAll(r)
+
+        JsonWriterTest jsonWriterTest := CREATE JsonWriterTest()
+        jsonWriterTest->runAll(r)
+
+        JsonErrorTest jsonErrorTest := CREATE JsonErrorTest()
+        jsonErrorTest->runAll(r)
+
         r->summary()
         IF r->anyFailures() THEN {
             RETURN (FAILURE("JsonTest had failures"))

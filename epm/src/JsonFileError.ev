@@ -1,0 +1,126 @@
+// JsonFileError.ev — why epm could not read a JSON file, in parts.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+/// Why a JSON file could not be read: the file, and either the system's message (the file
+/// could not be read at all) or Json's parts (it was read, and is not well-formed JSON).
+///
+/// Filled by `JsonRead.parseFile` (the overload that takes one) and by the `read` overloads
+/// of Manifest, LockFile and Workspace that pass it down; Main reports it (EPM0201, EPM0205,
+/// EPM0206). A new one is empty, and a read that succeeds leaves it empty.
+CLASS JsonFileError {
+    // The file, as the caller named it.
+    INTERNAL String filePath
+    // Whether the file could not be read at all.
+    INTERNAL boolean unreadable
+    // The system's message when the file could not be read; "" otherwise.
+    INTERNAL String systemMessage
+    // Json's parts when the file was read and is not well-formed JSON; empty otherwise.
+    INTERNAL Json::JsonError json
+
+    /// Creates an empty one.
+    ///
+    /// Fails:   never.
+    INIT() {
+        .filePath := ""
+        .unreadable = FALSE
+        .systemMessage := ""
+        .json := CREATE Json::JsonError()
+    }
+
+    /// The file, as the caller named it; "" when nothing failed.
+    ///
+    /// Fails:   never.
+    METHOD path() RETURNS String {
+        RETURN (DUPLICATE .filePath)
+    }
+
+    /// Whether the file could not be read at all (as opposed to read and found malformed).
+    ///
+    /// Fails:   never.
+    METHOD cannotRead() RETURNS boolean {
+        RETURN (.unreadable)
+    }
+
+    /// The system's message when the file could not be read; "" otherwise.
+    ///
+    /// Fails:   never.
+    METHOD systemReason() RETURNS String {
+        RETURN (DUPLICATE .systemMessage)
+    }
+
+    /// Json's parts when the file is not well-formed JSON; an empty JsonError otherwise.
+    ///
+    /// Fails:   never.
+    METHOD jsonError() RETURNS Json::JsonError {
+        RETURN (DUPLICATE .json)
+    }
+
+    /// The error this failure is: EPM0206 when the file could not be read (the detail is
+    /// the system's message), EPM0205 when a file named epm.lock is not well-formed JSON,
+    /// EPM0201 for any other malformed file (the detail is Json's reason). The location is
+    /// `in <path>, line L, column C`, or `in <path>` when there is no line; the path is
+    /// relative to the current folder when the file is under it.
+    ///
+    /// Expects: a read failed and filled this.
+    /// Fails:   never.
+    METHOD toError() RETURNS EpmError {
+        String path := ErrorReport.shownPath(.filePath)
+        IF .unreadable THEN {
+            RETURN (ErrorReport.newError("EPM0206", ("in $1")->format(path), .systemMessage, ""))
+        }
+        String location := location()
+        Path file := CREATE Path(path)
+        IF file->basename()->equals("epm.lock") THEN {
+            RETURN (ErrorReport.newError("EPM0205", location, .json->reason(), ""))
+        }
+        RETURN (ErrorReport.newError("EPM0201", location, .json->reason(), ""))
+    }
+
+    /// Where the failure is, as an error names it: `in <path>, line L, column C`, or
+    /// `in <path>` when there is no line; the path relative to the current folder when
+    /// the file is under it.
+    ///
+    /// Fails:   never.
+    METHOD location() RETURNS String {
+        String path := ErrorReport.shownPath(.filePath)
+        IF .json->line() > 0 THEN {
+            RETURN (("in $1, line $2, column $3")->format(path, .json->line(), .json->column()))
+        }
+        RETURN (("in $1")->format(path))
+    }
+
+    /// Records that the file at path could not be read, and the system's message why.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD setUnreadable(REFERENCE String path, REFERENCE String message) {
+        .filePath := DUPLICATE path
+        .unreadable = TRUE
+        .systemMessage := DUPLICATE message
+        .json := CREATE Json::JsonError()
+    }
+
+    /// Records that the file at path is not well-formed JSON, with Json's parts.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD setMalformed(REFERENCE String path, REFERENCE Json::JsonError parts) {
+        .filePath := DUPLICATE path
+        .unreadable = FALSE
+        .systemMessage := ""
+        .json := DUPLICATE parts
+    }
+
+    /// Empties it.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD clear() {
+        .filePath := ""
+        .unreadable = FALSE
+        .systemMessage := ""
+        .json := CREATE Json::JsonError()
+    }
+}

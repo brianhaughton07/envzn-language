@@ -1,0 +1,862 @@
+// diagnostics / core / src/I_J_ndarrays.ev — Part I.J.i, the dense N-D array:
+// shape, one multi-coordinate subscript, column-major layout.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIJNd {
+    INIT() { }
+
+    // I.J.i(o)(q) — the runtime form takes its extents from values; rank,
+    // count and dim(k) report the shape.
+    METHOD core_I_J_i_ndShape(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i(o) an N-D array reports its shape")
+        int32 m = 3
+        int32 n = 4
+        float64[m,n] a
+        r->expectInt("rank", a.rank, 2)
+        r->expectInt("count", a.count, 12)
+        r->expectInt("dim(0)", a->dim(0), 3)
+        r->expectInt("dim(1)", a->dim(1), 4)
+    }
+
+    // I.J.i(q) — one coordinate per axis reads and writes a cell; a fixed
+    // form arrives zeroed.
+    METHOD core_I_J_i_ndIndexing(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i(q) a[i, j] reads and writes one cell")
+        float64[3,4] f
+        r->expectFloat("a fixed N-D array starts at zero", f[2,3], 0.0, 0.0)
+        f[1,2] = 4.25
+        f[2,3] = 9.0
+        r->expectFloat("f[1,2]", f[1,2], 4.25, 0.0)
+        r->expectFloat("f[2,3]", f[2,3], 9.0, 0.0)
+        f->fill(1.5)
+        float64 total = 0.0
+        FOR j = 0 UNTIL 4 {
+            FOR i = 0 UNTIL 3 {
+                total = total + f[i, j]
+            }
+        }
+        r->expectFloat("fill reaches every cell", total, 18.0, 0.0)
+    }
+
+    // I.J.i(s) — column-major: axis 0 is contiguous.
+    METHOD core_I_J_i_ndColumnMajor(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i(s) the layout is column-major")
+        float64[3,4] f
+        r->expectInt("stride(0) is 1", f->stride(0), 1)
+        r->expectInt("stride(1) is dim(0)", f->stride(1), 3)
+        boolean caught = FALSE
+        TRY {
+            int32 i = 3
+            float64 v = f[i, 0]
+            IF v != 0.0 THEN { caught = FALSE }
+        }
+        RECOVER (IndexOutOfBoundsError e) {
+            caught = TRUE
+        }
+        r->expectBool("an out-of-range coordinate PANICs", caught, TRUE)
+    }
+
+    // Ported from smokes_archived/blittableSmoke (I.J.i).
+    METHOD core_I_J_i_blittableSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i blittableSmoke: checks")
+
+        BlittablePair[int32] p := CREATE(3, 4)
+        r->expectBool("p->one() != 3", p->one() != 3, FALSE)
+        r->expectBool("p->two() != 4", p->two() != 4, FALSE)
+
+        // The point of the trait: the blittable generic backs a VALUE array.
+        BlittablePair[int32][] pairs
+        pairs[pairs.length] := CREATE BlittablePair[int32](10, 20)
+        pairs[pairs.length] := CREATE BlittablePair[int32](30, 40)
+        r->expectBool("pairs.length != 2", pairs.length != 2, FALSE)
+
+        BlittablePair[int32] back := pairs[1]
+        r->expectBool("back->one() != 30", back->one() != 30, FALSE)
+        r->expectBool("back->two() != 40", back->two() != 40, FALSE)
+    }
+
+    // Ported from smokes_archived/elementAccessFormsSmoke (I.J.i).
+    METHOD core_I_J_i_elementAccessFormsSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i elementAccessFormsSmoke: Array[String]")
+        Array[String] arr := CREATE Array[String]()
+        String a := "alpha"
+        $? = arr->append(a)
+        String b := "beta"
+        $? = arr->append(b)
+        String c := "gamma"
+        $? = arr->append(c)
+
+        String copied := DUPLICATE arr[0]
+        r->expectString("DUPLICATE arr[0] copies", copied, "alpha")
+        REFERENCE String first =@ arr[0]
+        r->expectString("=@ arr[0] still holds the original", first, "alpha")
+
+        STATUS sw = arr->swap(0, 2)
+        r->expectStatusSuccess("swap(0, 2)", sw)
+        REFERENCE String now0 =@ arr[0]
+        REFERENCE String now2 =@ arr[2]
+        r->expectString("after swap, [0]", now0, "gamma")
+        r->expectString("after swap, [2]", now2, "alpha")
+
+        String d := "delta"
+        IF arr->replace(1, d) THEN {
+            String old := $=
+            r->expectString("replace(1, v) returns the displaced element", old, "beta")
+        }
+        ELSE { r->expectBool("replace(1, v) succeeds", FALSE, TRUE) }
+        REFERENCE String now1 =@ arr[1]
+        r->expectString("replace(1, v) stored the new element", now1, "delta")
+
+        IF arr->remove(0) THEN {
+            String taken := $=
+            r->expectString("remove(0) returns the original", taken, "gamma")
+        }
+        ELSE { r->expectBool("remove(0) succeeds", FALSE, TRUE) }
+        r->expectInt("remove shrinks the array", arr->size(), 2)
+
+        STATUS bad = arr->swap(0, 9)
+        r->expectStatusFailure("swap out of bounds is a FAILURE", bad)
+
+        r->beginSection("I.J.i elementAccessFormsSmoke: native String[]")
+        String[] nat := CREATE()
+        nat[0] := "one"
+        nat[1] := "two"
+        nat[2] := "three"
+
+        String natCopy := DUPLICATE nat[1]
+        r->expectString("DUPLICATE nat[1] copies", natCopy, "two")
+        REFERENCE String natRef =@ nat[1]
+        r->expectString("=@ nat[1] borrows", natRef, "two")
+
+        nat->swap(0, 2)
+        REFERENCE String n0 =@ nat[0]
+        REFERENCE String n2 =@ nat[2]
+        r->expectString("after swap, nat[0]", n0, "three")
+        r->expectString("after swap, nat[2]", n2, "one")
+
+        String natTaken := nat->remove(0)
+        r->expectString("remove(0) returns the element", natTaken, "three")
+        r->expectInt("remove shrinks the native array", nat.length, 2)
+    }
+
+    // Ported from smokes_archived/fixedArrayAggregateSmoke (I.J.i).
+    METHOD core_I_J_i_fixedArrayAggregateSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i fixedArrayAggregateSmoke: STRUCT[N] fixed — in-place field write + .length")
+        Vec3[3] vs
+        vs[0].x = 5
+        vs[0].y = 7
+        vs[2].z = 9
+        r->expectInt("vs[0].x after write", vs[0].x, 5)
+        r->expectInt("vs[0].y after write", vs[0].y, 7)
+        r->expectInt("vs[2].z after write", vs[2].z, 9)
+        r->expectInt("untouched slot reads default", vs[1].x, 0)
+        r->expectInt("fixed .length == N (all slots live)", vs.length, 3)
+
+        r->beginSection("I.J.i fixedArrayAggregateSmoke: VALUE CLASS[N] fixed — element assign + field read")
+        Pt[3] pts
+        pts[1] := CREATE Pt(2, 3)
+        r->expectInt("pts[1].a after assign", pts[1].a, 2)
+        r->expectInt("pts[1].b after assign", pts[1].b, 3)
+        r->expectInt("Pt fixed .length == N", pts.length, 3)
+
+        r->beginSection("I.J.i fixedArrayAggregateSmoke: MUTABLE REFERENCE to a fixed cell writes through")
+        // A fixed cell is a real `T&`, so a MUTABLE REFERENCE binds a mutable
+        // borrow — mutating through it updates the array element in place.
+        // (Bare REFERENCE stays an immutable const borrow, by design.)
+        MUTABLE REFERENCE Vec3 e =@ vs[1]
+        e.x = 100
+        e.z = 200
+        r->expectInt("write via mutable ref lands in cell (x)", vs[1].x, 100)
+        r->expectInt("write via mutable ref lands in cell (z)", vs[1].z, 200)
+    }
+
+    // Ported from smokes_archived/fixedArrayFieldSmoke (I.J.i).
+    METHOD core_I_J_i_fixedArrayFieldSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i fixedArrayFieldSmoke: fixed-size array as a data field")
+        Grid g := CREATE()
+        r->expectInt("int32[4] field reports its fixed length", g->cellCount(), 4)
+        r->expectInt("float64[3] field reports its fixed length", g->weightCount(), 3)
+        r->expectInt("unwritten slot reads as zero", g->untouchedCell(), 0)
+
+        r->beginSection("I.J.i fixedArrayFieldSmoke: writes through a MODIFY method land in the field")
+        g->seed()
+        r->expectInt("int32[4] field holds both writes", g->cellSum(), 55)
+        r->expectInt("neighbouring slot still zero after writes", g->untouchedCell(), 0)
+        r->expectFloat("float64[3] field holds its write", g->firstWeight(), 1.5, 0.0001)
+    }
+
+    METHOD fixedArrayInitCheck_int32() RETURNS boolean {
+        int32[4] a
+        int32 i = 0
+        WHILE i < 4 DO {
+            IF a[i] != 0 THEN { RETURN (FALSE) }
+            i = i + 1
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD fixedArrayInitCheck_float64() RETURNS boolean {
+        float64[8] d
+        int32 i = 0
+        WHILE i < 8 DO {
+            IF d[i] != 0.0 THEN { RETURN (FALSE) }
+            i = i + 1
+        }
+        RETURN (TRUE)
+    }
+
+    // The original failure needed a DIRTY stack to show up — a fresh frame can
+    // happen to be zero. Dirty one first, then declare the array over it.
+    METHOD fixedArrayInitCheck_after_call() RETURNS boolean {
+        int32 junk = fixedArrayInitDirty()
+        IF junk == 0 THEN { junk = 1 }
+        int32[6] a
+        int32 i = 0
+        WHILE i < 6 DO {
+            IF a[i] != 0 THEN { RETURN (FALSE) }
+            i = i + 1
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD fixedArrayInitDirty() RETURNS int32 {
+        int32[16] scratch
+        int32 i = 0
+        WHILE i < 16 DO {
+            scratch[i] = 0 - (i + 12345)
+            i = i + 1
+        }
+        RETURN (scratch[15])
+    }
+
+    // Ported from smokes_archived/fixedArrayInitSmoke (I.J.i).
+    METHOD core_I_J_i_fixedArrayInitSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i fixedArrayInitSmoke: a fixed array arrives zeroed")
+        r->expectBool("int32[4] is zeroed", fixedArrayInitCheck_int32(), TRUE)
+        r->expectBool("float64[8] is zeroed", fixedArrayInitCheck_float64(), TRUE)
+        r->expectBool("zeroed on a dirtied stack", fixedArrayInitCheck_after_call(), TRUE)
+    }
+
+    // Ported from smokes_archived/ndArrayArithmeticSmoke (I.J.i).
+    METHOD core_I_J_i_ndArrayArithmeticSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i ndArrayArithmeticSmoke: runtime-shape element-wise + - *")
+        int32 m = 2
+        int32 n = 3
+        float64[m,n] b
+        float64[m,n] c
+        b->fill(6.0)
+        c->fill(4.0)
+        float64[,] sum := b + c
+        float64[,] diff := b - c
+        float64[,] prod := b * c
+        r->expectFloat("(b+c)[1,2]", sum[1,2], 10.0, 0.0)
+        r->expectFloat("(b-c)[0,0]", diff[0,0], 2.0, 0.0)
+        r->expectFloat("(b*c)[1,1] Hadamard", prod[1,1], 24.0, 0.0)
+
+        r->beginSection("I.J.i ndArrayArithmeticSmoke: sources unchanged (fresh result array)")
+        r->expectFloat("b unchanged", b[1,2], 6.0, 0.0)
+        r->expectFloat("c unchanged", c[1,2], 4.0, 0.0)
+
+        r->beginSection("I.J.i ndArrayArithmeticSmoke: compound a = b + c + b")
+        float64[,] comp := b + c + b
+        r->expectFloat("(b+c+b)[0,0]", comp[0,0], 16.0, 0.0)
+
+        r->beginSection("I.J.i ndArrayArithmeticSmoke: fixed-shape element-wise")
+        float64[2,2] p
+        float64[2,2] q
+        p->fill(3.0)
+        q->fill(5.0)
+        float64[2,2] fp := p * q
+        r->expectFloat("fixed (p*q)[1,1]", fp[1,1], 15.0, 0.0)
+    }
+
+    // Ported from smokes_archived/ndArrayFixedSmoke (I.J.i).
+    METHOD core_I_J_i_ndArrayFixedSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i ndArrayFixedSmoke: float64[3,4] fixed-shape construct + index")
+        float64[3,4] a
+        a[0,0] = 1.5
+        a[2,3] = 9.0
+        a->fill(4.0)
+        r->expectInt("rank", a.rank, 2)
+        r->expectInt("count", a.count, 12)
+        r->expectInt("dim(0)", a->dim(0), 3)
+        r->expectInt("dim(1)", a->dim(1), 4)
+        r->expectFloat("after fill a[2,3]", a[2,3], 4.0, 0.0)
+        r->expectBool("fixed ND is contiguous", a->isContiguous(), TRUE)
+
+        r->beginSection("I.J.i ndArrayFixedSmoke: rank-3 fixed float64[2,2,2]")
+        float64[2,2,2] c
+        c[1,1,1] = 7.0
+        r->expectInt("count", c.count, 8)
+        r->expectFloat("c[1,1,1]", c[1,1,1], 7.0, 0.0)
+    }
+
+    // Ported from smokes_archived/ndArrayIterSmoke (I.J.i).
+    METHOD core_I_J_i_ndArrayIterSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i ndArrayIterSmoke: FOR (i, j) IN grid visits every cell")
+        int32 m = 3
+        int32 n = 4
+        float64[m,n] a
+        FOR (i, j) IN a {
+            a[i, j] = 1.0
+        }
+        float64 total = 0.0
+        FOR (i, j) IN a {
+            total = total + a[i, j]
+        }
+        r->expectFloat("sum after fill-by-iter = m*n", total, 12.0, 0.0)
+
+        r->beginSection("I.J.i ndArrayIterSmoke: coordinates index correctly (value depends on i,j)")
+        FOR (i, j) IN a {
+            a[i, j] = (i INTO float64) + (j INTO float64)
+        }
+        r->expectFloat("a[2,3] == 5.0", a[2,3], 5.0, 0.0)
+        r->expectFloat("a[0,1] == 1.0", a[0,1], 1.0, 0.0)
+
+        r->beginSection("I.J.i ndArrayIterSmoke: rank-3 FOR (i, j, k)")
+        float64[2,2,2] c
+        FOR (i, j, k) IN c {
+            c[i, j, k] = 2.0
+        }
+        float64 ct = 0.0
+        FOR (i, j, k) IN c {
+            ct = ct + c[i, j, k]
+        }
+        r->expectFloat("rank-3 sum = 8 * 2.0", ct, 16.0, 0.0)
+    }
+
+    // Ported from smokes_archived/ndArrayReshapeSmoke (I.J.i).
+    METHOD core_I_J_i_ndArrayReshapeSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i ndArrayReshapeSmoke: reshape preserves contiguous data, same total")
+        int32 m = 3
+        int32 n = 4
+        float64[m,n] a
+        a[0,0] = 1.0
+        a[2,3] = 12.0
+        boolean ok = a->reshapeTo(6, 2)
+        r->expectBool("reshape 3x4 -> 6x2 succeeds", ok, TRUE)
+        r->expectInt("dim(0) after reshape", a->dim(0), 6)
+        r->expectInt("dim(1) after reshape", a->dim(1), 2)
+        r->expectInt("count unchanged", a.count, 12)
+
+        r->beginSection("I.J.i ndArrayReshapeSmoke: reshape with wrong total fails, shape unchanged")
+        boolean bad = a->reshapeTo(5, 5)
+        r->expectBool("reshape to 25 cells fails", bad, FALSE)
+        r->expectInt("dim(0) unchanged after failed reshape", a->dim(0), 6)
+    }
+
+    // ── proven-safe read walks (witnesses for proven_at, 2026-09-24) ──
+    // The coordinate iterator: the compiler writes the bounds from g's own
+    // extents, so every g[i, j] is in range by construction.
+    METHOD ndArraySumByCoords(REFERENCE float64[,] g) RETURNS float64 {
+        float64 total = 0.0
+        FOR (i, j) IN g {
+            total = total + g[i, j]
+        }
+        RETURN (total)
+    }
+
+    // A fixed shape walked with constant bounds, in the coordinate order
+    // (axis 0 innermost): 3 and 4 against the declared extents 3 and 4.
+    METHOD ndArraySumFixed() RETURNS float64 {
+        float64[3,4] f
+        f->fill(2.0)
+        float64 total = 0.0
+        FOR j = 0 UNTIL 4 {
+            FOR i = 0 UNTIL 3 {
+                total = total + f[i, j]
+            }
+        }
+        RETURN (total)
+    }
+
+    // An explicit nest over a runtime shape: the inner loop's axis is a RANGE,
+    // the outer loop's coordinate a POINT — one guard each per inner-loop entry
+    // (A2-nd-range), no per-element check.
+    METHOD ndArraySumNest(REFERENCE float64[,] g) RETURNS float64 {
+        float64 total = 0.0
+        FOR j = 0 UNTIL g->dim(1) {
+            FOR i = 0 UNTIL g->dim(0) {
+                total = total + g[i, j]
+            }
+        }
+        RETURN (total)
+    }
+
+    // The control: a method call on the walked array inside the walk could
+    // change its shape, so the coordinate read keeps its per-axis check.
+    METHOD ndArraySumWithCall(REFERENCE float64[,] g) RETURNS float64 {
+        float64 total = 0.0
+        FOR (i, j) IN g {
+            total = total + g[i, j] + g->dim(0) * 0.0
+        }
+        RETURN (total)
+    }
+
+    // Ported from smokes_archived/ndArraySmoke (I.J.i).
+    METHOD core_I_J_i_ndArraySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── rank-2 runtime construction + a[i,j] get/set ──
+        r->beginSection("I.J.i ndArraySmoke: float64[m,n] construct + a[i,j] round-trip")
+        int32 m = 3
+        int32 n = 4
+        float64[m,n] a
+        a[0,0] = 1.5
+        a[2,3] = 9.0
+        a[1,2] = 4.25
+        r->expectFloat("a[0,0]", a[0,0], 1.5, 0.0)
+        r->expectFloat("a[2,3]", a[2,3], 9.0, 0.0)
+        r->expectFloat("a[1,2]", a[1,2], 4.25, 0.0)
+        r->expectFloat("untouched cell reads zero", a[2,0], 0.0, 0.0)
+
+        // ── column-major independence: [i,j] != [j,i] ──
+        r->beginSection("I.J.i ndArraySmoke: a[i,j] and a[j,i] are distinct cells")
+        float64[n,n] b
+        b[1,2] = 7.0
+        b[2,1] = 3.0
+        r->expectFloat("b[1,2]", b[1,2], 7.0, 0.0)
+        r->expectFloat("b[2,1]", b[2,1], 3.0, 0.0)
+
+        // ── rank-3 ──
+        r->beginSection("I.J.i ndArraySmoke: rank-3 float64[p,q,s] get/set")
+        int32 p = 2
+        int32 q = 3
+        int32 s = 4
+        float64[p,q,s] c
+        c[1,2,3] = 5.5
+        c[0,0,0] = 2.0
+        r->expectFloat("c[1,2,3]", c[1,2,3], 5.5, 0.0)
+        r->expectFloat("c[0,0,0]", c[0,0,0], 2.0, 0.0)
+
+        // ── Phase 4: container API (rank / count / dim, fill) ──
+        r->beginSection("I.J.i ndArraySmoke: shape inquiry + fill")
+        r->expectInt("a.rank", a.rank, 2)
+        r->expectInt("a.count", a.count, 12)
+        r->expectInt("a->dim(0)", a->dim(0), 3)
+        r->expectInt("a->dim(1)", a->dim(1), 4)
+        r->expectInt("c.rank (rank-3)", c.rank, 3)
+        a->fill(8.5)
+        r->expectFloat("after fill, a[0,0]", a[0,0], 8.5, 0.0)
+        r->expectFloat("after fill, a[2,3]", a[2,3], 8.5, 0.0)
+
+        // ── Phase 4: := deep-copy value semantics ──
+        r->beginSection("I.J.i ndArraySmoke: := deep-copies (independent storage)")
+        float64[m,n] d
+        d[0,0] = 1.0
+        float64[,] e := d
+        e[0,0] = 50.0
+        r->expectFloat("source d[0,0] unchanged", d[0,0], 1.0, 0.0)
+        r->expectFloat("copy e[0,0] changed", e[0,0], 50.0, 0.0)
+
+        // ── swap exchanges two cells in place, value and object (2026-11-03) ──
+        r->beginSection("I.J.i ndArraySmoke: swap exchanges two cells")
+        float64[m,n] sw
+        sw[0,0] = 1.0
+        sw[2,3] = 2.0
+        sw->swap(0, 0, 2, 3)
+        r->expectFloat("after swap, sw[0,0]", sw[0,0], 2.0, 0.0)
+        r->expectFloat("after swap, sw[2,3]", sw[2,3], 1.0, 0.0)
+        String[2,2] cellNames
+        cellNames[0,0] := "first"
+        cellNames[1,1] := "last"
+        cellNames->swap(0, 0, 1, 1)
+        REFERENCE String cell00 =@ cellNames[0,0]
+        REFERENCE String cell11 =@ cellNames[1,1]
+        r->expectString("after swap, cellNames[0,0]", cell00, "last")
+        r->expectString("after swap, cellNames[1,1]", cell11, "first")
+
+        // ── Phase 7: contiguous-buffer perf-seam query ──
+        r->beginSection("I.J.i ndArraySmoke: dense ND is contiguous")
+        r->expectBool("a->isContiguous()", a->isContiguous(), TRUE)
+
+        r->beginSection("I.J.i ndArraySmoke: proven-safe read walks")
+        int32 wr = 2
+        int32 wc = 3
+        float64[wr,wc] w
+        w->fill(1.5)
+        r->expectFloat("FOR (i, j) IN — read-only sum", ndArraySumByCoords(w), 9.0, 0.0)
+        r->expectFloat("fixed shape, constant bounds", ndArraySumFixed(), 24.0, 0.0)
+        r->expectFloat("explicit nest to the extents", ndArraySumNest(w), 9.0, 0.0)
+        r->expectFloat("control: a call on the array keeps its checks", ndArraySumWithCall(w), 9.0, 0.0)
+    }
+
+    // Rank-carrying spine as a parameter — extents are not part of the type.
+    METHOD ndObjectArrayCellCount(REFERENCE String[,] grid) RETURNS int64 {
+        RETURN (grid.count)
+    }
+
+    // Proven-safe read walk (witness for proven_at, 2026-09-24): the coordinate
+    // iterator takes its bounds from g's own extents, so every g[i, j] is in
+    // range by construction. Object cells are EMPTY-checked, as everywhere.
+    METHOD ndObjectArrayTotalLength(REFERENCE String[,] g) RETURNS int64 {
+        int64 total = 0
+        FOR (i, j) IN g {
+            IF g[i, j] THEN {
+                total = total + g[i, j]->length()
+            }
+        }
+        RETURN (total)
+    }
+
+    // Ported from smokes_archived/ndObjectArraySmoke (I.J.i).
+    METHOD core_I_J_i_ndObjectArraySmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ═══ 1. the EMPTY-cell model (I.J.i(p)) ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: String[2,2] — EMPTY cells; an N-D array does not grow")
+        String[2, 2] names
+        r->expectBool("count == 4", names.count == 4, TRUE)
+        r->expectInt("rank", names.rank, 2)
+        r->expectInt("dim(0)", names->dim(0), 2)
+        r->expectInt("dim(1)", names->dim(1), 2)
+        r->expectInt("stride(0) — column-major, axis 0 contiguous", names->stride(0), 1)
+        r->expectInt("stride(1)", names->stride(1), 2)
+        r->expectBool("isContiguous", names->isContiguous(), TRUE)
+        // There is no high-water-mark append, so an object cell starts EMPTY.
+        r->expectBool("cell starts EMPTY", NOT names[0, 1], TRUE)
+
+        // ═══ 2. the cell-semantics table (I.J.i(q)) ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: cell semantics — construct / move / reference / clone read")
+        names[0, 0] := "alpha"
+        names[1, 1] := "delta"
+        // Bug #293: the cell holds a String, which is ALWAYS present (I.D.vii.b),
+        // so `IS VALID` on it is E6068. Test the CONTENT instead.
+        r->expectBool("filled cell has content", names[0, 0]->isEmpty(), FALSE)
+        r->expectString("construct into cell", names[0, 0], "alpha")
+
+        // `:=` from an owned LOCAL — a move.
+        String owned := "moved-in"
+        names[0, 1] := owned
+        r->expectString("a[i,j] := local (move in)", names[0, 1], "moved-in")
+
+        // cell-to-cell: `swap` the two cells — no copy, no empty cell. The old
+        // `names[1, 0] := names[0, 0]` is E6040 (a cell is a reference, and the
+        // move left the source cell holding nothing).
+        names->swap(1, 0,  0, 0)
+        r->expectString("swap moved (0,0) into (1,0)", names[1, 0], "alpha")
+        r->expectBool("swap moved the EMPTY cell into (0,0)", NOT names[0, 0], TRUE)
+        names[0, 0] := DUPLICATE names[1, 0]
+        r->expectString("DUPLICATE copy of a cell", names[0, 0], "alpha")
+
+        // REFERENCE read — binds, does not copy. Asserted THROUGH the reference
+        // (`ref->equals(…)`), which is the borrow-read the language intends.
+        //
+        // Passing `ref` to an OWNING param (`METHOD take(String s)` →
+        // `const _ev_unique<String>&`) is REJECTED — E3038, "hand over an owned
+        // copy" (`.take(ref->clone())`). Until 2026-07-14 String was excluded from
+        // that check BY NAME and the call leaked a raw clang error instead; see the
+        // battery case e3038b_borrowStringIntoOwningParam (Bug #291).
+        //
+        // But `ref->equals(…)` below stays LEGAL, and that is the whole subtlety:
+        // `String IMPLEMENTS Equatable OF String`, so `equals`'s param sits in an
+        // interface TYPE-PARAM slot and lowers to `const String&` — a borrow binds
+        // there. One String, one ABI, plus a generic-interface override rule.
+        REFERENCE String ref =@ names[1, 1]
+        r->expectBool("REFERENCE T x =@ a[i,j] (read through the ref)",
+                      ref->equals("delta"), TRUE)
+
+        // COPY read — `T x := DUPLICATE a[i,j]`. The bare `T x := a[i,j]` is
+        // E6040: it used to be a clone the source never said.
+        String copied := DUPLICATE names[1, 1]
+        r->expectString("COPY read  T x := DUPLICATE a[i,j]", copied, "delta")
+        r->expectString("source cell SURVIVES the clone read", names[1, 1], "delta")
+
+        // ═══ 3. fill(v) — clones v into every cell ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: fill(v) — clone-per-cell")
+        String[2, 2] filled
+        filled->fill("same")
+        r->expectString("fill cell (0,0)", filled[0, 0], "same")
+        r->expectString("fill cell (1,1)", filled[1, 1], "same")
+        // Independent clones, not one shared handle: overwrite one, the rest stand.
+        filled[0, 0] := "changed"
+        r->expectString("cells are INDEPENDENT clones", filled[1, 1], "same")
+
+        // ═══ 4. clone() — deep, cell by cell ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: clone() — deep copy")
+        String[2, 2] src
+        src[0, 0] := "orig"
+        String[2, 2] dup := src->clone()
+        r->expectString("clone() copied the cell", dup[0, 0], "orig")
+        dup[0, 0] := "mutated"
+        r->expectString("clone is INDEPENDENT of the source", src[0, 0], "orig")
+
+        // ═══ 5. runtime extents from all-IDENT locals (analyzer reclassification) ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: String[rows,cols] — runtime extents (parametric-shaped)")
+        int32 rows = 2
+        int32 cols = 3
+        String[rows, cols] grid
+        r->expectBool("grid.count == 6", grid.count == 6, TRUE)
+        grid[1, 2] := "omega"
+        r->expectString("grid[1,2]", grid[1, 2], "omega")
+        r->expectInt("passes as the String[,] spine param", .ndObjectArrayCellCount(grid), 6)
+
+        // column-major independence — [i,j] and [j,i] are distinct cells
+        grid[0, 1] := "zero-one"
+        grid[1, 0] := "one-zero"
+        r->expectString("a[0,1] distinct from a[1,0]", grid[0, 1], "zero-one")
+        r->expectString("a[1,0] distinct from a[0,1]", grid[1, 0], "one-zero")
+
+        // ═══ 6. reshapeTo — descriptor-only (no realloc, no data move) ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: reshapeTo — descriptor-only re-extent")
+        r->expectBool("reshapeTo(3,2) succeeds (same count)", grid->reshapeTo(3, 2), TRUE)
+        r->expectInt("extents re-set", grid->dim(0), 3)
+        r->expectBool("reshapeTo(5,5) REJECTED (count mismatch)", grid->reshapeTo(5, 5), FALSE)
+
+        // ═══ 7. fixed -> spine WIDEN (the kernel converting ctor) ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: widen — String[2,2] materialized as the String[,] spine")
+        String[2, 2] fixedGrid
+        fixedGrid[0, 0] := "wide"
+        String[,] spine := fixedGrid
+        r->expectBool("widened spine count == 4", spine.count == 4, TRUE)
+        r->expectString("cell transcribed into the spine", spine[0, 0], "wide")
+
+        // ═══ 8. FOR (i,j) IN — the coordinate iterator over object cells ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: FOR (i,j) IN objectArray")
+        String[2, 2] walk
+        walk[0, 0] := "a"
+        walk[1, 1] := "b"
+        int32 seen = 0
+        int32 filledCells = 0
+        FOR (i, j) IN walk {
+            seen = seen + 1
+            IF walk[i, j] THEN {
+                filledCells = filledCells + 1
+            }
+        }
+        r->expectInt("visited every cell", seen, 4)
+        r->expectInt("EMPTY-checked through the walk", filledCells, 2)
+
+        // ═══ 9. CLASS cells — dispatch through the cell ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: NdObjectArrayWidget[m,n] — CLASS cells")
+        NdObjectArrayWidget[rows, rows] ws
+        ws[0, 0] := CREATE NdObjectArrayWidget(10)
+        ws[1, 1] := CREATE NdObjectArrayWidget(32)
+        int32 sum = 0
+        IF ws[0, 0] THEN {
+            sum = sum + ws[0, 0]->value()
+        }
+        IF ws[1, 1] THEN {
+            sum = sum + ws[1, 1]->value()
+        }
+        r->expectInt("dispatch through object cells", sum, 42)
+        r->expectBool("unfilled CLASS cell is EMPTY", NOT ws[0, 1], TRUE)
+
+        // ═══ 10. INTERFACE cells — heterogeneous elements, virtual dispatch ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: Sink[m,n] — INTERFACE cells (element polymorphism)")
+        Sink[rows, rows] sinks
+        sinks[0, 0] := CREATE NdObjectArrayCounter(7)
+        sinks[1, 0] := CREATE NdObjectArrayCounter(35)
+        int32 total = 0
+        IF sinks[0, 0] THEN {
+            total = total + sinks[0, 0]->take()
+        }
+        IF sinks[1, 0] THEN {
+            total = total + sinks[1, 0]->take()
+        }
+        r->expectInt("virtual dispatch through interface cells", total, 42)
+        r->expectBool("unfilled INTERFACE cell is EMPTY", NOT sinks[0, 1], TRUE)
+
+        // ═══ 11. VALUE CLASS cells — VALUE-stored, so never EMPTY ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: Money[2,2] — VALUE CLASS cells default-construct")
+        Money[2, 2] cash
+        cash[0, 0] := CREATE Money(250)
+        r->expectBool("value cell round-trip", cash[0, 0]->cents() == 250, TRUE)
+        // A value cell has no EMPTY state — default-constructed, not null.
+        r->expectBool("untouched value cell default-constructs", cash[1, 1]->cents() == 0, TRUE)
+
+        // ═══ 11b. non-blittable STRUCT cells — a VALUE cell that owns a handle ═══
+        // `STRUCT NdObjectArrayTag { String label  int32 n }` holds a String, which is stored as
+        // an owning `_ev_unique<String>` — so NdObjectArrayTag is NOT byte-copyable and must route
+        // to the OBJECT backing (cloned per cell), not the value-array. Until
+        // 2026-07-14 the analyzer marked it BLITTABLE (the constitution wrongly
+        // counted the String family as blittable), which routed it to `_ValueArray`
+        // and its `is_trivially_copyable` static_assert — so a String-bearing STRUCT
+        // could not be used as an array element AT ALL, in 1-D or N-D.
+        r->beginSection("I.J.i ndObjectArraySmoke: NdObjectArrayTag[2,2] — non-blittable STRUCT cells (owns a String)")
+        NdObjectArrayTag[2, 2] tags
+        tags[0, 0].n = 7
+        tags[0, 0].label := "tagged"
+        r->expectInt("struct-cell field write/read", tags[0, 0].n, 7)
+        r->expectString("struct cell's INNER String field", tags[0, 0].label, "tagged")
+        // A value cell default-constructs (it is not a handle, so it is never EMPTY).
+        r->expectInt("untouched struct cell default-constructs", tags[1, 1].n, 0)
+        // Deep copy must clone THROUGH the struct to its inner String handle.
+        NdObjectArrayTag[2, 2] tagsCopy := tags->clone()
+        r->expectString("clone() deep-copies the struct's String", tagsCopy[0, 0].label, "tagged")
+        tagsCopy[0, 0].label := "changed"
+        r->expectString("the clone is INDEPENDENT (inner handle cloned, not shared)",
+                        tags[0, 0].label, "tagged")
+
+        // ═══ 12. CONTROL — the blittable column must be untouched ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: float64 — blittable control (unchanged lowering)")
+        float64[2, 2] nums
+        nums[0, 0] = 1.5
+        nums[1, 1] = 2.5
+        r->expectFloat("blittable cell round-trip", nums[0, 0], 1.5, 0.0)
+        r->expectFloat("blittable untouched cell is zero", nums[0, 1], 0.0, 0.0)
+        float64[rows, cols] dyn
+        dyn[1, 2] = 9.25
+        r->expectFloat("blittable dynamic cell", dyn[1, 2], 9.25, 0.0)
+        // whole-array Hadamard still works on the numeric column (E2132 forbids it
+        // on object cells; that rejection is a battery case).
+        float64[2, 2] twos
+        float64[2, 2] threes
+        twos->fill(2.0)
+        threes->fill(3.0)
+        float64[2, 2] prod := twos * threes
+        r->expectFloat("blittable Hadamard a * b", prod[0, 0], 6.0, 0.0)
+
+        // ═══ 13. rank-3 object array ═══
+        r->beginSection("I.J.i ndObjectArraySmoke: String[p,q,r] — rank 3")
+        String[2, 2, 2] cube
+        cube[1, 1, 1] := "deep"
+        r->expectInt("rank 3", cube.rank, 3)
+        r->expectBool("count == 8", cube.count == 8, TRUE)
+        r->expectString("rank-3 cell", cube[1, 1, 1], "deep")
+        r->expectBool("rank-3 untouched cell EMPTY", NOT cube[0, 0, 0], TRUE)
+
+        r->beginSection("I.J.i ndObjectArraySmoke: proven-safe read walk")
+        int32 tr = 2
+        int32 tc = 2
+        String[tr, tc] words
+        words[0, 0] := "ab"
+        words[1, 0] := "cde"
+        words[1, 1] := "f"
+        r->expectInt("FOR (i, j) IN — sum of present cell lengths", .ndObjectArrayTotalLength(words), 6)
+    }
+
+    // Ported from smokes_archived/ndParamMatrixSmoke (I.J.i).
+    METHOD core_I_J_i_ndParamMatrixSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i ndParamMatrixSmoke")
+        GridOps ops := CREATE GridOps()
+        int64 n = 2
+
+        // ═══ int32[,] ═══════════════════════════════════════════════════════
+        r->beginSection("I.J.i ndParamMatrixSmoke: int32[,] × REFERENCE")
+        int32[n, n] g
+        g[0, 0] = 1
+        g[0, 1] = 2
+        g[1, 0] = 3
+        g[1, 1] = 4
+        MUTABLE REFERENCE int32[,] gr =@ g
+        r->expectInt("non-MODIFY reads through the reference", ops->readInts(gr), 5)
+        r->expectInt("plain (borrow) param reads the same array", ops->plainInts(g), 5)
+        ops->writeInts(gr)
+        r->expectInt("MODIFY ran", ops->callCount(), 1)
+        r->expectInt("changed [0,1] seen by the caller", g[0, 1], 50)
+        r->expectInt("changed [1,0] seen by the caller", g[1, 0], 60)
+        r->expectInt("unchanged [0,0]", g[0, 0], 1)
+        r->expectInt("unchanged [1,1]", g[1, 1], 4)
+        r->expectInt("the reference sees the same cells", gr[1, 0], 60)
+        printline(("  caller: [0,0]=$1 [0,1]=$2 [1,0]=$3 [1,1]=$4")->format(
+            g[0, 0], g[0, 1], g[1, 0], g[1, 1]))
+
+        r->beginSection("I.J.i ndParamMatrixSmoke: int32[,] × owned handle (plain)")
+        int32[n, n] h
+        h[0, 0] = 10
+        h[0, 1] = 20
+        h[1, 0] = 30
+        h[1, 1] = 40
+        int32[,] shown := ops->showInts(h)
+        r->expectInt("non-MODIFY hands the array back intact [0,1]", shown[0, 1], 20)
+        int32[,] changed := ops->changeInts(shown)
+        r->expectInt("MODIFY ran", ops->callCount(), 2)
+        r->expectInt("changed [0,1] in the returned array", changed[0, 1], 70)
+        r->expectInt("changed [1,0] in the returned array", changed[1, 0], 80)
+        r->expectInt("unchanged [0,0]", changed[0, 0], 10)
+        r->expectInt("unchanged [1,1]", changed[1, 1], 40)
+        printline(("  caller: [0,0]=$1 [0,1]=$2 [1,0]=$3 [1,1]=$4")->format(
+            changed[0, 0], changed[0, 1], changed[1, 0], changed[1, 1]))
+
+        // ═══ String[,] ══════════════════════════════════════════════════════
+        r->beginSection("I.J.i ndParamMatrixSmoke: String[,] × REFERENCE")
+        String[n, n] s
+        s[0, 0] := "alpha"
+        s[0, 1] := "beta"
+        s[1, 0] := "gamma"
+        s[1, 1] := "delta"
+        MUTABLE REFERENCE String[,] sr =@ s
+        String seen := ops->readStrings(sr)
+        r->expectString("non-MODIFY reads through the reference", seen, "delta")
+        String plain := ops->plainStrings(s)
+        r->expectString("plain (borrow) param reads the same array", plain, "alpha")
+        ops->writeStrings(sr)
+        r->expectInt("MODIFY ran", ops->callCount(), 3)
+        r->expectString("changed [0,1] seen by the caller", s[0, 1], "bravo")
+        r->expectString("changed [1,0] seen by the caller", s[1, 0], "charlie")
+        r->expectString("unchanged [0,0]", s[0, 0], "alpha")
+        r->expectString("unchanged [1,1]", s[1, 1], "delta")
+        REFERENCE String viaRef =@ sr[1, 0]
+        r->expectString("the reference sees the same cells", viaRef, "charlie")
+
+        r->beginSection("I.J.i ndParamMatrixSmoke: String[,] × owned handle (plain)")
+        String[n, n] t
+        t[0, 0] := "one"
+        t[0, 1] := "two"
+        t[1, 0] := "three"
+        t[1, 1] := "four"
+        String[,] tshown := ops->showStrings(t)
+        r->expectString("non-MODIFY hands the array back intact [0,1]", tshown[0, 1], "two")
+        String[,] tchanged := ops->changeStrings(tshown)
+        r->expectInt("MODIFY ran", ops->callCount(), 4)
+        r->expectString("changed [0,1] in the returned array", tchanged[0, 1], "echo")
+        r->expectString("changed [1,0] in the returned array", tchanged[1, 0], "foxtrot")
+        r->expectString("unchanged [0,0]", tchanged[0, 0], "one")
+        r->expectString("unchanged [1,1]", tchanged[1, 1], "four")
+    }
+
+    // RETURN context: the fixed local widens into the spine return type.
+    METHOD ndWidenWidenedOnReturn() RETURNS float64[,] {
+        float64[3,4] f
+        f->fill(3.0)
+        f[2,3] = 8.0
+        RETURN (f)
+    }
+
+    // A spine param is fine — the caller binds the fixed array first (E2128).
+    METHOD ndWidenCornerOf(REFERENCE float64[,] m) RETURNS float64 {
+        RETURN (m[2,3])
+    }
+
+    // Ported from smokes_archived/ndWidenSmoke (I.J.i).
+    METHOD core_I_J_i_ndWidenSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.i ndWidenSmoke: float64[3,4] fixed → float64[,] spine (binding context)")
+        float64[3,4] a
+        a->fill(2.0)
+        a[2,3] = 9.0
+
+        float64[,] w := a
+        r->expectFloat("filled cell survives the widen", w[0,0], 2.0, 0.0)
+        r->expectFloat("corner cell survives the widen", w[2,3], 9.0, 0.0)
+        r->expectInt("dim(0) preserved", w->dim(0), 3)
+        r->expectInt("dim(1) preserved", w->dim(1), 4)
+        r->expectInt("rank preserved", w.rank, 2)
+        r->expectInt("count preserved", w.count, 12)
+
+        r->beginSection("I.J.i ndWidenSmoke: the widen COPIES — the spine is not aliased to the fixed")
+        w[0,0] = 7.0
+        r->expectFloat("write to the spine leaves the fixed source alone", a[0,0], 2.0, 0.0)
+        r->expectFloat("and the spine keeps the written value", w[0,0], 7.0, 0.0)
+
+        r->beginSection("I.J.i ndWidenSmoke: fixed → spine at RETURN")
+        float64[,] rw := .ndWidenWidenedOnReturn()
+        r->expectFloat("returned spine keeps the fill", rw[0,0], 3.0, 0.0)
+        r->expectFloat("returned spine keeps the corner", rw[2,3], 8.0, 0.0)
+        r->expectInt("returned spine rank", rw.rank, 2)
+
+        r->beginSection("I.J.i ndWidenSmoke: a widened spine passes as a float64[,] arg")
+        r->expectFloat("bound-then-passed spine", .ndWidenCornerOf(w), 9.0, 0.0)
+
+        r->beginSection("I.J.i ndWidenSmoke: rank-3 float64[2,2,2] fixed → float64[,,] spine")
+        float64[2,2,2] c
+        c->fill(1.0)
+        c[1,1,1] = 5.0
+        float64[,,] cw := c
+        r->expectInt("rank-3 preserved", cw.rank, 3)
+        r->expectInt("rank-3 count preserved", cw.count, 8)
+        r->expectFloat("rank-3 corner survives", cw[1,1,1], 5.0, 0.0)
+        r->expectFloat("rank-3 filled cell survives", cw[0,0,0], 1.0, 0.0)
+    }
+}

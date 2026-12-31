@@ -21,7 +21,8 @@ ALIAS Networking::TlsContext
 //
 // Routes: GET /hello → "hello"; POST /echo → the body; GET /close → "bye"
 // with Connection: close; GET /slow → "slow" after 300 ms; GET /count → the
-// shared tally's new total; GET /hop → 302 to https://127.0.0.1:<port>/hello.
+// shared tally's new total; GET /hop → 302 to https://127.0.0.1:<port>/hello;
+// GET /inject → a response whose header value carries a CR LF.
 CLASS HttpServerJob IMPLEMENTS TaskStarter {
     PRIVATE boolean secure
     PRIVATE int64 maxBody
@@ -53,6 +54,7 @@ CLASS HttpServerJob IMPLEMENTS TaskStarter {
         routes->add(HttpMethod.GET, "/slow", CREATE SlowHandler())
         routes->add(HttpMethod.GET, "/count", CREATE CountingHandler(.tally))
         routes->add(HttpMethod.GET, "/hop", CREATE RedirectHandler())
+        routes->add(HttpMethod.GET, "/inject", CREATE InjectingHandler())
         RETURN (routes)
     }
 

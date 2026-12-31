@@ -1,4 +1,4 @@
-// BuildLedger.ev
+// BuildLedger.ev — the modules one `epm build` invocation has already compiled.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -20,17 +20,22 @@ MODULE epm
 /// Passed as `MUTABLE REFERENCE BuildLedger`, a non-`MODIFY` caller can still call
 /// `mark` through it (the borrow ABI makes that a plain `BuildLedger*`).
 ///
-/// Skipping is a COMPILE skip only — never a trust skip. The Layer B consent
-/// check runs over the full graph of every target before any of it is built, so a
-/// dependency that was already compiled is still checked against `epm.lock` for
-/// whoever depends on it next.
+/// Skipping is a COMPILE skip only: a member marked here is not rebuilt for a
+/// later target that depends on it.
 CLASS BuildLedger {
+    // The manifest names compiled so far, in the order they were marked.
     INTERNAL String[] names
 
+    /// Creates an empty ledger.
+    ///
+    /// Fails:   never.
     INIT() {
     }
 
     /// TRUE if a module of this manifest name has already been built here.
+    ///
+    /// Cost:    O(n) in the number of modules recorded.
+    /// Fails:   never.
     METHOD has(REFERENCE String name) RETURNS (boolean yes) {
         yes = FALSE
         FOR i = 0 UNTIL .names.length {
@@ -42,13 +47,21 @@ CLASS BuildLedger {
         RETURN (yes)
     }
 
-    /// Record a module as built. Idempotent.
+    /// Records a module as built.
+    ///
+    /// Idempotent.
+    ///
+    /// Cost:    O(n) in the number of modules recorded.
+    /// Fails:   never.
     MODIFY METHOD mark(REFERENCE String name) {
         IF NOT has(name) THEN { .names[.names.length] := name->clone() }
     }
 
-    /// How many distinct modules this invocation compiled — the one honest
-    /// summary line for a workspace build.
+    /// How many distinct modules this invocation compiled.
+    ///
+    /// It is the one honest summary line for a workspace build.
+    ///
+    /// Fails:   never.
     METHOD count() RETURNS (int64 n) {
         n = .names.length
         RETURN (n)

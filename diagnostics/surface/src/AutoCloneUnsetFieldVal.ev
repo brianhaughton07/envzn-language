@@ -1,0 +1,62 @@
+// AutoCloneUnsetFieldVal.ev — a type the surf_I_K_iv_autoCloneUnsetFieldSmoke case uses, ported from smokes/autoCloneUnsetFieldSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// autoCloneUnsetFieldSmoke / AutoCloneUnsetFieldVal.ev — Bug #154 + Bug #293 regression.
+//
+// HISTORY. Bug #154: a FINAL CLASS IMPLEMENTS Cloneable whose INIT(int64) left
+// the String field `.s` unset had a synthesized AUTO clone() that deep-copied
+// `.s` unconditionally (`this->s->clone()`) and SIGSEGV'd on the null handle.
+// The fix guarded each nullable field, so an unset String field cloned to EMPTY.
+//
+// That guard encoded a state the language does not have. Bug #293: a `String` is
+// NEVER EMPTY (I.D.vii.b) — an empty string is the PRESENT value `""` — and a
+// String field is auto-initialized to its default (I.E.e.i). The old behaviour
+// contradicted both, and the same null handle crashed anywhere it was READ, not
+// just in clone().
+//
+// The resolution is lazy materialisation: the field's storage starts NULL (so no
+// per-field malloc at construction — the cost that made eager default-init
+// unattractive), and the FIRST READ materialises `""` behind the scenes. So an
+// unset String field is observably `""`, everywhere, and cannot crash.
+//
+// This smoke now pins THAT: an INIT that leaves `.s` unset yields `""`, clone()
+// preserves it, and the set path still deep-copies.
+
+MODULE surface
+
+FINAL CLASS AutoCloneUnsetFieldVal IMPLEMENTS Cloneable {
+    INTERNAL Kind   kind
+    INTERNAL int64  i
+    INTERNAL String s
+
+    INIT() {
+        .kind = Kind.K_EMPTY
+        .i = 0
+        .s := ""
+    }
+
+    INIT(int64 value) {
+        .kind = Kind.K_INT
+        .i = value
+        // .s deliberately left UNSET — per I.E.e.i it IS "" (Bug #154/#293 trigger)
+    }
+
+    INIT(String value) {
+        .kind = Kind.K_STR
+        .i = 0
+        .s := value
+    }
+
+    AUTO METHOD clone() { }
+
+    METHOD getI() RETURNS int64 { RETURN (.i) }
+    METHOD getKind() RETURNS Kind { RETURN (.kind) }
+
+    // An unset String reads as "" — not EMPTY. (`.s IS VALID` is now E6068: a
+    // String is always present, so the test could never be false.)
+    METHOD isSEmpty() RETURNS boolean { RETURN (.s->isEmpty()) }
+    METHOD getS() RETURNS String { RETURN (.s) }
+}

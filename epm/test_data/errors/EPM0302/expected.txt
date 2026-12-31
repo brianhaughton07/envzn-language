@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0302] deps:version-conflict: two modules need different versions
+  in B/B.json, "dependencies"
+  'A': 1.0.0 is in use, but 'B' needs '^2.0.0'
+
+  Example:    app.json wants { "name": "Json", "version": "^1.0.0" }, Data.json wants "^2.0.0"
+  Corrected:  one range both accept, in Data.json: { "name": "Json", "version": "^1.0.0", "path": "../Json" }
+  See: epm/docs/DESIGN.md §§5 — Resolution model (V1)

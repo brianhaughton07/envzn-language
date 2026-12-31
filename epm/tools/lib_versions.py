@@ -12,8 +12,8 @@
 
 `record` covers every library some module needs from the `nativeDeps` registry: those a
 module declares in `external-dependencies`, and those a module reaches through a
-`${VAR}` in its `buildFlags` (Networking's OpenSSL). The toolchain modules are read as
-well as the workspace members, because Networking is in no workspace. A vendored
+`${VAR}` in its `buildFlags` (Networking's OpenSSL). The toolchain modules, named in
+mk/toolchain.mk, are read as well as the workspace members, because they are in no workspace. A vendored
 (`form: source`), `system` or `framework` declaration is skipped: nothing to upgrade.
 
 For each library it records the version, the prefix it resolved, that prefix's REAL path
@@ -39,14 +39,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evbuild import host_platform, load_config, resolve_native_dep  # noqa: E402
 
-TOOLCHAIN = ["kernel", "Networking", "epm"]
+# The toolchain is named in one place, mk/toolchain.mk, one `toolchain_add` line a module.
+# The staged copy, lib/toolchain.list, is epm's: `record` runs before anything is staged.
+_TOOLCHAIN_ADD = re.compile(r"^\$\(call toolchain_add,[^,]*,([^,)]+)", re.M)
 SKIP_FORMS = {"source"}
 SKIP_LINKS = {"system", "framework"}
 _VAR = re.compile(r"\$\{(\w+)\}")
 
 
+def toolchain(root: Path) -> list[str]:
+    """The toolchain's module folders, the kernel first, as mk/toolchain.mk names them."""
+    listing = root / "mk" / "toolchain.mk"
+    text = listing.read_text() if listing.exists() else ""
+    return ["kernel"] + _TOOLCHAIN_ADD.findall(text)
+
+
 def _modules(root: Path) -> list[str]:
-    out = list(TOOLCHAIN)
+    out = toolchain(root)
     for ws in sorted(root.glob("*-workspace.json")):
         for member in json.loads(ws.read_text()).get("members", []):
             if member not in out:

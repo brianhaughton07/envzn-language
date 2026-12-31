@@ -18,7 +18,7 @@ MODULE ENVZN
 TEMPLATE: GIVEN TYPES K, V, HASH;
             K IS (Hashable AND Equatable[K] AND Comparable[K] AND Cloneable), 
                   PRIMITIVE(EXCEPT boolean, opaque, complex);
-            V IS Cloneable, PRIMITIVE (EXCEPT boolean);
+            V IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean);
             HASH IS int32, int64, int128, uint32, uint64, uint128:
 VALUE CLASS CollisionNode[K, V, HASH] IMPLEMENTS Cloneable,
                                                  Comparable OF CollisionNode[K, V, HASH],

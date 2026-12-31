@@ -1,30 +1,48 @@
-// WebSocketClient.ev
+// WebSocketClient.ev — a WebSocket client over plain TCP.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// A WebSocket client over plain TCP (design §8): connect upgrades one
-// connection at a path, then frames go out masked and come in unmasked. One
-// thread owns a client, so its methods are ordinary MODIFY methods.
-//
-// The upgraded connection is a WebSocketLink, which SecureWebSocketClient
-// shares (gh #519 keeps the two from sharing a parent below Client).
+/// A WebSocket client over plain TCP: connect upgrades one connection at a
+/// path, then frames go out masked and come in unmasked. One thread owns a
+/// client, so its methods are ordinary MODIFY methods.
+///
+/// The upgraded connection is a WebSocketLink, which SecureWebSocketClient
+/// shares (the two cannot share a parent below Client).
 CLASS WebSocketClient EXTENDS Client {
+    // The Origin header to send.
     PRIVATE String origin           // sent as the Origin header; "" sends none
+    // The upgraded connection.
     PRIVATE WebSocketLink link      // the upgraded connection; EMPTY until connect succeeds
 
-    // Before connect: the Origin header to send.
+    /// Sets the Origin header to send.
+    ///
+    /// Expects: called before connect.
+    /// Fails:   never.
     MODIFY METHOD setOrigin(REFERENCE String origin) {
         .origin := DUPLICATE origin
     }
 
-    // Opens the connection and upgrades it at path: a random 16-byte key, and
-    // the server's Sec-WebSocket-Accept checked against it. A refusal is a
-    // FAILURE naming its status ("refused 404").
+    /// Opens the connection and upgrades it at path.
+    ///
+    /// The upgrade uses a random 16-byte key, and the server's Sec-WebSocket-Accept checked against it. A connection
+    /// already upgraded is replaced only when this one succeeds.
+    ///
+    /// Fails:   STATUS FAILURE("request refused: <why>"), before anything is
+    ///          opened, when the path or Origin would end its line early
+    ///          (WebSocketHandshake.checkClientRequest); STATUS FAILURE with
+    ///          the connect or TLS error from openConnection; STATUS FAILURE
+    ///          from WebSocketLink.upgrade — a refusal names its status
+    ///          ("refused 404").
     MODIFY METHOD connect(REFERENCE String path) RETURNS STATUS {
+        STATUS writable = WebSocketHandshake.checkClientRequest(path, .origin)
+        MATCH writable {
+            WHEN SUCCESS: { }
+            WHEN PARTIAL_SUCCESS(note): { }
+            WHEN FAILURE(why): { RETURN (FAILURE(("request refused: $1")->format(why))) }
+        }
         IF openConnection() THEN {
             Connection c := $RETURNED
             WebSocketLink opened := CREATE WebSocketLink(c)
@@ -36,28 +54,43 @@ CLASS WebSocketClient EXTENDS Client {
         ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
     }
 
-    // One text message, masked; FAILURE("not connected") before connect.
+    /// Sends one text message, masked.
+    ///
+    /// Fails:   STATUS FAILURE("not connected") before connect; as
+    ///          WebSocketLink.sendText.
     MODIFY METHOD sendText(REFERENCE String s) RETURNS STATUS {
         IF .link IS VALID THEN { RETURN (.link->sendText(s)) }
         RETURN (FAILURE("not connected"))
     }
 
-    // One binary message, masked; FAILURE("not connected") before connect.
+    /// Sends one binary message, masked.
+    ///
+    /// Fails:   STATUS FAILURE("not connected") before connect; as
+    ///          WebSocketLink.sendBinary.
     MODIFY METHOD sendBinary(ByteBuffer b) RETURNS STATUS {
         IF .link IS VALID THEN { RETURN (.link->sendBinary(b)) }
         RETURN (FAILURE("not connected"))
     }
 
-    // A ping carrying payload, clipped to the 125 bytes a control frame
-    // allows; receive counts the pong, as pongsSeen shows.
+    /// Sends a ping carrying payload, clipped to the 125 bytes a control
+    /// frame allows.
+    ///
+    /// receive counts the pong, as pongsSeen shows.
+    ///
+    /// Fails:   STATUS FAILURE("not connected") before connect; as
+    ///          WebSocketLink.ping.
     MODIFY METHOD ping(ByteBuffer payload) RETURNS STATUS {
         IF .link IS VALID THEN { RETURN (.link->ping(payload)) }
         RETURN (FAILURE("not connected"))
     }
 
-    // The next data message, waiting at most timeoutMillis. A ping is
-    // answered and a pong counted on the way; a close from the server is
-    // echoed and is a FAILURE naming its code ("closed 1001").
+    /// The next data message, waiting at most timeoutMillis.
+    ///
+    /// A ping is answered and a pong counted on the way.
+    ///
+    /// Fails:   STATUS FAILURE("not connected") before connect; a close from
+    ///          the server is echoed and is a FAILURE naming its code ("closed
+    ///          1001"); otherwise as WebSocketLink.receive.
     MODIFY METHOD receive(int32 timeoutMillis) RETURNS (WebSocketMessage m | STATUS s) {
         IF .link IS VALID THEN {
             IF .link->receive(timeoutMillis) THEN {
@@ -73,31 +106,50 @@ CLASS WebSocketClient EXTENDS Client {
         RETURN (s)
     }
 
-    // Sends a close frame and waits for the server's; lastCloseCode() is then the code it sent back.
+    /// Sends a close frame and waits for the server's.
+    ///
+    /// lastCloseCode() is then the code it sent back.
+    ///
+    /// Fails:   STATUS FAILURE("not connected") before connect; as
+    ///          WebSocketLink.close.
     MODIFY METHOD close(int32 code, REFERENCE String reason) RETURNS STATUS {
         IF .link IS VALID THEN { RETURN (.link->close(code, reason)) }
         RETURN (FAILURE("not connected"))
     }
 
-    // The code of the last close frame the server sent; 0 before any.
+    /// The code of the last close frame the server sent.
+    ///
+    /// Returns: 0 before any close frame, or before connect.
+    /// Fails:   never.
     METHOD lastCloseCode() RETURNS int32 {
         IF .link IS VALID THEN { RETURN (.link->lastCloseCode()) }
         RETURN (0)
     }
 
-    // Every pong the server has sent.
+    /// How many pongs the server has sent.
+    ///
+    /// Returns: 0 before connect.
+    /// Fails:   never.
     METHOD pongsSeen() RETURNS int32 {
         IF .link IS VALID THEN { RETURN (.link->pongsSeen()) }
         RETURN (0)
     }
 
+    /// Creates a client for host:port over plain TCP; nothing is opened yet.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String host, int32 port) {
         SUPER(host, port, CREATE PlainTransport())
         .origin = ""
         .link := EMPTY
     }
 
-    // Fills Client's slot; hostHeader leaves out port 80.
+    /// Fills Client's slot: the scheme a URL for this client would carry.
+    ///
+    /// hostHeader leaves out port 80.
+    ///
+    /// Returns: "ws".
+    /// Fails:   never.
     PROTECTED METHOD scheme() RETURNS String {
         RETURN ("ws")
     }

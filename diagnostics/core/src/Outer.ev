@@ -1,0 +1,34 @@
+// diagnostics / core / src (ported from smokes_archived/chainAssignSmoke) / Outer.ev — chained-LHS assignment on a self-field.
+//
+// Pre-fix: the parser routed `.field` at statement position into
+// parse_self_assign which only accepted a single `.field <op> rhs`.
+// Chains like `.inner.v = 5` raised "expected =, :=, or =@".
+//
+// Post-fix: parse_self_assign collects an arbitrary chain after the
+// first field; the emitter walks the chain via the existing
+// _emit_FieldAccess machinery (which now wraps owning class self-fields
+// in `(*...)` so subsequent member access uses arrow-equivalent shape).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS Outer {
+    Inner inner
+
+    INIT() {
+        .inner := CREATE Inner(7)
+    }
+
+    MODIFY METHOD bumpInner(int32 add) {
+        // Chained-LHS self-assign: `.inner.v = ...` walks through the
+        // owning class self-field.
+        .inner.v = .inner.v + add
+    }
+
+    METHOD getValue() RETURNS int32 {
+        RETURN (.inner.v)
+    }
+}

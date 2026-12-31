@@ -33,7 +33,7 @@ FINAL CLASS OwnedListIterator[T] IMPLEMENTS ReferenceIterator OF T {
             .cursorRef =@ sourceHeadNode.next
         }
         ELSE {
-            ASSERT(FALSE) => "OwnedListIterator INIT invariant: head.next unexpectedly EMPTY"
+            UNREACHABLE! => "OwnedListIterator INIT invariant: head.next unexpectedly EMPTY"
         }
     }
 

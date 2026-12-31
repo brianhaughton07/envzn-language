@@ -1,0 +1,34 @@
+// JobCounter.ev — the count the surf_I_L_vi_awaitIdleAfterJobs case's jobs
+// share. A SHARED CLASS, so every job can hold it while the case still owns it;
+// the count itself is an AtomicInt64, so concurrent jobs never lose an increment.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+SHARED CLASS JobCounter IMPLEMENTS Shareable {
+    PRIVATE AtomicInt64 count
+
+    INIT() {
+        .count := CREATE AtomicInt64(0)
+    }
+
+    // Adds one, retrying until no other job changed the count in between.
+    METHOD bump() {
+        boolean done = FALSE
+        WHILE NOT done DO {
+            int64 seen = .count->load()
+            done = .count->compareExchange(seen, seen + 1)
+        }
+    }
+
+    METHOD value() RETURNS int64 {
+        RETURN (.count->load())
+    }
+
+    METHOD shareableKind() RETURNS String {
+        RETURN ("JobCounter")
+    }
+}

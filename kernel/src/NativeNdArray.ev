@@ -417,7 +417,12 @@ PRIMITIVE NativeNdArray[T] {
                 }
             }
             ELSE {
-                RETURN (DUPLICATE v)                 // A primitive, struct or enum: a value.
+                WHEN T IS Inoperative {
+                    RETURN (v->clone())              // An opaque is move-only: clone() is its copy.
+                }
+                ELSE {
+                    RETURN (DUPLICATE v)             // A primitive, struct or enum: a value.
+                }
             }
         }
     }

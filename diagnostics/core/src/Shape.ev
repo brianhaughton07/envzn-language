@@ -1,0 +1,15 @@
+// diagnostics / core / src/Shape.ev — ported from smokes_archived/arrayIfaceRefBindSmoke/Shape.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+/// Bug #282 regression — `=@ arr[i]` (reference-bind an Array[interface] subscript)
+/// + per-element virtual dispatch. Array.subscript is a pipe-XOR
+/// `(MUTABLE REFERENCE T | STATUS)`, so `_EvGet<0>(subscript(i))` extracts the
+/// reference correctly. Pins the mutable + read-only bind and mutation-through-ref.
+INTERFACE Shape EXTENDS Cloneable {
+    METHOD sides() RETURNS int32
+    MODIFY METHOD grow()
+}

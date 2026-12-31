@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0605] toolchain:no-cxx: the C++ compiler is not installed
+  in tc/epm/build-config.json
+  '/opt/llvm-missing/bin/clang++' does not exist
+
+  Example:    epm build  (the configured clang++ was uninstalled)
+  Corrected:  install clang, or point build-config.json at one
+  See: epm/docs/DESIGN.md §§14 — Dependencies & environmental prerequisites

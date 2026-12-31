@@ -1,0 +1,28 @@
+// IntUtil.ev — a type the surf_I_N_namespaceSmoke case uses, ported from smokes/namespaceSmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// namespaceSmoke / IntUtil.ev — exercises the NAMESPACE construct: a stateless
+// free-function host (lowers to a C++ `namespace`, no instance). Covers a
+// primitive return, a class (String) return (the owning-handle wrap), and a
+// pipe/STATUS return (the fallible tuple lowering).
+MODULE surface
+
+NAMESPACE IntUtil {
+    METHOD square(int32 x) RETURNS int32 {
+        RETURN (x * x)
+    }
+    METHOD label(int32 x) RETURNS String {
+        RETURN (x INTO String)
+    }
+    METHOD half(int32 x) RETURNS (int32 value | STATUS status) {
+        IF (x % 2) != 0 THEN {
+            status = FAILURE("half: odd input")
+            RETURN (status)
+        }
+        value = x / 2
+        RETURN (value)
+    }
+}

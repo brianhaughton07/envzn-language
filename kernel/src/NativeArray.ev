@@ -22,6 +22,7 @@ FOREIGN BIND ev_arr_present(REFERENCE EvArr a, int64 i, C.size_t esz) RETURNS in
 FOREIGN BIND ev_arr_zero_live(MUTABLE REFERENCE EvArr a, C.size_t esz)
 FOREIGN BIND ev_arr_copy_to_bytes(REFERENCE EvArr src, MUTABLE REFERENCE EvArr dst, int64 n, C.size_t esz, C.size_t ealign) RETURNS int32
 FOREIGN BIND ev_arr_append_range_bytes(MUTABLE REFERENCE EvArr dst, REFERENCE EvArr src, C.size_t esz, C.size_t ealign) RETURNS int32
+FOREIGN BIND ev_arr_append_window_bytes(MUTABLE REFERENCE EvArr dst, REFERENCE EvArr src, int64 off, int64 n, C.size_t esz, C.size_t ealign) RETURNS int32
 
 // The cell at index i, borrowed; the borrow mirrors the array's mutability.
 TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
@@ -259,6 +260,50 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
+    /// Appends a copy of other's elements off ..< off + n; other may be this array.
+    /// EMPTY cells stay EMPTY.
+    ///
+    /// Cost:    O(n), plus growth; one block copy for a ValuePrimitive element.
+    /// Fails:   PANIC IndexOutOfBoundsError when off ..< off + n is not inside
+    ///          0 ..< other.length();
+    ///          PANIC MathError when the block cannot grow.
+    MODIFY METHOD appendWindow(REFERENCE NativeArray[T] other, int64 off, int64 n) {
+        IF (off < 0) OR (n < 0) OR (off > other.store.length) OR (n > (other.store.length - off)) THEN {
+            PANIC IndexOutOfBoundsError(("appendWindow($1, $2) on a native array of length $3")->format(off, n, other.store.length))
+        }
+        int64 base = .store.length
+        boolean bulk = FALSE
+        WHEN T IS ValuePrimitive { bulk = TRUE } ELSE { bulk = FALSE }
+        IF bulk THEN {
+            int32 rc = 0
+            UNSAFE {
+                rc = FOREIGN::ev_arr_append_window_bytes(.store, other.store, off, n, SIZE OF T, ALIGNMENT OF T)
+            }
+            IF rc < 0 THEN {
+                PANIC MathError("a native array cannot grow past the size ceiling")
+            }
+            RETURN
+        }
+        reserve(base + n)
+        UNSAFE {
+            FOR i = 0 UNTIL n {
+                boolean present = TRUE
+                WHEN T IMPLEMENTS Cloneable {
+                    present = FOREIGN::ev_arr_present(other.store, off + i, SIZE OF T) == 1
+                }
+                ELSE {
+                    // A primitive or struct cell has no EMPTY state: it is always copied.
+                }
+                IF present THEN {
+                    $? = FOREIGN::ev_arr_put[T](.store, base + i,
+                                                elementCopy(FOREIGN::ev_arr_at[T](other.store, off + i, SIZE OF T, ALIGNMENT OF T)),
+                                                SIZE OF T, ALIGNMENT OF T)
+                }
+            }
+            .store.length = base + n
+        }
+    }
+
     /// Moves element i out and returns it, sliding later elements down one place.
     ///
     /// Cost:    O(n - i).
@@ -429,7 +474,12 @@ PRIMITIVE NativeArray[T] {
                 }
             }
             ELSE {
-                RETURN (DUPLICATE v)                 // A primitive, struct or enum: a value.
+                WHEN T IS Inoperative {
+                    RETURN (v->clone())              // An opaque is move-only: clone() is its copy.
+                }
+                ELSE {
+                    RETURN (DUPLICATE v)             // A primitive, struct or enum: a value.
+                }
             }
         }
     }

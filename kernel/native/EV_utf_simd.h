@@ -5,8 +5,7 @@
 // SPDX-License-Identifier: MIT
 //
 // The engine under EV_utf_native.c (the window layer behind UTFCodec.ev) and
-// EV_cstr.c. It replaced a vendored C++ library (2026-12-01); the design is
-// docs/specifications-drafted/kernel-utf-codec-design.md. ENVZN.hpp never
+// EV_cstr.c. It replaced a vendored C++ library (2026-12-01). ENVZN.hpp never
 // includes this header: only those two natives and the native oracles do.
 //
 // Each function takes a pointer to the first element of its window and a count,

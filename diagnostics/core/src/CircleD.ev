@@ -1,0 +1,13 @@
+// diagnostics / core / src/CircleD.ev — ported from smokes_archived/arrayIfaceDispatch/CircleD.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CircleD IMPLEMENTS ArrayIfaceDispatchDrawable {
+    INIT() { }
+    METHOD draw() RETURNS String { RETURN ("circle") }
+    METHOD clone() RETURNS CircleD { RETURN (CREATE CircleD()) }
+}

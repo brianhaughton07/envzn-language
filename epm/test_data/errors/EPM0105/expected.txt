@@ -1,0 +1,9 @@
+exit: 2
+error [EPM0105] cli:not-a-dependency: not a dependency of this module
+  at the command line: epm remove Netwrking
+  'Netwrking' is not in mod/mod.json, "dependencies"
+  did you mean: Networking?
+
+  Example:    epm remove Netwrking
+  Corrected:  epm remove Networking
+  See: epm/README.md §Examples

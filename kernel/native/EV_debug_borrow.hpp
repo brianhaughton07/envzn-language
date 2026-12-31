@@ -31,6 +31,8 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "EV_forever.hpp"
+
 namespace ENVZN {
 namespace _debug_borrow {
 
@@ -43,25 +45,33 @@ struct Entry {
 // Does:    the mutex that guards the table.
 // When:    every acquire and release.
 // Expects: nothing.
-// Returns: the one mutex, created on first use.
+// Returns: the one mutex, created on first use and never destroyed: a task
+//          thread still running at exit may hold it (graceful-exit design, P1).
 // Frees:   nothing.
 // Fails:   never.
 // Panics:  never.
 inline std::mutex& _mtx() {
-    static std::mutex m;            // guards the table across spawned tasks
-    return m;
+    // DEAD-CANDIDATE 2026-12-30 a static std::mutex registers its destructor at exit (gh #752):
+    //     static std::mutex m;            // guards the table across spawned tasks
+    //     return m;
+    static _ev_forever<std::mutex> m;   // guards the table across spawned tasks
+    return m.v;
 }
 
 // Does:    the table of live borrows, by referent address.
 // When:    every acquire and release, with the mutex held.
 // Expects: nothing.
-// Returns: the one table, created on first use.
+// Returns: the one table, created on first use and never destroyed, for the
+//          same reason as the mutex.
 // Frees:   nothing.
 // Fails:   never.
 // Panics:  never.
 inline std::unordered_map<const void*, Entry>& _tbl() {
-    static std::unordered_map<const void*, Entry> t;
-    return t;
+    // DEAD-CANDIDATE 2026-12-30 a static map registers its destructor at exit (gh #752):
+    //     static std::unordered_map<const void*, Entry> t;
+    //     return t;
+    static _ev_forever<std::unordered_map<const void*, Entry>> t;
+    return t.v;
 }
 
 // Does:    reports a borrow violation to standard error and aborts.

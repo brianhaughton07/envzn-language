@@ -1,0 +1,18 @@
+// diagnostics / core / src (ported from smokes_archived/valueClassSmoke) / ValueClassHolder.ev — exercises the field-declaration
+// emission site for the value-class carve-out. The `slot` field
+// emits as an inline `ValDynString slot;`, not `_ev_unique<ValDynString> slot;`.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+
+CLASS ValueClassHolder {
+    ValDynString slot
+
+    INIT() {
+        .slot := CREATE ValDynString()
+    }
+}

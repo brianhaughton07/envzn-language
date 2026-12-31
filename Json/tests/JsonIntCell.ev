@@ -1,0 +1,24 @@
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// One integer, the element type JsonGrammarTest reads a top-level array of through
+// Codec.parseArrayBytes.
+MODULE JsonTest
+
+CLASS JsonIntCell IMPLEMENTS Cloneable, Reconstructable {
+    int64 value
+
+    INIT() {
+        .value = 0
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS {
+        IF source->readInt64() THEN { .value = $= } ELSE { RETURN (FAILURE($!)) }
+        RETURN (RESTORE())
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS { RETURN (SUCCESS) }
+}

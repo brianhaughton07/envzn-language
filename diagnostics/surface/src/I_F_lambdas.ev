@@ -1,0 +1,113 @@
+// diagnostics / surface / src/I_F_lambdas.ev — Section I.F part v: lambdas.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+CLASS SurfIFLambdas {
+    INIT() { }
+
+    // lambdaSmoke — higher-order functions over Array[T] (Bug #59 / I.F.v).
+    //
+    // The first end-to-end exercise of LAMBDA parameters: map / filter / reduce with
+    // expression- and block-form lambda literals, the surface that was commented out
+    // in Array.ev for the whole life of Bug #59 (unblocked 2026-06-26). Codegen is
+    // C++20 `auto` params + `[&]` literals; the analyzer infers each lambda's
+    // signature from how the method invokes the parameter.
+    //
+    // Ported from smokes/lambdaSmoke.
+    METHOD surf_I_F_v_lambdaSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        Array[int32] nums := CREATE Array[int32]()
+        nums->append(1)
+        nums->append(2)
+        nums->append(3)
+        nums->append(4)
+
+        // ── map: expression-form lambda, (int32)->int32 ──
+        r->beginSection("lambdaSmoke: map doubles each element")
+        Array[int32] doubled := nums->map(LAMBDA x: x * 2)
+        int32 mapSum := doubled->reduce(0, LAMBDA(a, x): a + x)
+        r->expectInt("sum of doubled [2,4,6,8]", mapSum, 20)
+
+        // ── filter: predicate lambda, (int32)->boolean ──
+        r->beginSection("lambdaSmoke: filter keeps elements > 2")
+        Array[int32] big := nums->filter(LAMBDA x: x > 2)
+        r->expectInt("count of elements > 2", big->size(), 2)
+
+        // ── reduce: 2-arg fold, (int32,int32)->int32 ──
+        r->beginSection("lambdaSmoke: reduce sums the elements")
+        int32 total := nums->reduce(0, LAMBDA(a, x): a + x)
+        r->expectInt("sum 1+2+3+4", total, 10)
+
+        // ── block-form lambda literal ──
+        r->beginSection("lambdaSmoke: block-form lambda")
+        Array[int32] plusTen := nums->map(LAMBDA(x) {
+            int32 y := x + 10
+            RETURN (y)
+        })
+        int32 incSum := plusTen->reduce(0, LAMBDA(a, x): a + x)
+        r->expectInt("sum of [11,12,13,14]", incSum, 50)
+
+        // ── class element type (move-only owning handles, not just primitives) ──
+        r->beginSection("lambdaSmoke: HOFs over a class element type")
+        Array[Cell] cells := CREATE Array[Cell]()
+        cells->append(CREATE Cell(5))
+        cells->append(CREATE Cell(0))
+        cells->append(CREATE Cell(3))
+        Array[Cell] positive := cells->filter(LAMBDA c: c->value() > 0)
+        r->expectInt("filter kept the two value>0 cells", positive->size(), 2)
+        Array[Cell] scaled := cells->map(LAMBDA c: CREATE Cell(c->value() * 10))
+        r->expectInt("map produced a cell per element", scaled->size(), 3)
+        Cell folded := cells->reduce(CREATE Cell(0), LAMBDA(acc, c): CREATE Cell(acc->value() + c->value()))
+        r->expectInt("reduce folds cells 5+0+3", folded->value(), 8)
+    }
+
+    // A lambda's result is EXACTLY the type its receiving signature owes (I.F.v):
+    // no widening, and a bare literal takes the owed type the way `int32 n := 0`
+    // does. Each lambda here must compile and run under that rule; each way of
+    // breaking it is a compiler-battery case (E7032).
+    METHOD surf_I_F_v_lambdaExactResult(MUTABLE REFERENCE evTest::TestRunner r) {
+        Array[int32] nums := CREATE Array[int32]()
+        nums->append(1)
+        nums->append(2)
+        nums->append(3)
+
+        r->beginSection("lambdaExactResult: Array[T] signatures from the kernel's .headers")
+        // map owes T: an int32 plus a literal is an int32.
+        Array[int32] bumped := nums->map(LAMBDA x: x + 1)
+        r->expectInt("map x + 1, last", bumped[2], 4)
+        // A bare literal takes the owed int32.
+        Array[int32] zeros := nums->map(LAMBDA x: 0)
+        r->expectInt("map to literal 0", zeros[1], 0)
+        // A captured int32 local is exactly the owed type.
+        int32 k = 10
+        Array[int32] shifted := nums->map(LAMBDA x: x + k)
+        r->expectInt("map x + captured k", shifted[0], 11)
+        // filter owes a boolean.
+        Array[int32] big := nums->filter(LAMBDA x: x > 1)
+        r->expectInt("filter x > 1", big->size(), 2)
+        // reduce owes T, block form.
+        int32 total := nums->reduce(0, LAMBDA (acc, v) { RETURN (acc + v) })
+        r->expectInt("reduce block form", total, 6)
+        // float64: map owes float64.
+        Array[float64] fs := CREATE Array[float64]()
+        fs->append(1.5)
+        Array[float64] doubled := fs->map(LAMBDA f: f * 2.0)
+        r->expectBool("map float64 doubles", doubled[0] == 3.0, TRUE)
+
+        r->beginSection("lambdaExactResult: same-module receivers")
+        // RETURN (f(5)) in an int32 method owes an int32; the literal takes it.
+        int32 seven = .twice(LAMBDA x: 7)
+        r->expectInt("same-module method, literal result", seven, 7)
+        // A same-module generic class: apply owes T, here int32.
+        LambdaSignatureBox[int32] box := CREATE LambdaSignatureBox[int32](4)
+        int32 sq = box->apply(LAMBDA v: v * v)
+        r->expectInt("same-module generic class", sq, 16)
+    }
+
+    METHOD twice(LAMBDA f) RETURNS int32 {
+        RETURN (f(5))
+    }
+}

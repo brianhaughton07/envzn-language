@@ -27,6 +27,10 @@ CLASS PosixTest {
         testReceiveTimeoutFiresNearItsDeadline(r)
         testWaitReadableTimesOutOnASilentPeer(r)
         testWaitReadableSeesSentBytes(r)
+        testAPollOnAClosedDescriptorFailsAndIsNoTimeout(r)
+        testAPlainSendTimeoutSaysSo(r)
+        r->beginSection("Posix: addresses")
+        testIpv6AddressesAreReadByInetPton(r)
         r->beginSection("Posix: refusal")
         testConnectToAClosedPortSaysRefused(r)
         testEndOfStreamReadsAsZero(r)
@@ -163,7 +167,9 @@ CLASS PosixTest {
             int32 sfd := $RETURNED[2]
             MeasuringTimer clock := CREATE()
             clock->silence()
-            boolean ready = Posix.waitReadable(cfd, 100)
+            boolean ready = TRUE
+            IF Posix.waitReadable(cfd, 100) THEN { ready := $RETURNED }
+            ELSE { r->fail("the wait on a silent peer does not fail", $ERR_MESSAGE) }
             int64 elapsedMillis = clock->elapsedNanos() / 1000000
             r->expectBool("a silent peer is not readable", ready, FALSE)
             r->expectBool("the wait took its 100 ms (>= 90)", elapsedMillis >= 90, TRUE)
@@ -180,7 +186,9 @@ CLASS PosixTest {
             binary[] hello
             FOR i = 0 UNTIL 5 { hello[hello.length] = 0x61 }
             r->expectStatusSuccess("the server side sends 5 bytes", Posix.send(sfd, hello, 5))
-            r->expectBool("the client sees them as readable", Posix.waitReadable(cfd, 1000), TRUE)
+            boolean ready = FALSE
+            IF Posix.waitReadable(cfd, 1000) THEN { ready := $RETURNED }
+            r->expectBool("the client sees them as readable", ready, TRUE)
             binary[] scratch := CREATE(64)
             IF Posix.recvInto(cfd, scratch) THEN {
                 int32 got := $RETURNED
@@ -258,5 +266,62 @@ CLASS PosixTest {
             Posix.closeFd(lfd)
         }
         ELSE { r->fail("a write to a closed peer fails", $ERR_MESSAGE) }
+    }
+
+    // A poll error used to read as "nothing arrived", which every caller
+    // reported as a timeout. A descriptor that is not open is the error a
+    // test can make on demand: it fails, naming EBADF, and says nothing of
+    // a timeout — and it fails at once, not after the wait.
+    METHOD testAPollOnAClosedDescriptorFailsAndIsNoTimeout(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF Posix.openListener("127.0.0.1", 0, 4) THEN {
+            int32 fd := $RETURNED
+            Posix.closeFd(fd)
+            MeasuringTimer clock := CREATE()
+            clock->silence()
+            String why = "the wait did not fail"
+            IF Posix.waitReadable(fd, 2000) THEN { }
+            ELSE { why := $ERR_MESSAGE }
+            int64 elapsedMillis = clock->elapsedNanos() / 1000000
+            r->expectBool(("a poll on a closed descriptor fails ($1)")->format(why), why->startsWith("poll: "), TRUE)
+            r->expectBool("and is not called a timeout", why->contains("timed out"), FALSE)
+            r->expectBool("and does not wait out its 2 s", elapsedMillis < 1000, TRUE)
+        }
+        ELSE { r->fail("a poll on a closed descriptor fails", $ERR_MESSAGE) }
+    }
+
+    // A peer that never reads fills the socket buffers; with SO_SNDTIMEO set,
+    // the send then times out and says so, the words a TLS send uses.
+    METHOD testAPlainSendTimeoutSaysSo(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF openPair() THEN {
+            int32 lfd := $RETURNED[0]
+            int32 cfd := $RETURNED[1]
+            int32 sfd := $RETURNED[2]
+            $? := Posix.setTimeouts(cfd, 0, 100)
+            binary[] big := TestBytes.filled(65536, 0x2A)
+            String why = "every send succeeded"
+            int32 rounds = 0
+            WHILE (rounds < 400) AND why->equals("every send succeeded") DO {
+                STATUS sent = Posix.send(cfd, big, 65536)
+                MATCH sent {
+                    WHEN SUCCESS: { }
+                    WHEN PARTIAL_SUCCESS(note): { }
+                    WHEN FAILURE(msg): { why := msg }
+                }
+                rounds++
+            }
+            r->expectString("a plain send that outlasts its timeout says so", why, "send timed out")
+            closeAll(lfd, cfd, sfd)
+        }
+        ELSE { r->fail("a plain send times out", $ERR_MESSAGE) }
+    }
+
+    METHOD testIpv6AddressesAreReadByInetPton(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectBool("::1 is IPv6", Posix.isIpv6Address("::1"), TRUE)
+        r->expectBool("a full address is IPv6", Posix.isIpv6Address("2606:4700:4700:0:0:0:0:1111"), TRUE)
+        r->expectBool("an IPv4 tail is IPv6", Posix.isIpv6Address("::ffff:1.2.3.4"), TRUE)
+        r->expectBool("a lone colon is not", Posix.isIpv6Address(":"), FALSE)
+        r->expectBool("nine groups are not", Posix.isIpv6Address("1:2:3:4:5:6:7:8:9"), FALSE)
+        r->expectBool("a host:port is not", Posix.isIpv6Address("example.com:443"), FALSE)
+        r->expectBool("two :: are not", Posix.isIpv6Address("1::2::3"), FALSE)
     }
 }

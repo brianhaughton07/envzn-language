@@ -1,0 +1,249 @@
+// diagnostics / core / src/I_K_lenses.ev — Part I.K.iii: a parent or interface type
+// is a LENS over the same object, never a conversion (LENS_LOWERING_DESIGN.md §14).
+// Fixtures: F-A (LnA..LnD, three parents stacked), F-B (LnX over LnI1..LnI3), F-C
+// (LnPA..LnPD, EXTENDS and IMPLEMENTS combined). The checked-narrowing cases (L2c)
+// are in I_K_lenses_checked.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIKLenses {
+    INIT() { }
+
+    // ── helpers: a parameter's concrete type is never statically known ──
+
+    METHOD isD(REFERENCE LnA a) RETURNS boolean {
+        WHEN a IS LnD {
+            RETURN (TRUE)
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+    }
+
+    METHOD isB(REFERENCE LnA a) RETURNS boolean {
+        WHEN a IS LnB {
+            RETURN (TRUE)
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+    }
+
+    METHOD isSib(REFERENCE LnA a) RETURNS boolean {
+        WHEN a IS LnSib {
+            RETURN (TRUE)
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+    }
+
+    METHOD dFieldThroughB(REFERENCE LnB b) RETURNS int32 {
+        WHEN b IS LnD {
+            RETURN (b->fromD())
+        }
+        ELSE {
+            RETURN (-1)
+        }
+    }
+
+    METHOD xThroughI1(REFERENCE LnI1 i) RETURNS int32 {
+        WHEN i IS LnX {
+            RETURN (i->three() + i.x)
+        }
+        ELSE {
+            RETURN (-1)
+        }
+    }
+
+    METHOD pdThroughI2(REFERENCE LnI2 i) RETURNS int32 {
+        WHEN i IS LnPD {
+            RETURN (i->one())
+        }
+        ELSE {
+            RETURN (-1)
+        }
+    }
+
+    METHOD whoThroughA(REFERENCE LnA a) RETURNS int32 {
+        RETURN (a->who())
+    }
+
+    // L2 — WHEN IS through every class lens of F-A: true for the object's class and
+    // every class between it and the lens, false for a sibling.
+    METHOD core_I_K_iii_lensWhenClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii WHEN IS through a parent-class lens asks the object")
+        LnD d := CREATE LnD()
+        LnSib s := CREATE LnSib()
+        LnB plainB := CREATE LnB()
+        r->expectBool("a D held as A IS D", isD(d), TRUE)
+        r->expectBool("a D held as A IS B (an ancestor between)", isB(d), TRUE)
+        r->expectBool("a D held as A IS NOT LnSib", isSib(d), FALSE)
+        r->expectBool("a LnSib held as A IS LnSib", isSib(s), TRUE)
+        r->expectBool("a LnSib held as A IS NOT D", isD(s), FALSE)
+        r->expectBool("a plain B held as A IS NOT D", isD(plainB), FALSE)
+        r->expectInt("narrowed from B to D, D's own method", dFieldThroughB(d), 4)
+        r->expectInt("a plain B does not narrow to D", dFieldThroughB(plainB), -1)
+    }
+
+    // L2 — WHEN IS through an interface lens (F-B, F-C).
+    METHOD core_I_K_iii_lensWhenInterface(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii WHEN IS through an interface lens asks the object")
+        LnX x := CREATE LnX()
+        LnY y := CREATE LnY()
+        LnPD pd := CREATE LnPD()
+        LnPC pc := CREATE LnPC()
+        r->expectInt("an LnX held as LnI1 IS LnX", xThroughI1(x), 10)
+        r->expectInt("an LnY held as LnI1 IS NOT LnX", xThroughI1(y), -1)
+        r->expectInt("an LnPD held as LnI2 IS LnPD; I1's method runs D's override", pdThroughI2(pd), 41)
+        r->expectInt("an LnPC held as LnI2 IS NOT LnPD", pdThroughI2(pc), -1)
+    }
+
+    // L2 — a call through a lens runs the CONCRETE body, and the SUPER chain runs.
+    METHOD core_I_K_iii_lensCallsConcrete(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii a call through a lens runs the concrete class's body")
+        LnD d := CREATE LnD()
+        r->expectInt("who() through A runs C's override over B's (SUPER chain)", whoThroughA(d), 23)
+        LnA a := CREATE LnD()
+        r->expectInt("fromA() through A runs D's override", a->fromA(), 101)
+        LnI1 i1 := CREATE LnPD()
+        r->expectInt("one() through I1 runs D's override (F-C)", i1->one(), 41)
+        LnI2 i2 := CREATE LnX()
+        r->expectInt("shared() through I2 is the object's one method", i2->shared(), 7)
+    }
+
+    // L2 — a mutation through one lens is seen through every other: one object.
+    METHOD core_I_K_iii_lensSameObject(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii every lens sees the same object")
+        LnD d := CREATE LnD()
+        {
+            MUTABLE REFERENCE LnA ma =@ d
+            ma->bump()
+        }
+        r->expectInt("bumped through A, read through D", d.a, 2)
+        REFERENCE LnC rc =@ d
+        r->expectInt("read through C", rc.a, 2)
+        LnX x := CREATE LnX()
+        {
+            MUTABLE REFERENCE LnI1 mx =@ x
+            WHEN mx IS LnX {
+                mx->bump()
+            }
+            ELSE {
+                UNREACHABLE! => "an LnX held as LnI1 is an LnX"
+            }
+        }
+        REFERENCE LnI3 r3 =@ x
+        r->expectInt("the I3 lens is the same LnX", xThroughI1(x), 11)
+        r->expectInt("three() through I3", r3->three(), 3)
+    }
+
+    // L2r — the round trip: concrete → lens → concrete, with no cast (flow proves it).
+    METHOD core_I_K_iii_lensRoundTrip(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii concrete to lens and back, no cast")
+        LnD d := CREATE LnD()
+        LnA a := d
+        LnD back := a
+        r->expectInt("D's own field survives the round trip", back.d, 4)
+        r->expectInt("and D's own method", back->fromD(), 4)
+        LnX x := CREATE LnX()
+        LnI3 i3 := x
+        LnX xback := i3
+        r->expectInt("LnX through LnI3 and back", xback.x, 7)
+        LnPD pd := CREATE LnPD()
+        LnI1 i1 := pd
+        LnPD pdback := i1
+        r->expectInt("LnPD through LnI1 (A's interface) and back", pdback->three(), 3)
+    }
+
+    // L2 / Q20 — IDENTITY of a lens-held value reports the CONCRETE class, and
+    // currentLens names the lens it is seen through.
+    METHOD core_I_K_iii_lensIdentity(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii IDENTITY through a lens names the object's class (Q20)")
+        LnA a := CREATE LnD()
+        r->expectString("IDENTITY(a).name", IDENTITY(a).name, "LnD")
+        r->expectString("IDENTITY(a).currentLens", IDENTITY(a).currentLens, "core::LnA")
+        LnD d := CREATE LnD()
+        r->expectString("a concrete hold: IDENTITY(d).name", IDENTITY(d).name, "LnD")
+        r->expectString("a concrete hold has no lens", IDENTITY(d).currentLens, "")
+    }
+
+    // Q20 through an INTERFACE lens. Held back until Phase 2: while an interface
+    // pointer addressed a base subobject the tag was out of reach (Brian,
+    // 2026-11-09). Since Phase 2 every lens is the object's own address.
+    METHOD core_I_K_iii_lensIdentityInterface(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii IDENTITY through an interface lens names the object's class (Q20)")
+        LnI2 i2 := CREATE LnX()
+        r->expectString("IDENTITY(i2).name", IDENTITY(i2).name, "LnX")
+        r->expectString("IDENTITY(i2).currentLens", IDENTITY(i2).currentLens, "core::LnI2")
+    }
+
+    // ── Phase 2: a lens dispatches through the tag (LENS_LOWERING_DESIGN.md §14) ──
+
+    // L1 — through each lens, every member that lens declares or inherits is callable.
+    METHOD core_I_K_iii_lensAllowedMembers(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii every allowed member through every lens")
+        LnA a := CREATE LnD()
+        r->expectInt("A: fromA() (D's override)", a->fromA(), 101)
+        r->expectInt("A: who() (C's override)", a->who(), 23)
+        LnB b := CREATE LnD()
+        r->expectInt("B: fromB()", b->fromB(), 2)
+        r->expectInt("B: fromA() inherited, D's override", b->fromA(), 101)
+        LnC c := CREATE LnD()
+        r->expectInt("C: fromC()", c->fromC(), 3)
+        r->expectInt("C: who()", c->who(), 23)
+        LnI1 i1 := CREATE LnX()
+        r->expectInt("I1: one() and shared()", i1->one() * 10 + i1->shared(), 17)
+        LnI2 i2 := CREATE LnX()
+        r->expectInt("I2: two() and shared()", i2->two() * 10 + i2->shared(), 27)
+        LnI3 i3 := CREATE LnX()
+        r->expectInt("I3: three()", i3->three(), 3)
+    }
+
+    // L3 — an object owned through a parent-class lens drops as its own class: its
+    // CLEANUP chain runs most-derived first. A `delete` through the base would run
+    // LnTA's alone (log 1), and leak the rest.
+    METHOD core_I_K_iii_lensDropThroughTag(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii an object held through a lens drops as its own class")
+        CoreLog log := CREATE CoreLog()
+        {
+            LnTA held := CREATE LnTD(log)
+            r->expectInt("level() through the lens is LnTD's", held->level(), 4)
+        }
+        r->expectInt("CLEANUP chain D, B, A ran, most-derived first", log->value(), 421)
+    }
+
+    // L3 — INIT and CLEANUP through three levels, held through the root's lens: the
+    // INIT bodies run root first (each SUPER returns before its own body), the
+    // CLEANUPs most-derived first, each exactly once (LENS_LOWERING_DESIGN §13.1,
+    // Phase 3: the INIT helper chain and the destructor's CLEANUP chain).
+    METHOD core_I_K_iii_initCleanupChain(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii INIT runs root first and CLEANUP most-derived first")
+        CoreLog log := CREATE CoreLog()
+        {
+            LnIA held := CREATE LnIC(log)
+            r->expectInt("INIT bodies A, B, C ran, root first", log->value(), 123)
+        }
+        r->expectInt("then CLEANUP C, B, A, most-derived first", log->value(), 123654)
+    }
+
+    // X18 — a SHARED object held through an interface lens: called through it, and
+    // dropped by its last owner through the tag.
+    METHOD core_I_K_iii_lensSharedThroughInterface(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii a SHARED object through an interface lens")
+        LnSink s := CREATE LnSharedSink()
+        s->add(4)
+        s->add(5)
+        r->expectInt("sum() through the lens", s->sum(), 9)
+        WHEN s IS LnSharedSink {
+            r->expectInt("narrowed back to its class: the same object", s->sum(), 9)
+        }
+        ELSE {
+            UNREACHABLE! => "an LnSharedSink held as LnSink is an LnSharedSink"
+        }
+    }
+}

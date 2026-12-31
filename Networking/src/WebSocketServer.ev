@@ -1,26 +1,36 @@
-// WebSocketServer.ev
+// WebSocketServer.ev — the plain-TCP WebSocket server.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// A plain-TCP WebSocket server (design §5.1, §7.2): every connection is
-// served by a fresh WebSocketProtocol over its own clone of the handler
-// factory and the options.
+/// A plain-TCP WebSocket server: every connection is served by a fresh
+/// WebSocketProtocol over its own clone of the handler factory and the
+/// options.
 CLASS WebSocketServer EXTENDS Server {
+    // The factory each connection's protocol clones to build its handlers.
     PRIVATE WebSocketHandlerFactory factory
+    // The session options each connection's protocol gets a clone of.
     PRIVATE WebSocketOptions options
 
+    /// Creates a plain-TCP server that builds each session's handler from f
+    /// and runs it under the options o.
+    ///
+    /// Fails:   never; nothing listens until run.
     INIT(WebSocketHandlerFactory f, WebSocketOptions o) {
         SUPER(CREATE PlainTransport())
         .factory := f
         .options := o
     }
 
-    // Accept thread: a WebSocketProtocol over this connection's own clone of
-    // the factory and options; the factory's SHARED state is shared, not copied.
+    /// A WebSocketProtocol over this connection's own clone of the factory
+    /// and options.
+    ///
+    /// Runs on the accept thread; the factory's SHARED state is shared, not
+    /// copied.
+    ///
+    /// Fails:   whatever the factory's clone() raises.
     PROTECTED METHOD newProtocol() RETURNS Protocol {
         Protocol p := CREATE WebSocketProtocol(.factory->clone(), .options->clone())
         RETURN (p)

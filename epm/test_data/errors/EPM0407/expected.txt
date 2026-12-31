@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0407] build:toolchain-target: make builds the toolchain, not epm
+  at the command line: epm build Networking
+  'Networking' is in lib/toolchain.list
+
+  Example:    epm build Networking
+  Corrected:  gmake bootstrap
+  See: epm/README.md §The toolchain is make's

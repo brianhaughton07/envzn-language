@@ -1,0 +1,20 @@
+// diagnostics / core / src/LnD.ev — lens fixture (LENS_LOWERING_DESIGN.md §14 F-A).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS LnD EXTENDS LnC {
+    int32 d
+
+    INIT() {
+        SUPER()
+        .d = 4
+    }
+
+    OVERRIDE METHOD fromA() RETURNS int32 { RETURN (.a + 100) }
+
+    METHOD fromD() RETURNS int32 { RETURN (.d) }
+}

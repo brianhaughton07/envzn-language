@@ -16,11 +16,20 @@ MODULE Data
 /// finishes on a column of millions of distinct loan ids.
 INTERNAL CLASS Distinct {
 
+    /// Creates the counter; it holds no state.
+    ///
+    /// Fails:   never.
     INIT() { }
 
+    /// Counts the distinct present values in column.
+    ///
     /// `column` is the caller's own copy (`withName(name)`); it is moved into a
-    /// one-column frame. A null is its own group in `groupBy`, so it is taken
-    /// back out of the count.
+    /// one-column frame. A null is its own group in `groupBy`, so it is taken back
+    /// out of the count.
+    ///
+    /// Returns: the number of distinct present values; nulls are not counted.
+    /// Cost:    O(n) expected, n the column's length.
+    /// Fails:   never.
     METHOD count(IColumn column) RETURNS int64 {
         boolean hasNull = column->nullCount() > 0
         String[] key

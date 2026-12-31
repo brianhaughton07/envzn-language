@@ -1,0 +1,466 @@
+// IdentityTest.ev — a type the surf_I_K_iii_identitySmoke case uses, ported from smokes/identitySmoke.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// Exercises the IDENTITY(...) compile-time reflection intrinsic across a
+// primitive, a class, a class field-path, and a generic type.
+CLASS IdentityTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        testPrimitive(r)
+        testClass(r)
+        testFieldPath(r)
+        testGeneric(r)
+        testEnumCases(r)
+        testSelfReferentialValue(r)
+        testPinnedValue(r)
+        testDataFields(r)
+        testMethods(r)
+        testMethodSignatures(r)
+        testAutoClone(r)
+        testStructAndValueClass(r)
+        testMemberlessKinds(r)
+        testInterface(r)
+        testNamespaceAndConversions(r)
+        testDependencyType(r)
+        testDependencyProtected(r)
+        testStaticReads(r)
+    }
+
+    METHOD testPrimitive(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY primitive (int32)")
+        int32 n := 7
+        Identity id := IDENTITY(n)
+        r->expectString("primitive name", id.name, "int32")
+        r->expectString("primitive fullname", id.fullname, "int32")
+        r->expectString("primitive kind", id.kind, "Primitive")
+        r->expectString("primitive type", id.type, "int32")
+        r->expectString("primitive home", id.home, "ENVZN")
+        r->expectString("primitive modifier", id.modifier, "mutable")
+        r->expectBool("primitive not generic", id.generic, FALSE)
+        r->expectBool("primitive blittable", id.blittable, TRUE)
+        r->expectBool("primitive relocatable", id.relocatable, TRUE)
+        r->expectInt("primitive no lenses", id.lenses.length, 0)
+    }
+
+    METHOD testClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY class (Person)")
+        Person p := CREATE Person()
+        Identity id := IDENTITY(p)
+        r->expectString("class name", id.name, "Person")
+        r->expectString("class kind", id.kind, "Class")
+        r->expectString("class type", id.type, "surface::Person")
+        r->expectString("class fullname", id.fullname, "surface::Person")
+        // The home is the declaring module: `surface` since the port (it was identitySmoke).
+        r->expectString("class home", id.home, "surface")
+        r->expectString("class modifier", id.modifier, "mutable")
+        r->expectBool("class not generic", id.generic, FALSE)
+        r->expectBool("class not blittable", id.blittable, FALSE)
+        // The two axes DIFFER here, and that is the point of having both: a heap
+        // class is stored as an owning handle — byte-copying it would double-own
+        // (so NOT blittable), but byte-MOVING it transfers the sole owner (so
+        // relocatable). This is the common case, not an exception.
+        r->expectBool("class relocatable", id.relocatable, TRUE)
+        r->expectInt("class no lenses", id.lenses.length, 0)
+    }
+
+    /// An OWNING value: not blittable, but relocatable. A byte-COPY would give
+    /// two owners of one buffer; a byte-move just carries the pointer across and
+    /// abandons the source, which is exactly what an owning handle wants. The two
+    /// axes are independent, and this is the shape that separates them.
+    ///
+    /// This asserted relocatable=FALSE until 2026-08-22, and was right to: the
+    /// backing was `char32[128+]` under SBO, whose `data_` aimed at its own inline
+    /// buffer, so a flat byte-move left that pointer in the abandoned source. That
+    /// was the ONE self-referential shape the language had. SBO is gone, the
+    /// backing is an ordinary heap array, and TRUE is now the correct answer —
+    /// the assertion changed because the type did, not to make a test pass.
+    METHOD testSelfReferentialValue(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY owning heap class (DynamicString)")
+        DynamicString s := CREATE DynamicString()
+        Identity id := IDENTITY(s)
+        r->expectString("dynstring name", id.name, "DynamicString")
+        r->expectBool("dynstring not blittable", id.blittable, FALSE)
+        r->expectBool("dynstring IS relocatable", id.relocatable, TRUE)
+    }
+
+    /// The shape that is NEITHER copyable nor relocatable — the category SBO
+    /// used to supply and no longer does. `opaque` is type-ERASED storage: no
+    /// copy semantics can be honoured for it, and its bytes cannot be moved
+    /// either, so both axes are FALSE.
+    ///
+    /// `Mutex[int32]` is deliberately NOT the example here, though it looks like
+    /// the obvious one. Its field is `UNSAFE.MUTEX`, which lowers to
+    /// `_UnsafeHandle<pthread_mutex_t>` — a raw POINTER to a heap
+    /// `pthread_mutex_t` that `ev_mutex_create` mallocs
+    /// (EV_unsafe_concurrency_native.c:23). Byte-moving a `Mutex` moves that
+    /// pointer while the mutex itself stays at its heap address, so `Mutex` is
+    /// honestly relocatable and only NOT copyable (two copies would both free
+    /// it). The pinned entry `_cxxmutex` in `_PINNED_NAMES` is a DIFFERENT type
+    /// — it holds a `std::mutex` INLINE (EV_concurrency.hpp:24), which really is
+    /// address-sensitive — and Phase 8 retired it from the kernel's own use.
+    METHOD testPinnedValue(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY pinned value (opaque)")
+        opaque o
+        Identity id := IDENTITY(o)
+        r->expectBool("opaque not blittable", id.blittable, FALSE)
+        r->expectBool("opaque not relocatable", id.relocatable, FALSE)
+    }
+
+    METHOD testFieldPath(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY field path (Person.name : String)")
+        Person p := CREATE Person()
+        Identity id := IDENTITY(p.name)
+        r->expectString("fieldpath name", id.name, "String")
+        r->expectString("fieldpath kind", id.kind, "Class")
+        r->expectString("fieldpath type", id.type, "ENVZN::String")
+        r->expectInt("String ancestor count", id.lenses.length, 7)
+        r->expectString("String first lens", id.lenses[0], "ENVZN::Countable")
+        r->expectString("String generic lens", id.lenses[3], "ENVZN::Equatable[ENVZN::String]")
+        r->expectString("String last lens", id.lenses[6], "ENVZN::Searchable[ENVZN::String]")
+        r->expectString("String no currentLens", id.currentLens, "")
+    }
+
+    METHOD testGeneric(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY generic (Array[int32])")
+        Identity id := IDENTITY(Array[int32])
+        r->expectString("generic name", id.name, "Array[int32]")
+        r->expectString("generic fullname", id.fullname, "ENVZN::Array[int32]")
+        r->expectString("generic type", id.type, "ENVZN::Array[int32]")
+        r->expectString("generic kind", id.kind, "Class")
+        r->expectString("generic no modifier", id.modifier, "")
+        r->expectBool("generic flag", id.generic, TRUE)
+    }
+
+    // IDENTITY(enum).cases → EnumKind[] of (name, value) pairs. A case's value is
+    // its ACTUAL C++ ordinal — Envzn enums are 1-indexed (LOW=1), and dev-assigned
+    // values (`LOW = 5`) are carried verbatim — so it matches `static_cast<int32>`.
+    // Also exercises struct-field read through a growable-array cell
+    // (`id.cases[i].name`) — Bug #290's `.at(i)` lowering.
+    METHOD testEnumCases(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY enum cases (Priority)")
+        Identity id := IDENTITY(Priority)
+        r->expectString("enum name", id.name, "Priority")
+        r->expectString("enum kind", id.kind, "Enum")
+        r->expectString("enum type", id.type, "surface::Priority")
+        r->expectInt("enum no data fields", id.numberOfDataFields, 0)
+        r->expectInt("enum no methods", id.numberOfMethods, 0)
+        r->expectInt("enum dataFields empty", id.dataFields.length, 0)
+        r->expectInt("enum methods empty", id.methods.length, 0)
+        r->expectInt("enum case count", id.cases.length, 3)
+        EnumKind[] cs := id.cases
+        r->expectString("case 0 name", cs[0].name, "LOW")
+        r->expectInt("case 0 value", cs[0].value, 1)
+        r->expectString("case 1 name", cs[1].name, "MEDIUM")
+        r->expectInt("case 1 value", cs[1].value, 2)
+        r->expectString("case 2 name", cs[2].name, "HIGH")
+        r->expectInt("case 2 value", cs[2].value, 3)
+    }
+
+    // IDENTITY(T).dataFields — base first, every access level, declared order.
+    METHOD testDataFields(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY data fields (IdShape EXTENDS IdBase)")
+        Identity id := IDENTITY(IdShape)
+        r->expectString("IdShape type", id.type, "surface::IdShape")
+        r->expectInt("IdShape lens count", id.lenses.length, 2)
+        r->expectString("IdShape lens 0 (EXTENDS)", id.lenses[0], "surface::IdBase")
+        r->expectString("IdShape lens 1 (IMPLEMENTS)", id.lenses[1], "surface::HiddenClassCounter")
+        r->expectString("IdShape no currentLens", id.currentLens, "")
+        r->expectInt("IdShape numberOfDataFields", id.numberOfDataFields, 8)
+        r->expectInt("IdShape dataFields length", id.dataFields.length, 8)
+        IdentityField[] fs := id.dataFields
+
+        r->expectString("f0 name", fs[0].name, "baseCount")
+        r->expectString("f0 type", fs[0].type, "int64")
+        r->expectString("f0 kind", fs[0].kind, "Primitive")
+        r->expectBool("f0 public", fs[0].access == IdentityAccess.PUBLIC_ACCESS, TRUE)
+        r->expectString("f0 modifier", fs[0].modifier, "")
+        r->expectInt("f0 declarationIndex", fs[0].declarationIndex, 0)
+        r->expectBool("f0 not derived", fs[0].derived, FALSE)
+        r->expectBool("f0 inherited", fs[0].inherited, TRUE)
+        r->expectString("f0 declaredIn", fs[0].declaredIn, "surface::IdBase")
+
+        r->expectString("f1 name", fs[1].name, "level")
+        r->expectBool("f1 protected", fs[1].access == IdentityAccess.PROTECTED_ACCESS, TRUE)
+        r->expectBool("f1 inherited", fs[1].inherited, TRUE)
+        r->expectInt("f1 declarationIndex", fs[1].declarationIndex, 1)
+
+        r->expectString("f2 name", fs[2].name, "width")
+        r->expectString("f2 type", fs[2].type, "int32")
+        r->expectBool("f2 public", fs[2].access == IdentityAccess.PUBLIC_ACCESS, TRUE)
+        r->expectBool("f2 not inherited", fs[2].inherited, FALSE)
+        r->expectString("f2 declaredIn", fs[2].declaredIn, "surface::IdShape")
+        r->expectInt("f2 declarationIndex", fs[2].declarationIndex, 2)
+
+        r->expectString("f3 name", fs[3].name, "label")
+        r->expectString("f3 type", fs[3].type, "ENVZN::String")
+        r->expectString("f3 kind", fs[3].kind, "Class")
+        r->expectBool("f3 internal", fs[3].access == IdentityAccess.INTERNAL_ACCESS, TRUE)
+
+        r->expectString("f4 name", fs[4].name, "secret")
+        r->expectBool("f4 private", fs[4].access == IdentityAccess.PRIVATE_ACCESS, TRUE)
+
+        r->expectString("f5 name", fs[5].name, "depth")
+        r->expectBool("f5 protected", fs[5].access == IdentityAccess.PROTECTED_ACCESS, TRUE)
+
+        r->expectString("f6 name", fs[6].name, "LIMIT")
+        r->expectString("f6 modifier", fs[6].modifier, "CONSTANT")
+        r->expectBool("f6 public", fs[6].access == IdentityAccess.PUBLIC_ACCESS, TRUE)
+
+        r->expectString("f7 name", fs[7].name, "display")
+        r->expectBool("f7 derived", fs[7].derived, TRUE)
+        r->expectString("f7 type", fs[7].type, "ENVZN::String")
+        r->expectInt("f7 declarationIndex", fs[7].declarationIndex, 7)
+    }
+
+    // IDENTITY(T).methods — base first, an override listed once in its base's
+    // slot, INIT and RESTORE included, interface slots named in `fills`.
+    METHOD testMethods(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY methods (IdShape EXTENDS IdBase)")
+        Identity id := IDENTITY(IdShape)
+        r->expectInt("IdShape numberOfMethods", id.numberOfMethods, 9)
+        r->expectInt("IdShape methods length", id.methods.length, 9)
+        IdentityMethod[] ms := id.methods
+
+        r->expectString("m0 name", ms[0].name, "describe")
+        r->expectBool("m0 not inherited", ms[0].inherited, FALSE)
+        r->expectString("m0 declaredIn", ms[0].declaredIn, "surface::IdShape")
+        r->expectString("m0 overrides", ms[0].overrides, "surface::IdBase")
+        r->expectInt("m0 descriptor count", ms[0].descriptors.length, 1)
+        r->expectString("m0 descriptor", ms[0].descriptors[0], "OVERRIDE")
+        r->expectInt("m0 out count", ms[0].numberOfOutParameters, 1)
+        r->expectString("m0 out name", ms[0].outParameters[0].name, "")
+        r->expectString("m0 out type", ms[0].outParameters[0].type, "int64")
+        r->expectBool("m0 not pipe", ms[0].pipe, FALSE)
+
+        r->expectString("m1 name", ms[1].name, "baseOnly")
+        r->expectBool("m1 inherited", ms[1].inherited, TRUE)
+        r->expectString("m1 declaredIn", ms[1].declaredIn, "surface::IdBase")
+        r->expectString("m1 overrides nothing", ms[1].overrides, "")
+
+        r->expectString("m2 name", ms[2].name, "INIT")
+        r->expectInt("m2 in count", ms[2].numberOfInParameters, 0)
+        r->expectInt("m2 out count", ms[2].numberOfOutParameters, 0)
+
+        r->expectString("m3 name", ms[3].name, "bump")
+        r->expectString("m3 descriptor", ms[3].descriptors[0], "MODIFY")
+        r->expectInt("m3 fills count", ms[3].fills.length, 1)
+        r->expectString("m3 fills", ms[3].fills[0], "surface::HiddenClassCounter")
+        r->expectInt("m3 out count", ms[3].numberOfOutParameters, 0)
+
+        r->expectString("m4 name", ms[4].name, "total")
+        r->expectInt("m4 no descriptors", ms[4].descriptors.length, 0)
+        r->expectString("m4 fills", ms[4].fills[0], "surface::HiddenClassCounter")
+        r->expectBool("m4 public", ms[4].access == IdentityAccess.PUBLIC_ACCESS, TRUE)
+
+        r->expectString("m5 name", ms[5].name, "split")
+        r->expectString("m6 name", ms[6].name, "echo")
+        r->expectString("m7 name", ms[7].name, "measure")
+        r->expectString("m8 name", ms[8].name, "RESTORE")
+        r->expectString("m8 descriptor", ms[8].descriptors[0], "MODIFY")
+        r->expectInt("m8 fills nothing", ms[8].fills.length, 0)
+    }
+
+    // Parameters: the pipe return, a generic method, and the three modes.
+    METHOD testMethodSignatures(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY method signatures (IdShape)")
+        Identity id := IDENTITY(IdShape)
+        IdentityMethod split := id.methods[5]
+        r->expectBool("split pipe", split.pipe, TRUE)
+        r->expectInt("split in count", split.numberOfInParameters, 1)
+        r->expectString("split in name", split.inParameters[0].name, "v")
+        r->expectInt("split in position", split.inParameters[0].position, 0)
+        r->expectInt("split out count", split.numberOfOutParameters, 2)
+        r->expectInt("split outParameters length", split.outParameters.length, 2)
+        r->expectString("split out 0 name", split.outParameters[0].name, "half")
+        r->expectString("split out 0 type", split.outParameters[0].type, "int32")
+        r->expectString("split out 1 name", split.outParameters[1].name, "status")
+        r->expectString("split out 1 type", split.outParameters[1].type, "STATUS")
+        r->expectString("split out 1 kind", split.outParameters[1].kind, "Enum")
+        r->expectInt("split out 1 position", split.outParameters[1].position, 1)
+        r->expectString("split not generic", split.typeParameters, "")
+
+        IdentityMethod echo := id.methods[6]
+        r->expectString("echo typeParameters", echo.typeParameters, "[T]")
+        r->expectString("echo in type", echo.inParameters[0].type, "T")
+
+        IdentityMethod measure := id.methods[7]
+        r->expectInt("measure in count", measure.numberOfInParameters, 3)
+        r->expectString("measure s mode", measure.inParameters[0].modifier, "REFERENCE")
+        r->expectString("measure s type", measure.inParameters[0].type, "ENVZN::String")
+        r->expectString("measure s kind", measure.inParameters[0].kind, "Class")
+        r->expectString("measure acc mode", measure.inParameters[1].modifier, "MUTABLE REFERENCE")
+        r->expectString("measure acc type", measure.inParameters[1].type, "int32[]")
+        r->expectString("measure n mode", measure.inParameters[2].modifier, "")
+        r->expectInt("measure n position", measure.inParameters[2].position, 2)
+    }
+
+    METHOD testAutoClone(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY AUTO clone (ClonePerson)")
+        Identity id := IDENTITY(ClonePerson)
+        r->expectInt("ClonePerson numberOfMethods", id.numberOfMethods, 6)
+        r->expectString("ClonePerson m0", id.methods[0].name, "INIT")
+        IdentityMethod cl := id.methods[1]
+        r->expectString("clone name", cl.name, "clone")
+        r->expectString("clone descriptor", cl.descriptors[0], "AUTO")
+        r->expectString("clone fills Cloneable", cl.fills[0], "ENVZN::Cloneable")
+        IdentityMethod setName := id.methods[2]
+        r->expectString("setName descriptor", setName.descriptors[0], "MODIFY")
+        r->expectString("setName param mode", setName.inParameters[0].modifier, "REFERENCE")
+        r->expectInt("ClonePerson numberOfDataFields", id.numberOfDataFields, 2)
+        r->expectBool("ClonePerson name internal",
+                      id.dataFields[0].access == IdentityAccess.INTERNAL_ACCESS, TRUE)
+    }
+
+    METHOD testStructAndValueClass(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY STRUCT and VALUE CLASS data fields")
+        Identity sid := IDENTITY(IdPair)
+        r->expectString("struct kind", sid.kind, "Struct")
+        r->expectInt("struct numberOfDataFields", sid.numberOfDataFields, 2)
+        r->expectString("struct f0", sid.dataFields[0].name, "left")
+        r->expectString("struct f1 type", sid.dataFields[1].type, "ENVZN::String")
+        r->expectInt("struct numberOfMethods", sid.numberOfMethods, 0)
+
+        Identity vid := IDENTITY(Amt)
+        r->expectString("value class kind", vid.kind, "Value Class")
+        r->expectInt("value class numberOfDataFields", vid.numberOfDataFields, 1)
+        r->expectString("value class f0", vid.dataFields[0].name, "v")
+        r->expectString("value class f0 type", vid.dataFields[0].type, "decimal128")
+        r->expectInt("value class methods length", vid.methods.length, vid.numberOfMethods)
+    }
+
+    METHOD testMemberlessKinds(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY primitive / group have no members")
+        int32 n := 7
+        Identity pid := IDENTITY(n)
+        r->expectInt("primitive numberOfDataFields", pid.numberOfDataFields, 0)
+        r->expectInt("primitive numberOfMethods", pid.numberOfMethods, 0)
+        r->expectInt("primitive methods empty", pid.methods.length, 0)
+        Identity gid := IDENTITY(Shape)
+        r->expectString("group kind", gid.kind, "Group")
+        r->expectInt("group numberOfDataFields", gid.numberOfDataFields, 0)
+        r->expectInt("group numberOfMethods", gid.numberOfMethods, 0)
+    }
+
+    METHOD testNamespaceAndConversions(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY NAMESPACE and CONVERSIONS list methods only")
+        r->expectString("namespace kind", IDENTITY(IdNames).kind, "Namespace")
+        r->expectString("namespace fullname", IDENTITY(IdNames).fullname, "surface::IdNames")
+        r->expectInt("namespace numberOfDataFields (a CONSTANT is not data)", IDENTITY(IdNames).numberOfDataFields, 0)
+        r->expectInt("namespace numberOfMethods", IDENTITY(IdNames).numberOfMethods, 2)
+        r->expectString("namespace m0", IDENTITY(IdNames).methods[0].name, "twice")
+        r->expectString("namespace m0 in type", IDENTITY(IdNames).methods[0].inParameters[0].type, "int32")
+        r->expectString("namespace m1", IDENTITY(IdNames).methods[1].name, "measure")
+        r->expectString("namespace m1 in mode", IDENTITY(IdNames).methods[1].inParameters[0].modifier, "REFERENCE")
+
+        r->expectString("conversions kind", IDENTITY(IdConv).kind, "Conversions")
+        r->expectInt("conversions numberOfDataFields", IDENTITY(IdConv).numberOfDataFields, 0)
+        r->expectInt("conversions numberOfMethods (helper + operator)", IDENTITY(IdConv).numberOfMethods, 2)
+        r->expectString("conversions helper", IDENTITY(IdConv).methods[0].name, "widen")
+        r->expectBool("conversions helper is PRIVATE", IDENTITY(IdConv).methods[0].access == IdentityAccess.PRIVATE_ACCESS, TRUE)
+        r->expectString("conversions operator", IDENTITY(IdConv).methods[1].name, "INTO")
+        r->expectString("operator FROM type", IDENTITY(IdConv).methods[1].inParameters[0].type, "int32")
+        r->expectString("operator RETURNS type", IDENTITY(IdConv).methods[1].outParameters[0].type, "surface::IdBox")
+    }
+
+    METHOD testInterface(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY interface (methods only)")
+        Identity id := IDENTITY(HiddenClassCounter)
+        r->expectString("interface kind", id.kind, "Interface")
+        r->expectString("interface type", id.type, "surface::HiddenClassCounter")
+        r->expectInt("interface numberOfDataFields", id.numberOfDataFields, 0)
+        r->expectInt("interface numberOfMethods", id.numberOfMethods, 2)
+        r->expectString("interface m0", id.methods[0].name, "bump")
+        r->expectString("interface m0 descriptor", id.methods[0].descriptors[0], "MODIFY")
+        r->expectString("interface m1", id.methods[1].name, "total")
+    }
+
+    // A dependency's type: its PRIVATE field is listed, with PRIVATE_ACCESS.
+    METHOD testDependencyType(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY dependency type (linkpeer::Square)")
+        Identity id := IDENTITY(linkpeer::Square)
+        r->expectString("dep type", id.type, "linkpeer::Square")
+        r->expectString("dep home", id.home, "linkpeer")
+        r->expectInt("dep numberOfDataFields", id.numberOfDataFields, 1)
+        r->expectString("dep f0", id.dataFields[0].name, "side")
+        r->expectBool("dep f0 private", id.dataFields[0].access == IdentityAccess.PRIVATE_ACCESS, TRUE)
+        r->expectString("dep f0 declaredIn", id.dataFields[0].declaredIn, "linkpeer::Square")
+        r->expectInt("dep numberOfMethods", id.numberOfMethods, 3)
+        r->expectString("dep m1", id.methods[1].name, "area")
+        r->expectString("dep m1 fills", id.methods[1].fills[0], "linkpeer::Figure")
+        // linkpeer's own ancestors, not those of the local surface::Square (none).
+        r->expectInt("dep lens count", id.lenses.length, 1)
+        r->expectString("dep lens 0", id.lenses[0], "linkpeer::Figure")
+        r->expectBool("dep not generic", id.generic, FALSE)
+    }
+
+    // PROTECTED and PRIVATE members of a dependency's type — the PRIVATE method
+    // is not in linkpeer.headers, so it is read from linkpeer's .evir.
+    METHOD testDependencyProtected(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY dependency PROTECTED / PRIVATE (linkpeer::Badge)")
+        Identity id := IDENTITY(linkpeer::Badge)
+        r->expectInt("badge numberOfDataFields", id.numberOfDataFields, 2)
+        r->expectBool("badge rank protected", id.dataFields[0].access == IdentityAccess.PROTECTED_ACCESS, TRUE)
+        r->expectBool("badge code private", id.dataFields[1].access == IdentityAccess.PRIVATE_ACCESS, TRUE)
+        r->expectString("badge code type", id.dataFields[1].type, "ENVZN::String")
+        r->expectInt("badge numberOfMethods", id.numberOfMethods, 4)
+        r->expectString("badge m1", id.methods[1].name, "nextRank")
+        r->expectBool("badge m1 protected", id.methods[1].access == IdentityAccess.PROTECTED_ACCESS, TRUE)
+        r->expectString("badge m2", id.methods[2].name, "secretCode")
+        r->expectBool("badge m2 private", id.methods[2].access == IdentityAccess.PRIVATE_ACCESS, TRUE)
+        r->expectString("badge m3", id.methods[3].name, "shown")
+        r->expectBool("badge m3 public", id.methods[3].access == IdentityAccess.PUBLIC_ACCESS, TRUE)
+        // The home module's answer: a heap CLASS is an owning handle — not
+        // byte-copyable, byte-relocatable. Read through the qualified key, not
+        // as an unseen type (UNKNOWN, which reported relocatable FALSE here).
+        r->expectBool("badge relocatable (as in linkpeer)", id.relocatable, TRUE)
+        r->expectBool("badge not blittable (as in linkpeer)", id.blittable, FALSE)
+    }
+
+    /// IDENTITY(…) is ONE static, read by reference (serde design §4.2 A13). A direct read
+    /// copies nothing and builds nothing, in a loop as anywhere. `:=` takes an owned COPY:
+    /// a move would gut the one instance every later read shares, so the static must read
+    /// the same after each copy. `=@` binds the static itself.
+    METHOD testStaticReads(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("identitySmoke: IDENTITY is a static, read by reference (A13)")
+        Identity id := IDENTITY(Person)
+        r->expectString("copy name", id.name, IDENTITY(Person).name)
+        r->expectString("copy fullname", id.fullname, IDENTITY(Person).fullname)
+        r->expectInt("copy numberOfDataFields", id.numberOfDataFields, IDENTITY(Person).numberOfDataFields)
+        r->expectString("copy f0", id.dataFields[0].name, IDENTITY(Person).dataFields[0].name)
+        id.name = "changed"
+        r->expectString("the copy is independent", id.name, "changed")
+        r->expectString("the static is untouched by a change to the copy", IDENTITY(Person).name, "Person")
+
+        String n := IDENTITY(Person).name
+        r->expectString("String copy", n, "Person")
+        r->expectString("the static is untouched by a String copy", IDENTITY(Person).name, "Person")
+        String f := IDENTITY(Person).dataFields[0].name
+        r->expectString("element field copy", f, "name")
+        r->expectString("the static's element is untouched", IDENTITY(Person).dataFields[0].name, "name")
+
+        REFERENCE Identity ref =@ IDENTITY(Person)
+        r->expectString("reference name", ref.name, "Person")
+        r->expectString("reference fullname", ref.fullname, "surface::Person")
+        r->expectInt("reference numberOfDataFields", ref.numberOfDataFields, 2)
+
+        int64 total = 0
+        FOR (int64 i = 0; i < 1000000; i++) {
+            total = total + IDENTITY(Person).name->length()
+        }
+        r->expectInt("1,000,000 direct reads", total, 6000000)
+
+        r->expectString("dependency type read twice: fullname",
+                        IDENTITY(linkpeer::Badge).fullname, IDENTITY(linkpeer::Badge).fullname)
+        r->expectInt("dependency type read twice: numberOfMethods",
+                     IDENTITY(linkpeer::Badge).numberOfMethods, IDENTITY(linkpeer::Badge).numberOfMethods)
+        r->expectString("dependency type read twice: a private field",
+                        IDENTITY(linkpeer::Badge).dataFields[1].name, "code")
+    }
+}

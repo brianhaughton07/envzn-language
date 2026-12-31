@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0701] package:library: a library is not packaged
+  in lib1/lib1.json, "target"
+  'lib1' is a shared_library
+
+  Example:    epm package in a module with "target": "shared_library"
+  Corrected:  build it instead: epm build --prod  (libraries will publish with epm publish --tag)
+  See: docs/specifications-drafted/epm-package-publish-design.md §7.1 Library publish — source, by tag (R6)

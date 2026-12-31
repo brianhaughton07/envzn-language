@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0205] manifest:bad-lock: epm.lock is not valid JSON
+  in lockbad/epm.lock, line 1, column 30
+  unterminated array
+
+  Example:    epm install  (epm.lock was cut off mid-write)
+  Corrected:  rm epm.lock && epm install
+  See: epm/docs/DESIGN.md §§6 — Lockfile (`epm.lock`)

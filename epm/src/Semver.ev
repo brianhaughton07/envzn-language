@@ -1,4 +1,4 @@
-// Semver — Semantic-Versioning 2.0 parse / compare / range-satisfies (Phase 1).
+// Semver.ev — Semantic Versioning 2.0: parse, compare, and match a version to a range.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -6,22 +6,34 @@
 //
 // Self-contained and I/O-free: parses versions and ranges into the value structs
 // in structs.ev, compares per the semver precedence rules, and selects the
-// highest version satisfying a range. Range grammar (DESIGN §4): exact (`=1.2.3`),
-// caret (`^1.2.3`), tilde (`~1.2.3`), comparators (`>= > <= < =`, space-combinable),
-// wildcard (`*` / `latest`), and a BARE version which is treated as CARET
+// highest version satisfying a range. Range grammar: exact (`=1.2.3`),
+// caret (`^1.2.3`), tilde (`~1.2.3`), comparators (`>= > <= < =`), wildcard
+// (`*` / `latest`), and a BARE version which is treated as CARET
 // (Cargo convention — `1.2.3` means `^1.2.3`, NOT exact; `=1.2.3` is exact).
-// Prerelease versions are excluded from a range unless the range names one (§4).
+// Space-separated comparators of any form but the wildcard intersect.
+// Prerelease versions are excluded from a range unless the range names one.
 
 MODULE epm
 
+/// Semantic Versioning 2.0 for epm: parses versions and ranges, orders
+/// versions by semver precedence, and picks the highest version a range
+/// accepts. It holds no state and does no I/O.
 CLASS Semver {
 
+    /// Creates a Semver; there is nothing to set up.
+    ///
+    /// Fails:   never.
     INIT() { }
 
     // ── Public surface ───────────────────────────────────────────────────────
 
-    // Parse "MAJOR[.MINOR[.PATCH]][-prerelease][+build]" (a leading "v"/"V" tag
-    // prefix is tolerated). Missing minor/patch default to 0.
+    /// Parses "MAJOR[.MINOR[.PATCH]][-prerelease][+build]" into a SemVersion.
+    ///
+    /// A leading "v" or "V" tag prefix is accepted, a missing minor or patch
+    /// reads as 0, and build metadata is dropped.
+    ///
+    /// Cost:    O(n) in the length of s.
+    /// Fails:   STATUS FAILURE when s is not a version.
     METHOD parseVersion(REFERENCE String s) RETURNS (SemVersion v | STATUS err) {
         PartialSpec p = parsePartial(s)
         IF NOT p.ok THEN {
@@ -32,8 +44,16 @@ CLASS Semver {
         RETURN (v)
     }
 
-    // Semver precedence: -1 if a < b, 0 if equal, 1 if a > b. Build metadata is
-    // ignored; a prerelease sorts BEFORE its associated release.
+    /// Orders two versions by semver precedence.
+    ///
+    /// Major, minor, patch, then prerelease, where a prerelease sorts before
+    /// its release.
+    ///
+    /// Build metadata plays no part.
+    ///
+    /// Returns: -1 when a < b, 0 when they are equal, 1 when a > b.
+    /// Cost:    O(p) in the length of the prerelease strings.
+    /// Fails:   never.
     METHOD compare(REFERENCE SemVersion a, REFERENCE SemVersion b) RETURNS (int32 r) {
         IF a.major != b.major THEN {
             IF a.major < b.major THEN { r = -1 } ELSE { r = 1 }
@@ -65,59 +85,41 @@ CLASS Semver {
         RETURN (r)
     }
 
-    // Parse a range string into normalised bounds (see VersionRange).
+    /// Parses a range into normalized bounds (VersionRange).
+    ///
+    /// The grammar: exact (`=1.2.3`), caret (`^1.2.3`), tilde (`~1.2.3`),
+    /// comparators (`>= > <= < =`), wildcard (`*` or `latest`), and a bare
+    /// version, which means caret: `1.2.3` is `^1.2.3`, not exact.
+    /// Space-separated comparators of any of these forms but the wildcard
+    /// intersect (`>=1.0.0 ^2.0.0` is `>=2.0.0 <3.0.0`); a set no version can
+    /// meet accepts nothing. An empty range matches any version.
+    ///
+    /// Cost:    O(n) in the length of s.
+    /// Fails:   STATUS FAILURE when s, or any comparator in it, is malformed.
     METHOD parseRange(REFERENCE String s) RETURNS (VersionRange r | STATUS err) {
         String t := s->clone()
         // No range at all means any version: an in-tree dependency names none,
         // because it is built from the same commit as its requirer and so is
-        // always exactly the version that is there (Brian, 2026-11-13). A range
+        // always exactly the version that is there (2026-11-13). A range
         // is for a package fetched from outside, where several versions exist.
         IF ((t->equals("*")) OR (t->equals("latest"))) OR (t->length() == 0) THEN {
             r = makeMatchAll()
             RETURN (r)
         }
-        char32 c0 = t[0]
-        IF ((c0 == '>') OR (c0 == '<')) OR (c0 == '=') THEN {
-            IF parseComparatorSet(t) THEN {
-                r = $=
-                RETURN (r)
-            }
-            ELSE {
-                err = FAILURE($!)
-                RETURN (err)
-            }
-        }
-        IF c0 == '^' THEN {
-            String rest := t->substring(1, t->length() - 1)
-            PartialSpec pc = parsePartial(rest)
-            IF NOT pc.ok THEN {
-                err = FAILURE(("invalid caret range: $1")->format(s))
-                RETURN (err)
-            }
-            r = caretRange(pc)
+        IF parseComparatorSet(t) THEN {
+            r = $=
             RETURN (r)
         }
-        IF c0 == '~' THEN {
-            String rest2 := t->substring(1, t->length() - 1)
-            PartialSpec pt = parsePartial(rest2)
-            IF NOT pt.ok THEN {
-                err = FAILURE(("invalid tilde range: $1")->format(s))
-                RETURN (err)
-            }
-            r = tildeRange(pt)
-            RETURN (r)
-        }
-        // bare version is treated as caret (Cargo convention)
-        PartialSpec pb = parsePartial(t)
-        IF NOT pb.ok THEN {
-            err = FAILURE(("invalid version range: $1")->format(s))
+        ELSE {
+            err = FAILURE($!)
             RETURN (err)
         }
-        r = caretRange(pb)
-        RETURN (r)
     }
 
-    // TRUE iff `version` satisfies `range`. Errors only on malformed input.
+    /// Whether version falls inside range.
+    ///
+    /// Cost:    O(n) in the length of the two strings.
+    /// Fails:   STATUS FAILURE when version or range is malformed.
     METHOD satisfies(REFERENCE String version, REFERENCE String range) RETURNS (boolean ok | STATUS err) {
         SemVersion v = CREATE SemVersion(0, 0, 0, "")
         IF parseVersion(version) THEN { v = $= } ELSE {
@@ -133,9 +135,13 @@ CLASS Semver {
         RETURN (ok)
     }
 
-    // Pick the highest version (verbatim input string) satisfying `range`.
-    // Non-semver entries (tags that fail to parse) are silently skipped (§4).
-    // FAILURE if the range is malformed or nothing satisfies it.
+    /// The highest of versions that range accepts, returned as written.
+    ///
+    /// An entry that is not a semver version (a tag such as "nightly") is
+    /// skipped.
+    ///
+    /// Cost:    O(k · n) for k versions of length at most n.
+    /// Fails:   STATUS FAILURE when range is malformed or no entry satisfies it.
     METHOD selectHighest(REFERENCE String[] versions, REFERENCE String range) RETURNS (String best | STATUS err) {
         VersionRange r = makeMatchAll()
         IF parseRange(range) THEN { r = $= } ELSE {
@@ -173,12 +179,23 @@ CLASS Semver {
 
     // ── Range construction ───────────────────────────────────────────────────
 
+    /// A range that accepts every release version and no prerelease.
+    ///
+    /// Fails:   never.
     METHOD makeMatchAll() RETURNS (VersionRange r) {
         r = CREATE VersionRange(TRUE, FALSE, 0, 0, 0, "", FALSE, FALSE, 0, 0, 0, "", FALSE, FALSE)
         RETURN (r)
     }
 
-    // Caret: allow changes that don't modify the left-most non-zero component.
+    /// The caret range for p.
+    ///
+    /// Changes that keep the left-most non-zero component fixed (`^1.2.3` is
+    /// `>=1.2.3 <2.0.0`, `^0.2.3` is `>=0.2.3 <0.3.0`).
+    ///
+    /// An all-zero version is bounded by its last given component (`^0.0` is
+    /// `<0.1.0`). Prereleases are accepted only when p names one.
+    ///
+    /// Fails:   never.
     METHOD caretRange(REFERENCE PartialSpec p) RETURNS (VersionRange r) {
         int32 uMaj = 0
         int32 uMin = 0
@@ -203,7 +220,15 @@ CLASS Semver {
         RETURN (r)
     }
 
-    // Tilde: allow patch-level changes if minor is specified, else minor-level.
+    /// The tilde range for p.
+    ///
+    /// Patch-level changes when a minor is given (`~1.2.3` is `>=1.2.3
+    /// <1.3.0`), minor-level changes when only the major is (`~1` is `>=1.0.0
+    /// <2.0.0`).
+    ///
+    /// Prereleases are accepted only when p names one.
+    ///
+    /// Fails:   never.
     METHOD tildeRange(REFERENCE PartialSpec p) RETURNS (VersionRange r) {
         int32 uMaj = 0
         int32 uMin = 0
@@ -220,7 +245,20 @@ CLASS Semver {
         RETURN (r)
     }
 
-    // A space-combinable comparator set, e.g. ">=1.0.0 <2.0.0" or "=1.2.3".
+    /// Parses a space-separated comparator set into one range.
+    ///
+    /// For example ">=1.0.0 <2.0.0" or ">=1.0.0 ^2.0.0".
+    ///
+    /// Every comparator may take any form (`>= > <= < =`, caret, tilde, or a
+    /// bare version, which means caret), and the set accepts only the versions
+    /// every comparator accepts: the higher lower bound and the lower upper
+    /// bound win, an exclusive bound beating an inclusive one at the same
+    /// version. A set whose comparators share no version (">=2 <1") is not an
+    /// error; it accepts nothing. Prereleases are accepted when any comparator
+    /// names one.
+    ///
+    /// Cost:    O(n) in the length of s.
+    /// Fails:   STATUS FAILURE when a comparator is malformed.
     METHOD parseComparatorSet(REFERENCE String s) RETURNS (VersionRange r | STATUS err) {
         String[] toks = splitOn(s, ' ')
         boolean hasLo = FALSE
@@ -239,88 +277,129 @@ CLASS Semver {
         FOR i = 0 UNTIL toks.length {
             REFERENCE String tok =@ toks[i]
             IF tok->length() == 0 THEN { CONTINUE }
-            char32 a0 = tok[0]
-            String op = ""
-            String ver = ""
-            IF (a0 == '>') OR (a0 == '<') THEN {
-                boolean twoChar = FALSE
-                IF tok->length() >= 2 THEN {
-                    IF tok[1] == '=' THEN { twoChar = TRUE }
-                }
-                IF twoChar THEN {
-                    op := tok->substring(0, 2)
-                    ver := tok->substring(2, tok->length() - 2)
-                }
-                ELSE {
-                    op := tok->substring(0, 1)
-                    ver := tok->substring(1, tok->length() - 1)
-                }
-            }
-            ELSE {
-                // a0 == '=' (the set was entered on >, <, or =)
-                op := tok->substring(0, 1)
-                ver := tok->substring(1, tok->length() - 1)
-            }
-            PartialSpec p = parsePartial(ver)
-            IF NOT p.ok THEN {
-                err = FAILURE(("invalid comparator '$1'")->format(tok))
+            VersionRange piece = makeMatchAll()
+            IF parseComparator(tok) THEN { piece = $RETURNED } ELSE {
+                err = FAILURE($ERR_MESSAGE)
                 RETURN (err)
             }
-            IF p.prerelease->length() > 0 THEN { allowPre = TRUE }
-            IF op->equals(">=") THEN {
-                hasLo = TRUE
-                loInc = TRUE
-                loMaj = p.major
-                loMin = p.minor
-                loPat = p.patch
-                loPre := p.prerelease->clone()
+            IF piece.allowPrerelease THEN { allowPre = TRUE }
+            IF piece.hasLower THEN {
+                boolean takeLo = NOT hasLo
+                IF hasLo THEN {
+                    SemVersion candLo = CREATE SemVersion(piece.loMajor, piece.loMinor, piece.loPatch, piece.loPre->clone())
+                    SemVersion curLo = CREATE SemVersion(loMaj, loMin, loPat, loPre->clone())
+                    int32 cl = compare(candLo, curLo)
+                    IF cl > 0 THEN { takeLo = TRUE }
+                    ELSE IF (cl == 0) AND (NOT piece.loInclusive) THEN { takeLo = TRUE }
+                }
+                IF takeLo THEN {
+                    hasLo = TRUE
+                    loInc = piece.loInclusive
+                    loMaj = piece.loMajor
+                    loMin = piece.loMinor
+                    loPat = piece.loPatch
+                    loPre := piece.loPre->clone()
+                }
             }
-            ELSE IF op->equals(">") THEN {
-                hasLo = TRUE
-                loInc = FALSE
-                loMaj = p.major
-                loMin = p.minor
-                loPat = p.patch
-                loPre := p.prerelease->clone()
-            }
-            ELSE IF op->equals("<=") THEN {
-                hasHi = TRUE
-                hiInc = TRUE
-                hiMaj = p.major
-                hiMin = p.minor
-                hiPat = p.patch
-                hiPre := p.prerelease->clone()
-            }
-            ELSE IF op->equals("<") THEN {
-                hasHi = TRUE
-                hiInc = FALSE
-                hiMaj = p.major
-                hiMin = p.minor
-                hiPat = p.patch
-                hiPre := p.prerelease->clone()
-            }
-            ELSE {
-                // exact "="
-                hasLo = TRUE
-                loInc = TRUE
-                loMaj = p.major
-                loMin = p.minor
-                loPat = p.patch
-                loPre := p.prerelease->clone()
-                hasHi = TRUE
-                hiInc = TRUE
-                hiMaj = p.major
-                hiMin = p.minor
-                hiPat = p.patch
-                hiPre := p.prerelease->clone()
+            IF piece.hasUpper THEN {
+                boolean takeHi = NOT hasHi
+                IF hasHi THEN {
+                    SemVersion candHi = CREATE SemVersion(piece.hiMajor, piece.hiMinor, piece.hiPatch, piece.hiPre->clone())
+                    SemVersion curHi = CREATE SemVersion(hiMaj, hiMin, hiPat, hiPre->clone())
+                    int32 cu = compare(candHi, curHi)
+                    IF cu < 0 THEN { takeHi = TRUE }
+                    ELSE IF (cu == 0) AND (NOT piece.hiInclusive) THEN { takeHi = TRUE }
+                }
+                IF takeHi THEN {
+                    hasHi = TRUE
+                    hiInc = piece.hiInclusive
+                    hiMaj = piece.hiMajor
+                    hiMin = piece.hiMinor
+                    hiPat = piece.hiPatch
+                    hiPre := piece.hiPre->clone()
+                }
             }
         }
         r = CREATE VersionRange(FALSE, hasLo, loMaj, loMin, loPat, loPre, loInc, hasHi, hiMaj, hiMin, hiPat, hiPre, hiInc, allowPre)
         RETURN (r)
     }
 
+    /// Parses one comparator into its bounds.
+    ///
+    /// A comparator is `>=`, `>`, `<=` or `<` a version, `=` a version (exact),
+    /// `^` or `~` a version, or a bare version (caret).
+    ///
+    /// A missing minor or patch reads as 0 except in caret and tilde, where it
+    /// sets how far the range reaches.
+    ///
+    /// Expects: tok is not empty.
+    /// Cost:    O(n) in the length of tok.
+    /// Fails:   STATUS FAILURE when tok's version is malformed.
+    METHOD parseComparator(REFERENCE String tok) RETURNS (VersionRange r | STATUS err) {
+        char32 a0 = tok[0]
+        IF a0 == '^' THEN {
+            PartialSpec pc = parsePartial(tok->substring(1, tok->length() - 1))
+            IF NOT pc.ok THEN {
+                err = FAILURE(("invalid caret range: $1")->format(tok))
+                RETURN (err)
+            }
+            r = caretRange(pc)
+            RETURN (r)
+        }
+        IF a0 == '~' THEN {
+            PartialSpec pt = parsePartial(tok->substring(1, tok->length() - 1))
+            IF NOT pt.ok THEN {
+                err = FAILURE(("invalid tilde range: $1")->format(tok))
+                RETURN (err)
+            }
+            r = tildeRange(pt)
+            RETURN (r)
+        }
+        IF ((a0 != '>') AND (a0 != '<')) AND (a0 != '=') THEN {
+            // a bare version is treated as caret (Cargo convention)
+            PartialSpec pb = parsePartial(tok)
+            IF NOT pb.ok THEN {
+                err = FAILURE(("invalid version range: $1")->format(tok))
+                RETURN (err)
+            }
+            r = caretRange(pb)
+            RETURN (r)
+        }
+        int64 opLen = 1
+        IF (a0 != '=') AND (tok->length() >= 2) THEN {
+            IF tok[1] == '=' THEN { opLen = 2 }
+        }
+        PartialSpec p = parsePartial(tok->substring(opLen, tok->length() - opLen))
+        IF NOT p.ok THEN {
+            err = FAILURE(("invalid comparator '$1'")->format(tok))
+            RETURN (err)
+        }
+        boolean allowPre = p.prerelease->length() > 0
+        IF a0 == '>' THEN {
+            boolean loInc = opLen == 2
+            r = CREATE VersionRange(FALSE, TRUE, p.major, p.minor, p.patch, p.prerelease->clone(), loInc, FALSE, 0, 0, 0, "", FALSE, allowPre)
+            RETURN (r)
+        }
+        IF a0 == '<' THEN {
+            boolean hiInc = opLen == 2
+            r = CREATE VersionRange(FALSE, FALSE, 0, 0, 0, "", FALSE, TRUE, p.major, p.minor, p.patch, p.prerelease->clone(), hiInc, allowPre)
+            RETURN (r)
+        }
+        // exact "="
+        r = CREATE VersionRange(FALSE, TRUE, p.major, p.minor, p.patch, p.prerelease->clone(), TRUE, TRUE, p.major, p.minor, p.patch, p.prerelease->clone(), TRUE, allowPre)
+        RETURN (r)
+    }
+
     // ── Evaluation ───────────────────────────────────────────────────────────
 
+    /// Whether v lies inside r.
+    ///
+    /// A prerelease matches only a range that allows prereleases, and only at the
+    /// major.minor.patch of the range's lower bound; the match-all range accepts
+    /// no prerelease.
+    ///
+    /// Cost:    O(p) in the length of the prerelease strings.
+    /// Fails:   never.
     METHOD contains(REFERENCE SemVersion v, REFERENCE VersionRange r) RETURNS (boolean ok) {
         boolean vPre = v.prerelease->length() > 0
         IF r.matchAll THEN {
@@ -378,7 +457,16 @@ CLASS Semver {
 
     // ── Internal parsing helpers ─────────────────────────────────────────────
 
-    // Parse a possibly-partial version core (+ optional prerelease/build).
+    /// Parses a possibly partial version core.
+    ///
+    /// The core may carry an optional prerelease and build, after an optional
+    /// "v" or "V".
+    ///
+    /// The result's `ok` is FALSE when s is not a version; `depth` is how many
+    /// core components were given.
+    ///
+    /// Cost:    O(n) in the length of s.
+    /// Fails:   never; a malformed s gives `ok` = FALSE.
     METHOD parsePartial(REFERENCE String s) RETURNS (PartialSpec p) {
         p = CREATE PartialSpec(FALSE, 0, 0, 0, 0, "")
         String work := s->clone()
@@ -412,7 +500,11 @@ CLASS Semver {
         RETURN (p)
     }
 
-    // Strict non-negative integer (digits only), no leading "v".
+    /// Parses s as a non-negative int32 made only of the digits 0-9.
+    ///
+    /// Cost:    O(n) in the length of s.
+    /// Fails:   STATUS FAILURE when s is empty, holds a non-digit, or does not
+    ///          fit in an int32.
     METHOD parseIntStrict(REFERENCE String s) RETURNS (int32 v | STATUS err) {
         IF s->length() == 0 THEN {
             err = FAILURE("empty integer")
@@ -432,7 +524,15 @@ CLASS Semver {
         RETURN (err)
     }
 
-    // Compare two non-empty prerelease strings per §11 of semver.org.
+    /// Orders two non-empty prerelease strings by semver rule 11.
+    ///
+    /// Dot-separated identifiers are compared in turn, numeric ones by value
+    /// and below alphanumeric ones, others by code point; a shorter list of
+    /// equal identifiers sorts first.
+    ///
+    /// Returns: -1, 0 or 1, as compare.
+    /// Cost:    O(n) in the length of the strings.
+    /// Fails:   never.
     METHOD comparePre(REFERENCE String a, REFERENCE String b) RETURNS (int32 r) {
         String[] ai = splitOn(a, '.')
         String[] bi = splitOn(b, '.')
@@ -478,6 +578,10 @@ CLASS Semver {
         RETURN (r)
     }
 
+    /// Whether s is a non-empty run of the digits 0-9.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD isNumericIdent(REFERENCE String s) RETURNS (boolean r) {
         IF s->length() == 0 THEN {
             r = FALSE
@@ -493,23 +597,43 @@ CLASS Semver {
         RETURN (r)
     }
 
+    /// Orders two numeric identifiers by value, at any length.
+    ///
+    /// Leading zeros are skipped, a longer run of digits is the larger number,
+    /// and runs of one length compare digit by digit.
+    ///
+    /// Expects: a and b hold only digits.
+    /// Returns: -1, 0 or 1.
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD numCompare(REFERENCE String a, REFERENCE String b) RETURNS (int32 r) {
-        int64 na = 0
-        int64 nb = 0
-        IF (a INTO int64) THEN { na = $= }
-        IF (b INTO int64) THEN { nb = $= }
-        IF na < nb THEN {
-            r = -1
+        int64 sa = 0
+        WHILE (sa < a->length() - 1) AND (a[sa] == '0') DO { sa = sa + 1 }
+        int64 sb = 0
+        WHILE (sb < b->length() - 1) AND (b[sb] == '0') DO { sb = sb + 1 }
+        int64 la = a->length() - sa
+        int64 lb = b->length() - sb
+        IF la != lb THEN {
+            IF la < lb THEN { r = -1 } ELSE { r = 1 }
             RETURN (r)
         }
-        IF na > nb THEN {
-            r = 1
-            RETURN (r)
+        FOR i = 0 UNTIL la {
+            char32 ca = a[sa + i]
+            char32 cb = b[sb + i]
+            IF ca != cb THEN {
+                IF ca < cb THEN { r = -1 } ELSE { r = 1 }
+                RETURN (r)
+            }
         }
         r = 0
         RETURN (r)
     }
 
+    /// Orders two strings by code point, a prefix sorting first.
+    ///
+    /// Returns: -1, 0 or 1.
+    /// Cost:    O(n) in the shorter length.
+    /// Fails:   never.
     METHOD lexCompare(REFERENCE String a, REFERENCE String b) RETURNS (int32 r) {
         int64 n = a->length()
         IF b->length() < n THEN { n = b->length() }
@@ -533,7 +657,10 @@ CLASS Semver {
         RETURN (r)
     }
 
-    // First index of `c` in `s` at or after `from`, or -1.
+    /// The first index of c in s at or after from, or -1.
+    ///
+    /// Cost:    O(n - from).
+    /// Fails:   never.
     METHOD charIndex(REFERENCE String s, char32 c, int64 from) RETURNS (int64 idx) {
         FOR i = from UNTIL s->length() {
             IF s[i] == c THEN {
@@ -545,7 +672,12 @@ CLASS Semver {
         RETURN (idx)
     }
 
-    // Split `s` on `sep` into a value-array of String (always >= 1 element).
+    /// Splits s on sep into its pieces, empty pieces included.
+    ///
+    /// The result always holds at least one element.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD splitOn(REFERENCE String s, char32 sep) RETURNS (String[] parts) {
         int64 start = 0
         FOR i = 0 UNTIL s->length() {

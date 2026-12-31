@@ -1,0 +1,21 @@
+// Geometry.ev — a namespace with a constant and functions: the ALIAS targets.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE linkpeer
+
+NAMESPACE Geometry {
+    CONSTANT int64 SIDES = 4
+
+    METHOD perimeter(int64 side) RETURNS int64 {
+        RETURN (side * .SIDES)
+    }
+
+    // The one way another module gets a Disc: as the interface it implements.
+    METHOD disc(int64 radius) RETURNS Figure {
+        Figure s := CREATE Disc(radius)
+        RETURN (s)
+    }
+}

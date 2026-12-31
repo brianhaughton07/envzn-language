@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0506] extern:bad-package-name: package name must be lowercase letters, digits and -
+  in m0506/m0506.json, "external-dependencies"[0], "package"
+  'PCRE2'
+
+  Example:    "package": "PCRE2"
+  Corrected:  "package": "pcre2"
+  See: docs/specifications-implemented/external-dependencies-design.md §3.1 The manifest key

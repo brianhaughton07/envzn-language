@@ -1,0 +1,47 @@
+// diagnostics / core / src/HolderShapesTest.ev — ported from smokes_archived/referenceHolderShapesSmoke/HolderShapesTest.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS HolderShapesTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("reference holders")
+        r->expectInt("a borrow of an owned parameter, then moved into self", ownedThenMoved(), 3)
+        r->expectInt("a holder over an array element", overElement(), 20)
+        r->expectInt("a holder re-pointed by a call", repointed(), 2)
+        r->expectInt("a holder passed through and returned", passedThrough(), 4)
+    }
+
+    METHOD ownedThenMoved() RETURNS int32 {
+        Src n := CREATE Src(3)
+        Keeper k := CREATE Keeper(n)
+        RETURN (k->id())
+    }
+
+    METHOD overElement() RETURNS int32 {
+        Src[] srcs := [CREATE Src(10), CREATE Src(20)]
+        Peek p := CREATE Peek(srcs[1])
+        RETURN (p->id())
+    }
+
+    METHOD repointed() RETURNS int32 {
+        Src a := CREATE Src(1)
+        Src b := CREATE Src(2)
+        Viewer v := CREATE Viewer(a)
+        v->point(b)
+        RETURN (v->id())
+    }
+
+    METHOD passedThrough() RETURNS int32 {
+        Src a := CREATE Src(4)
+        Relay relay := CREATE Relay()
+        Peek p := CREATE Peek(a)
+        Peek q := relay->pass(p)
+        RETURN (q->id())
+    }
+}

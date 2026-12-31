@@ -1,0 +1,17 @@
+// diagnostics / surface / src/QualStack.ev — a module-qualified TEMPLATED base, and SUPER into it (I.K.ii).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+CLASS QualStack[T] EXTENDS ENVZN::Array[T] {
+    INIT(int64 presized) { SUPER(presized) }
+
+    OVERRIDE METHOD clone() RETURNS QualStack[T] {
+        QualStack[T] r := CREATE QualStack[T](size())
+        RETURN (r)
+    }
+}

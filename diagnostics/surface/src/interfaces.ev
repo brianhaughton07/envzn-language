@@ -1,0 +1,20 @@
+// interfaces.ev — the surface module's interfaces, one file per module (E9007).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE surface
+
+// ── ported from smokes_archived/groupMatchSmoke ──
+// A GROUP is a closed set of TYPES — I.K.ii(a): "the construct for 'a set of
+// related types' is GROUP, not an empty interface".
+GROUP Shape { Circle, Square }
+
+// ── ported from smokes_archived/hiddenClassSmoke ──
+// interfaces.ev — the public face the HIDDEN implementation stands behind.
+
+INTERFACE HiddenClassCounter {
+    MODIFY METHOD bump(int32 by)
+    METHOD total() RETURNS int32
+}

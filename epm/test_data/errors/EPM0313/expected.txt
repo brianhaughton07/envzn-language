@@ -1,0 +1,18 @@
+exit: 1
+error [EPM0301] deps:not-found: dependency not found
+  in app/app.json, "dependencies"
+  'Jsno' (version 1.0.0) — looked in app/Jsno, app/lib/Jsno, app/bin/Jsno, .epm/packages/Jsno@* (no cached tag satisfies '1.0.0'), (ENVZN_ROOT unset or not absolute — set it to an Envzn tree as a last resort)
+  did you mean: Json?
+
+  Example:    "dependencies": [{ "name": "Nope", "version": "1.0.0" }], then epm build
+  Corrected:
+    1. give it a folder: { "name": "Nope", "version": "1.0.0", "path": "../Nope" }
+    2. epm add https://github.com/owner/Nope@1.0.0
+  See: epm/docs/DESIGN.md §§5 — Resolution model (V1)
+error [EPM0313] deps:install-incomplete: some dependencies could not be installed
+  in app/app.json, "dependencies"
+  1 of 1 failed; no epm.lock was written; the reasons are above
+
+  Example:    epm install  (one dependency names a tag that does not exist)
+  Corrected:  fix the errors above, then epm install
+  See: epm/docs/DESIGN.md §§6 — Lockfile (`epm.lock`)

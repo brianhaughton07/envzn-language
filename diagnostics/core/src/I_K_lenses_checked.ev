@@ -1,0 +1,107 @@
+// diagnostics / core / src/I_K_lenses_checked.ev — Part I.K.iii(d): a narrowing at
+// `:=` or `=@` is free when proven and CHECKED when not; a wrong object raises
+// `LensMismatchError` (LENS_LOWERING_DESIGN.md Q15–Q19, §14 L2c).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIKLensesChecked {
+    INIT() { }
+
+    // ── helpers: a parameter's concrete type is never statically known ──
+
+    METHOD moveToD(LnA a) RETURNS int32 {
+        LnD d := a
+        RETURN (d->fromD())
+    }
+
+    // A method's return carries no provenance, so the caller's narrowing is unproven.
+    METHOD makeA(boolean wantD) RETURNS LnA {
+        IF wantD THEN {
+            LnA d := CREATE LnD()
+            RETURN (d)
+        }
+        LnA b := CREATE LnB()
+        RETURN (b)
+    }
+
+    METHOD borrowAsD(boolean wantD) RETURNS int32 {
+        LnA a := makeA(wantD)
+        REFERENCE LnD d =@ a
+        RETURN (d.d)
+    }
+
+    METHOD moveToX(LnI1 i) RETURNS int32 {
+        LnX x := i
+        RETURN (x.x)
+    }
+
+    // Q23: from one interface to an unrelated one, through the concrete type.
+    METHOD i1ToI3(LnI1 i) RETURNS int32 {
+        LnX x := i
+        LnI3 three := x
+        RETURN (three->three())
+    }
+
+    METHOD emptyToD(LnA a) RETURNS boolean {
+        LnD d := a
+        RETURN (d IS VALID)
+    }
+
+    // L2c — the right object narrows; the check is invisible.
+    METHOD core_I_K_iii_checkedNarrowingPasses(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii(d) an unproven narrowing binds when the object is that type")
+        r->expectInt("`LnD d := a` from a parameter", moveToD(CREATE LnD()), 4)
+        r->expectInt("`REFERENCE LnD d =@ a` from an unproven local", borrowAsD(TRUE), 4)
+        r->expectInt("`LnX x := i` from an interface parameter", moveToX(CREATE LnX()), 7)
+        r->expectInt("Q23: interface to unrelated interface through the class", i1ToI3(CREATE LnX()), 3)
+        LnHolder h := CREATE LnHolder(CREATE LnD())
+        r->expectInt("a field narrowed at `:=` in INIT", h.held.d, 4)
+    }
+
+    // L2c — the wrong object raises LensMismatchError, naming both types.
+    METHOD core_I_K_iii_checkedNarrowingPanics(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii(d) an unproven narrowing of the wrong object raises LensMismatchError")
+        boolean caught = FALSE
+        String msg := ""
+        TRY {
+            int32 never = moveToD(CREATE LnSib())
+            IF never != 0 THEN { caught = FALSE }
+        }
+        RECOVER (LensMismatchError e) {
+            caught = TRUE
+            msg := ("$1")->format(e->message())
+        }
+        r->expectBool("`LnD d := a` with a LnSib raises", caught, TRUE)
+        r->expectBool("the message names the object's class", msg->contains("LnSib"), TRUE)
+        r->expectBool("the message names the target", msg->contains("LnD"), TRUE)
+        boolean caughtRef = FALSE
+        TRY {
+            int32 never2 = borrowAsD(FALSE)
+            IF never2 != 0 THEN { caughtRef = FALSE }
+        }
+        RECOVER (LensMismatchError e2) {
+            caughtRef = TRUE
+        }
+        r->expectBool("`=@` of the wrong object raises", caughtRef, TRUE)
+        boolean caughtIface = FALSE
+        TRY {
+            int32 never3 = moveToX(CREATE LnY())
+            IF never3 != 0 THEN { caughtIface = FALSE }
+        }
+        RECOVER (LensMismatchError e3) {
+            caughtIface = TRUE
+        }
+        r->expectBool("an interface narrowing of the wrong object raises", caughtIface, TRUE)
+    }
+
+    // L2c — an EMPTY source stays EMPTY: no check, no PANIC (Q19).
+    METHOD core_I_K_iii_checkedNarrowingEmpty(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.K.iii(d) an EMPTY source narrows to EMPTY")
+        LnA nothing = EMPTY
+        r->expectBool("`LnD d := a` with EMPTY binds EMPTY", emptyToD(nothing), FALSE)
+    }
+}

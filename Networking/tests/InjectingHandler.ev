@@ -1,0 +1,34 @@
+// InjectingHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestHandler
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+
+// Answers 200 with a header whose value carries a CR LF and a second header
+// after it — what a handler that echoes untrusted input would build. The
+// server must refuse to write it.
+CLASS InjectingHandler IMPLEMENTS RequestHandler {
+    INIT() { }
+
+    // 200 "ok" with X-Note: "a" CR LF "Set-Cookie: evil=1".
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse {
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        resp->addHeader("X-Note", "a\r\nSet-Cookie: evil=1")
+        String text = "ok"
+        ByteBuffer body := text INTO ByteBuffer
+        resp->setBody(body)
+        RETURN (resp)
+    }
+
+    // A copy for another connection's router.
+    METHOD clone() RETURNS RequestHandler {
+        RequestHandler c := CREATE InjectingHandler()
+        RETURN (c)
+    }
+}

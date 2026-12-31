@@ -1,6 +1,6 @@
 {
   "name": "epm",
-  "version": "4.0.4+85",
+  "version": "9.0.0+8c",
   "target": "executable",
   "entrypoint": {
     "start": "epm::Main::start",
@@ -172,11 +172,11 @@
       },
       "debug": {
         "type": "boolean",
-        "help": "reserved for the debugger (DESIGN_QUEUE #61)"
+        "help": "reserved for a future debugger"
       },
       "profiler": {
         "type": "boolean",
-        "help": "reserved for the profiler (DESIGN_QUEUE #62)"
+        "help": "reserved for a future profiler"
       },
       "emit": {
         "type": "EmitTarget",
@@ -247,6 +247,9 @@
   "dependencies": [
     {
       "name": "Networking"
+    },
+    {
+      "name": "Json"
     }
   ]
 }

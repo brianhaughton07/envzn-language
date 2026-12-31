@@ -1,12 +1,14 @@
-// TextColumn.ev — the VARIABLE-LENGTH sibling of `Column[T]`, and the storage
-// `Data`'s text columns rest on. `Column[T]` holds a fixed-width element in one
-// contiguous value buffer; a string is variable-length, so it cannot be a
-// `Column[T]` cell without boxing (`Column[String]` — the object face, whose
-// pointer-per-cell scatter is exactly the slow `object` dtype we refuse).
+// TextColumn.ev — a null-aware column of strings in Arrow's `Utf8` layout.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
+//
+// The VARIABLE-LENGTH sibling of `Column[T]`, and the storage `Data`'s text
+// columns rest on. `Column[T]` holds a fixed-width element in one contiguous
+// value buffer; a string is variable-length, so it cannot be a `Column[T]` cell
+// without boxing (`Column[String]` — the object face, whose pointer-per-cell
+// scatter is exactly the slow `object` dtype we refuse).
 //
 // So text gets Arrow's `Utf8` layout — three FLAT primitive buffers, no pointers:
 //
@@ -26,12 +28,22 @@
 // lambda crosses the module boundary — exactly as for `Column[T]`.
 MODULE mda
 
+/// An immutable, null-aware column of strings in Arrow's `Utf8` layout:
+/// offsets, one contiguous UTF-8 byte buffer, and a per-string validity mask.
 CLASS TextColumn IMPLEMENTS IColumn {
+    // Where each string starts in bytes, plus the end of the last.
     PRIVATE int64[] offsets     // N+1 entries; offsets[0] == 0
+    // Every string's UTF-8 bytes, concatenated.
     PRIVATE binary[] bytes       // the contiguous UTF-8 seam
+    // The validity mask, one bit per string.
     PRIVATE uint8[] validity    // bit-packed mask: bit i in byte (i>>3), set = present
 
-    /// Build an all-present column from a String array (the builder path).
+    /// Creates an all-present column from a String array.
+    ///
+    /// The builder path; the strings are encoded and copied.
+    ///
+    /// Cost:    O(total bytes).
+    /// Fails:   never.
     INIT(REFERENCE String[] vs) {
         int64 n = vs.length
         int64[] offs
@@ -55,10 +67,22 @@ CLASS TextColumn IMPLEMENTS IColumn {
         fillValidAll(n)
     }
 
-    /// Adopt raw Arrow buffers (the CSV-reader path). `offs` must be N+1 entries
-    /// and `mask` exactly ceil(N/8) bytes — a disagreement is a caller contract
+    /// Creates a column from copies of raw Arrow buffers encoded from Strings.
+    ///
+    /// The CSV-reader and column-transform path. `offs` must be N+1 entries and
+    /// `mask` exactly ceil(N/8) bytes — a disagreement is a caller contract
     /// violation (programmer error), so it aborts via ASSERT!, the same tier
-    /// `Column[T]`'s mask guard uses.
+    /// `Column[T]`'s mask guard uses. The buffers are copied. Only the counts
+    /// are checked: offsets are not checked to be ascending or within bs, and
+    /// bs is not checked to be valid UTF-8. Buffers from anywhere else (a file,
+    /// the wire, a caller's bytes) go through `TextColumns.adopt`, which checks
+    /// all of it and refuses with a STATUS.
+    ///
+    /// Expects: offs ascending from 0 with its last entry == bs.length; every
+    ///          cell's bytes are valid UTF-8 text, as encoding a String gives.
+    /// Cost:    O(N + bytes).
+    /// Fails:   ASSERT! aborts when offs is empty or mask.length is not
+    ///          ceil(N/8).
     INIT(REFERENCE int64[] offs, REFERENCE binary[] bs, REFERENCE uint8[] mask) {
         ASSERT!(offs.length >= 1) => "TextColumn: offsets must have N+1 entries (at least 1)"
         .offsets := DUPLICATE offs
@@ -70,10 +94,18 @@ CLASS TextColumn IMPLEMENTS IColumn {
         .validity := DUPLICATE mask
     }
 
-    /// ADOPT raw Arrow buffers without copying them (the bulk-transform path:
-    /// `concat`/`gather` build fresh buffers and hand them over). `n` is the cell
-    /// count, redundant with `offs` — it is what keeps this owning form distinct
-    /// from the borrowing one above, as `String.INIT(char32[], int64)` does.
+    /// Creates a column that takes ownership of raw Arrow buffers.
+    ///
+    /// ADOPTS them without copying (the bulk-transform path: `concat`/`gather`
+    /// build fresh buffers and hand them over). `n` is the cell count,
+    /// redundant with `offs` — it is what keeps this owning form distinct from
+    /// the borrowing one above, as `String.INIT(char32[], int64)` does.
+    ///
+    /// Expects: as the borrowing INIT above; the buffers are not used again by
+    ///          the caller.
+    /// Cost:    O(1).
+    /// Fails:   ASSERT! aborts when offs.length is not n + 1 or mask.length is
+    ///          not ceil(n/8).
     INIT(int64[] offs, binary[] bs, uint8[] mask, int64 n) {
         ASSERT!(offs.length == n + 1) => "TextColumn: offsets must have N+1 entries"
         ASSERT!(mask.length == maskBytesFor(n)) => "TextColumn: validity mask length disagrees with cell count"
@@ -83,11 +115,16 @@ CLASS TextColumn IMPLEMENTS IColumn {
     }
 
     /// Bytes needed to bit-pack `n` validity bits.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD maskBytesFor(int64 n) RETURNS int64 {
         RETURN ((n + 7) RSHIFT 3)
     }
 
     /// Rebuild `.validity` as an all-present mask over `n` strings.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     PRIVATE MODIFY METHOD fillValidAll(int64 n) {
         uint8[] mask
         int64 nb = maskBytesFor(n)
@@ -108,6 +145,11 @@ CLASS TextColumn IMPLEMENTS IColumn {
     }
 
     /// Whether string `i`'s validity bit is set (present).
+    ///
+    /// No range check of its own.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is negative or its byte is
+    ///          past the mask.
     PRIVATE METHOD isPresentBit(int64 i) RETURNS boolean {
         int64 byteIdx = i RSHIFT 3
         uint8 one = 1
@@ -115,14 +157,22 @@ CLASS TextColumn IMPLEMENTS IColumn {
         RETURN ((.validity[byteIdx] BAND bit) != 0)
     }
 
-    /// The number of strings (rows) — offsets carries N+1 entries.
+    /// The number of strings (rows).
+    ///
+    /// One less than the offsets' length, which carries N+1 entries.
+    ///
+    /// Fails:   never.
     METHOD length() RETURNS int64 {
         int64 count = .offsets.length
         RETURN (count - 1)
     }
 
-    /// Whether string `i` is null — reads the MASK, never the cell. An out-of-
-    /// range index is a programmer error, so it aborts via ASSERT!.
+    /// Whether string `i` is null.
+    ///
+    /// Reads the MASK, never the cell. An out-of-range index is a programmer
+    /// error, so it aborts via ASSERT!.
+    ///
+    /// Fails:   ASSERT! aborts when i is outside 0 ..< length().
     METHOD isNull(int64 i) RETURNS boolean {
         int64 n = length()
         ASSERT!((i >= 0) AND (i < n)) => "TextColumn.isNull: index out of range"
@@ -130,6 +180,9 @@ CLASS TextColumn IMPLEMENTS IColumn {
     }
 
     /// The number of null strings.
+    ///
+    /// Cost:    O(N).
+    /// Fails:   never.
     METHOD nullCount() RETURNS int64 {
         int64 n = length()
         int64 nulls = 0
@@ -143,21 +196,39 @@ CLASS TextColumn IMPLEMENTS IColumn {
         RETURN (nulls)
     }
 
-    /// The byte length of string `i` — offsets[i+1] - offsets[i]. A null string
-    /// and a blank string both report 0; use `isNull` to tell them apart.
+    /// The byte length of string `i`: offsets[i+1] - offsets[i].
+    ///
+    /// A null string and a blank string both report 0, whatever bytes a null
+    /// cell's slot holds; use `isNull` to tell them apart.
+    ///
+    /// Fails:   ASSERT! aborts when i is outside 0 ..< length().
     METHOD byteLength(int64 i) RETURNS int64 {
         int64 n = length()
         ASSERT!((i >= 0) AND (i < n)) => "TextColumn.byteLength: index out of range"
+        IF NOT isPresentBit(i) THEN {
+            RETURN (0)
+        }
         int64 start = .offsets[i]
         int64 stop = .offsets[i + 1]
         RETURN (stop - start)
     }
 
-    /// Materialise string `i` (the per-cell path — the vectorised consumers scan
-    /// `bytes()`/`offsets()` instead). A null string materialises as "".
+    /// String `i`, decoded into a new String.
+    ///
+    /// The per-cell path — the vectorized consumers scan `bytes()`/`offsets()`
+    /// instead. A null string materializes as "",
+    /// whatever bytes its slot holds.
+    ///
+    /// Cost:    O(byte length of string i).
+    /// Fails:   ASSERT! aborts when i is outside 0 ..< length(). Every way in
+    ///          checks or expects valid UTF-8 cells, so the decode cannot fail
+    ///          unless an adopting INIT's Expects was broken.
     METHOD get(int64 i) RETURNS String {
         int64 n = length()
         ASSERT!((i >= 0) AND (i < n)) => "TextColumn.get: index out of range"
+        IF NOT isPresentBit(i) THEN {
+            RETURN ("")
+        }
         int64 start = .offsets[i]
         int64 stop = .offsets[i + 1]
         binary[] slice
@@ -174,24 +245,37 @@ CLASS TextColumn IMPLEMENTS IColumn {
         UNREACHABLE! => "TextColumn.get: byte buffer is not valid UTF-8"
     }
 
-    /// Non-owning REFERENCE to the offsets — the seam a vectorised consumer walks.
+    /// A non-owning REFERENCE to the offsets.
+    ///
+    /// The seam a vectorized consumer walks.
+    ///
+    /// Fails:   never.
     METHOD offsets() RETURNS REFERENCE int64[] {
         RETURN (.offsets)
     }
 
-    /// Non-owning REFERENCE to the contiguous UTF-8 bytes — the perf seam.
+    /// A non-owning REFERENCE to the contiguous UTF-8 bytes: the perf seam.
+    ///
+    /// Fails:   never.
     METHOD bytes() RETURNS REFERENCE binary[] {
         RETURN (.bytes)
     }
 
-    /// Non-owning REFERENCE to the bit-packed validity mask.
+    /// A non-owning REFERENCE to the bit-packed validity mask.
+    ///
+    /// Fails:   never.
     METHOD validity() RETURNS REFERENCE uint8[] {
         RETURN (.validity)
     }
 
     // ── bulk movement (no per-cell String) ─────────────────────────────────
 
-    /// An all-clear mask for `n` bits: one sparse write grows it, zero-filled.
+    /// An all-clear validity mask for `n` bits.
+    ///
+    /// One sparse write grows it, zero-filled.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     PRIVATE METHOD clearMask(int64 n) RETURNS uint8[] {
         int64 nb = maskBytesFor(n)
         uint8[] mask := CREATE(nb)
@@ -201,9 +285,14 @@ CLASS TextColumn IMPLEMENTS IColumn {
         RETURN (mask)
     }
 
-    /// This column's strings followed by `other`'s. The bytes are one bulk
-    /// append; the other side's offsets are rebased by this side's byte length;
-    /// the validity bits are re-packed at their new positions.
+    /// A new column of this column's strings followed by `other`'s.
+    ///
+    /// The bytes are one bulk append; the other side's offsets are rebased by
+    /// this side's byte length; the validity bits are re-packed at their new
+    /// positions.
+    ///
+    /// Cost:    O(n + m + bytes), n and m the two lengths.
+    /// Fails:   never.
     METHOD concat(REFERENCE TextColumn other) RETURNS TextColumn {
         int64 n = length()
         int64 m = other->length()
@@ -235,11 +324,18 @@ CLASS TextColumn IMPLEMENTS IColumn {
         RETURN (out)
     }
 
-    /// A column whose cell `j` is this column's cell `rows[j]`; a `-1` row (or a
-    /// null source cell) is a null, zero-length cell. Two passes: the first sizes
-    /// the byte buffer and writes the offsets, the second copies each cell's byte
-    /// window with one `memoryCopy`.
+    /// A new column whose cell `j` is this column's cell `rows[j]`.
+    ///
+    /// A `-1` row (or a null source cell) is a null, zero-length cell. Two
+    /// passes: the first sizes the byte buffer and writes the offsets, the
+    /// second copies each cell's byte window with one `memoryCopy`.
+    ///
+    /// Expects: every entry of rows is -1 or in 0 ..< length().
+    /// Cost:    O(m + copied bytes), m = rows.length.
+    /// Fails:   ASSERT! aborts when an entry of rows is neither -1 nor in
+    ///          0 ..< length().
     METHOD gather(REFERENCE int64[] rows) RETURNS TextColumn {
+        int64 n = length()
         int64 m = rows.length
         int64[] offs := CREATE(m + 1)
         offs[0] = 0
@@ -248,6 +344,7 @@ CLASS TextColumn IMPLEMENTS IColumn {
         int64 total = 0
         FOR j = 0 UNTIL m {
             int64 i = rows[j]
+            ASSERT!((i >= -1) AND (i < n)) => "TextColumn.gather: index out of range"
             IF i >= 0 THEN {
                 IF isPresentBit(i) THEN {
                     total = total + (.offsets[i + 1] - .offsets[i])
@@ -273,9 +370,13 @@ CLASS TextColumn IMPLEMENTS IColumn {
 
     // ── ordering / uniqueness (byte-wise; no lambda crosses the boundary) ─────
 
-    /// Byte-wise lexicographic: TRUE iff string `a` sorts strictly before `b`.
+    /// Whether string `a` sorts strictly before `b`, byte-wise lexicographically.
+    ///
     /// Compares the common prefix with `System->memoryCompare`; on a tie the
     /// shorter string sorts first.
+    ///
+    /// Cost:    O(length of the shorter string).
+    /// Fails:   PANIC IndexOutOfBoundsError when a or b is outside 0 ..< length().
     PRIVATE METHOD bytesLess(int64 a, int64 b) RETURNS boolean {
         int64 aStart = .offsets[a]
         int64 aLen = .offsets[a + 1] - aStart
@@ -292,8 +393,14 @@ CLASS TextColumn IMPLEMENTS IColumn {
         RETURN (aLen < bLen)
     }
 
-    /// Whether string `a` sorts strictly before `b` under `ascending`, with nulls
-    /// forced LAST. Strictness keeps equal strings in input order — stable.
+    /// Whether string `a` sorts strictly before `b` under `ascending`.
+    ///
+    /// Nulls are forced LAST. Strictness keeps equal strings in input order —
+    /// stable.
+    ///
+    /// Expects: a and b in 0 ..< length().
+    /// Fails:   PANIC IndexOutOfBoundsError when a or b is outside the mask or
+    ///          the offsets.
     PRIVATE METHOD cellLess(int64 a, int64 b, boolean ascending) RETURNS boolean {
         boolean aPresent = isPresentBit(a)
         boolean bPresent = isPresentBit(b)
@@ -309,9 +416,14 @@ CLASS TextColumn IMPLEMENTS IColumn {
         RETURN (bytesLess(b, a))
     }
 
-    /// A STABLE permutation of `[0, length)` reading the column in byte-wise
-    /// lexicographic order, nulls last. A permutation — never a copy of the
-    /// strings; the caller applies it when it materialises.
+    /// A STABLE permutation of `[0, length)` that reads the column in order.
+    ///
+    /// The order is byte-wise lexicographic, nulls last. A permutation — never
+    /// a copy of the strings; the caller applies it when it materializes.
+    ///
+    /// Cost:    O(N^2) comparisons worst case (insertion sort); O(N) when
+    ///          already in order.
+    /// Fails:   never.
     METHOD sortedIndices(boolean ascending) RETURNS int64[] {
         int64 n = length()
         int64[] idx
@@ -336,6 +448,11 @@ CLASS TextColumn IMPLEMENTS IColumn {
     }
 
     /// The distinct present strings, in first-seen order.
+    ///
+    /// Nulls are dropped; the result has no nulls.
+    ///
+    /// Cost:    O(N * u) string comparisons, u the number of distinct strings.
+    /// Fails:   never.
     METHOD unique() RETURNS TextColumn {
         String[] out
         int64 n = length()
@@ -362,7 +479,10 @@ CLASS TextColumn IMPLEMENTS IColumn {
         RETURN (CREATE TextColumn(out))
     }
 
-    /// Index of the first present string equal to `v`, or -1.
+    /// The index of the first present string equal to `v`, or -1.
+    ///
+    /// Cost:    O(N + bytes); each present cell is materialized as a String.
+    /// Fails:   never.
     METHOD indexOf(REFERENCE String v) RETURNS int64 {
         int64 n = length()
         int64 i = 0
@@ -379,6 +499,9 @@ CLASS TextColumn IMPLEMENTS IColumn {
     }
 
     /// A new column with every null replaced by `v` (and thus no nulls).
+    ///
+    /// Cost:    O(N + bytes).
+    /// Fails:   never.
     METHOD fillNull(REFERENCE String v) RETURNS TextColumn {
         String[] out
         int64 n = length()

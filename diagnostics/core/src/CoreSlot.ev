@@ -1,0 +1,46 @@
+// diagnostics / core / src/CoreSlot.ev — a class with one owning field, for
+// moves out of a field (I.G(d)).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreSlot {
+    CoreItem item
+
+    INIT(int32 v) {
+        .item := CREATE CoreItem(v)
+    }
+
+    // Assigning EMPTY here is what makes .item EMPTY-able (I.I.i(e)): a move
+    // out of it then leaves it EMPTY rather than moved out.
+    INIT() {
+        .item = EMPTY
+    }
+
+    METHOD holds() RETURNS boolean {
+        RETURN (.item IS VALID)
+    }
+
+    // An early RETURN guarded by IS NOT VALID narrows .item for the rest of
+    // the method (I.D.iv(d)).
+    METHOD valueOr(int32 fallback) RETURNS int32 {
+        IF .item IS NOT VALID THEN {
+            RETURN (fallback)
+        }
+        RETURN (.item->value())
+    }
+
+    // A move from an owning field leaves the field EMPTY. The field may
+    // already be EMPTY, so the result is pipe-shaped.
+    MODIFY METHOD take() RETURNS (CoreItem out | STATUS s) {
+        IF .item IS NOT VALID THEN {
+            s = FAILURE("the slot is EMPTY")
+            RETURN (s)
+        }
+        out := .item
+        RETURN (out)
+    }
+}

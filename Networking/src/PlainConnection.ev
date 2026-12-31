@@ -1,27 +1,36 @@
-// PlainConnection.ev
+// PlainConnection.ev — a Connection over a bare TCP socket.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// A Connection over a bare Socket, which it owns: open() has nothing to
-// negotiate, and the Socket's CLEANUP closes the descriptor. Every method
-// forwards to the Socket and changes no field (F15).
+/// A Connection over a bare Socket, which it owns: open() has nothing to
+/// negotiate, and the Socket's CLEANUP closes the descriptor. Every method
+/// forwards to the Socket and changes no field.
 CLASS PlainConnection IMPLEMENTS Connection {
+    // The connected socket every method forwards to; owned.
     PRIVATE Socket socket
 
+    /// Creates the connection over s, taking ownership of it.
+    ///
+    /// Fails:   never.
     INIT(Socket s) {
         .socket := s
     }
 
-    // Plain TCP has no handshake: the socket is already connected.
+    /// Plain TCP has no handshake: the socket is already connected.
+    ///
+    /// Fails:   never.
     METHOD open(REFERENCE String peerHost) RETURNS STATUS {
         RETURN (SUCCESS)
     }
 
-    // Writes all of data.
+    /// Writes all of data.
+    ///
+    /// Fails:   STATUS FAILURE when data is longer than int32 can count;
+    ///          STATUS FAILURE("send timed out") when the send timeout fires;
+    ///          as Posix.send when the socket's send fails otherwise.
     METHOD send(REFERENCE binary[] data) RETURNS STATUS {
         int32 n = 0
         IF data.length AS int32 THEN { n = $RETURNED }
@@ -29,7 +38,11 @@ CLASS PlainConnection IMPLEMENTS Connection {
         RETURN (.socket->send(data, n))
     }
 
-    // One read of at most 8 KB; an empty buffer at end of stream.
+    /// One read of at most 8 KB.
+    ///
+    /// Returns: the bytes read; an empty buffer at end of stream.
+    /// Fails:   STATUS FAILURE("receive timed out") when the read timeout
+    ///          fires; STATUS FAILURE on any other read error.
     METHOD receiveSome() RETURNS (ByteBuffer b | STATUS s) {
         IF .socket->receiveSome() THEN {
             b := $RETURNED
@@ -41,37 +54,55 @@ CLASS PlainConnection IMPLEMENTS Connection {
         }
     }
 
-    // TRUE when bytes (or end of stream) can be read within millis.
+    /// TRUE when a receiveSome would not wait; see Socket.waitReadable.
+    ///
+    /// Fails:   never.
     METHOD waitReadable(int32 millis) RETURNS boolean {
         RETURN (.socket->waitReadable(millis))
     }
 
-    // The far end's address; see Socket.peer.
+    /// The far end's address; see Socket.peer.
+    ///
+    /// Fails:   never.
     METHOD peer() RETURNS Endpoint {
         RETURN (.socket->peer())
     }
 
-    // Always FALSE: plain TCP.
+    /// Always FALSE: plain TCP.
+    ///
+    /// Fails:   never.
     METHOD isSecure() RETURNS boolean {
         RETURN (FALSE)
     }
 
-    // Nothing to say before closing: plain TCP has no close_notify, and the
-    // descriptor is closed by the Socket's CLEANUP when the owner drops this.
+    /// Does nothing: plain TCP has no close_notify.
+    ///
+    /// The descriptor is closed by the Socket's CLEANUP when the owner drops
+    /// this.
+    ///
+    /// Fails:   never.
     METHOD shutdown() {
     }
 
-    // Plain TCP sends no server name, so this is open().
+    /// Plain TCP sends no server name, so this is open().
+    ///
+    /// Fails:   never.
     METHOD openWithoutSni(REFERENCE String peerHost) RETURNS STATUS {
         RETURN (SUCCESS)
     }
 
-    // See Socket.setReadTimeout.
+    /// Bounds the next reads at millis (0 = no limit).
+    ///
+    /// See Socket.setReadTimeout.
+    ///
+    /// Fails:   never.
     METHOD setReadTimeout(int32 millis) {
         .socket->setReadTimeout(millis)
     }
 
-    // Closes the descriptor; the Socket's CLEANUP then has nothing to do.
+    /// Closes the descriptor; the Socket's CLEANUP then has nothing to do.
+    ///
+    /// Fails:   never.
     MODIFY METHOD close() {
         .socket->close()
     }

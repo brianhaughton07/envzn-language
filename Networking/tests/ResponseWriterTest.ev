@@ -23,6 +23,11 @@ CLASS ResponseWriterTest {
         testCustomHeadersAreWritten(r)
         testConnectionCloseIsWrittenWhenAsked(r)
         testContinueIsTheInterimResponse(r)
+        testAHandlersFramingHeadersAreNotSentTwice(r)
+        r->beginSection("ResponseWriter: refusals")
+        testACrLfInAValueIsRefused(r)
+        testANameThatIsNotATokenIsRefused(r)
+        testACrLfInTheStatusTextIsRefused(r)
     }
 
     // A response with this status, text and body, encoded as text.
@@ -30,8 +35,7 @@ CLASS ResponseWriterTest {
         HttpResponse resp := CREATE HttpResponse(status, reason)
         ByteBuffer bytes := body INTO ByteBuffer
         resp->setBody(bytes)
-        ByteBuffer encoded := ResponseWriter.encode(resp, close)
-        RETURN (TestBytes.textOf(encoded))
+        RETURN (textOf(resp, close))
     }
 
     METHOD testStatusLineIsExact(MUTABLE REFERENCE evTest::TestRunner r) {
@@ -54,8 +58,7 @@ CLASS ResponseWriterTest {
         HttpResponse resp := CREATE HttpResponse(200, "OK")
         resp->addHeader("X-Thing", "a b")
         resp->addHeader("Content-Type", "text/plain")
-        ByteBuffer encoded := ResponseWriter.encode(resp, FALSE)
-        String text := TestBytes.textOf(encoded)
+        String text := textOf(resp, FALSE)
         r->expectBool("a custom header is written", text->contains("\r\nX-Thing: a b\r\n"), TRUE)
         r->expectBool("and the next one", text->contains("\r\nContent-Type: text/plain\r\n"), TRUE)
     }
@@ -68,5 +71,56 @@ CLASS ResponseWriterTest {
     METHOD testContinueIsTheInterimResponse(MUTABLE REFERENCE evTest::TestRunner r) {
         ByteBuffer interim := ResponseWriter.continueBytes()
         r->expectString("100 Continue is a status line and a blank line", TestBytes.textOf(interim), "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+
+    // The writer's refusal of resp, or "" when it writes it.
+    METHOD refusalOf(REFERENCE HttpResponse resp) RETURNS String {
+        IF ResponseWriter.encode(resp, FALSE) THEN { RETURN ("") }
+        ELSE { RETURN ($ERR_MESSAGE) }
+    }
+
+    // resp as it goes on the wire, or "refused: <why>".
+    METHOD textOf(REFERENCE HttpResponse resp, boolean close) RETURNS String {
+        IF ResponseWriter.encode(resp, close) THEN {
+            ByteBuffer encoded := $RETURNED
+            RETURN (TestBytes.textOf(encoded))
+        }
+        ELSE { RETURN (("refused: $1")->format($ERR_MESSAGE)) }
+    }
+
+    // A 200 with the one header name: value.
+    METHOD withHeader(REFERENCE String name, REFERENCE String value) RETURNS HttpResponse {
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        resp->addHeader(name, value)
+        RETURN (resp)
+    }
+
+    // A handler's own Content-Length and Connection are the server's to
+    // write: they are dropped, not refused (Connection: close is how a
+    // handler asks the server to end the connection).
+    METHOD testAHandlersFramingHeadersAreNotSentTwice(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        resp->addHeader("Content-Length", "99")
+        resp->addHeader("Connection", "close")
+        String why := refusalOf(resp)
+        String text := textOf(resp, FALSE)
+        r->expectString("a handler's Content-Length and Connection are not refused", why, "")
+        r->expectBool("and are not written", text->contains("99"), FALSE)
+    }
+
+    METHOD testACrLfInAValueIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String why := refusalOf(withHeader("X-Note", "a\r\nSet-Cookie: evil=1"))
+        r->expectBool(("a CR LF in a value is refused, naming the header ($1)")->format(why), why->contains("X-Note"), TRUE)
+    }
+
+    METHOD testANameThatIsNotATokenIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        String why := refusalOf(withHeader("Bad Name", "v"))
+        r->expectBool(("a name with a space is refused, naming it ($1)")->format(why), why->contains("Bad Name"), TRUE)
+    }
+
+    METHOD testACrLfInTheStatusTextIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse resp := CREATE HttpResponse(200, "OK\r\nSet-Cookie: evil=1")
+        String why := refusalOf(resp)
+        r->expectBool(("a CR LF in the status text is refused ($1)")->format(why), why->contains("status text"), TRUE)
     }
 }

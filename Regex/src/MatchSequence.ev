@@ -1,4 +1,4 @@
-// MatchSequence.ev
+// MatchSequence.ev — the iterable a Regex hands out for `FOR m IN re->matches(s)`.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
@@ -18,11 +18,23 @@ FOREIGN BIND pcre2_code_free_8(Pcre2Code code)
 /// Like `MatchIterator`, it holds its own copy of the pattern and the input,
 /// so it outlives the `Regex` that made it.
 CLASS MatchSequence {
+    // This sequence's own copy of the compiled pattern; NULL when the Regex
+    // was not usable.
     PRIVATE opaque code
+    // A copy of the subject text.
     PRIVATE String input
+    // Slot g: group g's name, "" when unnamed.
     PRIVATE String[] names
+    // The number of capture groups, not counting group 0.
     PRIVATE int32 groups
 
+    /// Creates a sequence over subject with its own copy of pattern.
+    ///
+    /// Copies subject and groupNames as well. pattern may be NULL; every walk
+    /// is then empty.
+    ///
+    /// Cost:    O(length of subject + total name length).
+    /// Fails:   never.
     INIT(REFERENCE opaque pattern, REFERENCE String subject, REFERENCE String[] groupNames, int32 groupCount) {
         .input := subject->clone()
         FOR name IN groupNames {
@@ -34,6 +46,10 @@ CLASS MatchSequence {
         }
     }
 
+    /// A fresh walk over the input from character 0.
+    ///
+    /// Cost:    O(length of input) to copy and encode it, plus the first search.
+    /// Fails:   never.
     METHOD iterator() RETURNS (MatchIterator it) {
         UNSAFE {
             it := CREATE MatchIterator(.code, .input, 0, .names, .groups)
@@ -41,6 +57,9 @@ CLASS MatchSequence {
         RETURN (it)
     }
 
+    /// Frees this sequence's copy of the compiled pattern.
+    ///
+    /// Fails:   never.
     CLEANUP {
         UNSAFE {
             FOREIGN::pcre2_code_free_8(.code)

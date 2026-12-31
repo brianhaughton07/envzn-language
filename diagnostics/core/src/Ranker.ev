@@ -1,0 +1,13 @@
+// diagnostics / core / src/Ranker.ev — ported from smokes_archived/nestedBaseArgSmoke/Ranker.ev.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+// An INTERFACE whose parent carries a nested argument: its C++ header is
+// `class Ranker : public Comparable<NestedBaseArgCrate<_ev_unique<Tag<int32_t>>>>`.
+INTERFACE Ranker EXTENDS Comparable OF NestedBaseArgCrate[Tag[int32]] {
+    METHOD rank() RETURNS int32
+}

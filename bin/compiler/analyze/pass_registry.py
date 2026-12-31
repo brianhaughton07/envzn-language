@@ -214,8 +214,10 @@ PASS_FAMILIES = (
 # What COLLECT reads: the typed program, and the closures the
 # qualifier skip consults (`_type_satisfies_constraint`: groups, BLITTABLE,
 # Serializable). The resolution prefix is derived from this, never listed by name.
+# `foreign_marshal` left on 2026-12-12: the FOREIGN Dictionary expansion runs before
+# run 1 (analyze/driver.py), so its CREATE is in the source COLLECT reads.
 COLLECT_REQUIRES = frozenset(
-    {"expr_types", "group_closure", "blittable_types", "serializable_types", "foreign_marshal"}
+    {"expr_types", "group_closure", "blittable_types", "serializable_types"}
 )
 
 

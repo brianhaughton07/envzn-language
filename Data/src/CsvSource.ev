@@ -1,76 +1,124 @@
-// CsvSource.ev — the CSV read strategy (DESIGN §7.2/§7.4/§7.5). Construct-or-fail:
-// `read()` opens the file, tokenizes it with a pure-Envzn byte state machine (RFC
-// 4180 quoting, LF/CRLF row breaks), and builds an immutable DataFrame.
+// CsvSource.ev — the CSV read strategy, which turns a CSV file into a DataFrame.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-//
-// MILESTONE 1 (this cut): tokenize + build an ALL-TEXT frame — every column a
-// TextColumn, an empty field read as "". The type-inference pass (leading-zero →
-// TEXT, else int/float/TEXT), the null model (empty → null, sentinels → null,
-// whitespace → present blank), per-column `column(name, type)` overrides, the
-// `requireColumns` schema contract, and NumberColumn source-text fidelity are the
-// remaining Phase 6 work (DESIGN §7.4/§7.5), layered on this tokenizer.
 MODULE Data
 
+/// Reads a CSV file into an immutable DataFrame. Construct-or-fail: `read()`
+/// opens the file, tokenizes it with a byte state machine (RFC 4180 quoting,
+/// LF / CRLF / CR row breaks, a leading UTF-8 BOM skipped, blank lines
+/// skipped), infers each column's kind, and builds the frame, or returns a
+/// FAILURE. Every row must have the header's width; a row that does not, or a
+/// misplaced or unclosed quote, fails the read and names its line.
+///
+/// Inference: a column of whole numbers is INTEGER, any fractional cell makes
+/// it FLOAT, a leading-zero all-digit cell (`007`) keeps it TEXT, a column of
+/// `true`/`false` words is BOOL, and ISO-8601 dates or timestamps of one shape
+/// are TEMPORAL; anything else is TEXT. DECIMAL is never inferred. An empty
+/// field or a null sentinel (`NA`, `N/A`, `NULL` by default) is null; a
+/// whitespace-only field is a present blank. Typed columns keep each cell's
+/// original text as `sourceText`, so CsvSink writes them back byte for byte.
+/// `column(...)` overrides inference per column, and `requireColumns` fixes
+/// the exact set of column names the file must have.
+///
+/// Column names are unique. With the default `autoSuffixDuplicateNames` a
+/// repeated header gains `_2`, `_3`, …; without it the read fails.
+/// `trimHeaderNames` removes the whitespace around each header cell.
 CLASS CsvSource IMPLEMENTS DataSource {
 
+    // The empty string.
     CONSTANT String zeroLengthString = ""
+    // The epoch-day prefix that anchors a time-only parse.
     CONSTANT String dayPrefix = "1970-01-01 "
+    // The pattern for dayPrefix, prepended to a time-only pattern.
     CONSTANT String dayPattern = "YYYY-MM-DD "
+    // The DATE kind's name in error messages.
     CONSTANT String temporalDate = "date"
+    // The TIME kind's name in error messages.
     CONSTANT String temporalTime = "time"
+    // The TIMESTAMP_NTZ kind's name in error messages.
     CONSTANT String temporalTimestamp = "timestamp"
+    // The TIMESTAMP_LTZ kind's name in error messages.
     CONSTANT String temporalTimestampLTZ = "timestamp with Z"
+    // The TIMESTAMP_TZ kind's name in error messages.
     CONSTANT String temporalTimestampOffset = "timestamp with offset"
 
+    // The file to read.
     PRIVATE String path
+    // The dialect: delimiter, quote, header row and null sentinels.
     PRIVATE CsvOptions opts
-    // Per-column dtype overrides from `column(name, type)` — parallel arrays.
+    // The column names of the dtype overrides from `column(...)`, parallel to declTypes.
     PRIVATE String[] declNames
+    // The dtype each declared column is forced to.
     PRIVATE ColumnType[] declTypes
+    // The DateTimeFactory pattern each declared column is read with.
     PRIVATE String[] declPatterns          // parallel to declNames; "" = no pattern
     // The strict schema from `requireColumns` — the exact set of names the file
     // must have (no more, no fewer). Types feed the same override arrays above.
     PRIVATE String[] schemaNames
+    // Whether `requireColumns` set a strict schema.
     PRIVATE boolean hasRequiredSchema
 
-    /// Read `path` with the default CSV dialect (comma / double-quote / header row).
+    /// Creates a source reading `filePath` with the default CSV dialect.
+    ///
+    /// The default is comma, double quote, header row, `NA`/`N/A`/`NULL` as null.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String filePath) {
         .path := DUPLICATE filePath
         .opts = defaultOptions()
     }
 
-    /// Read `path` with an explicit dialect.
+    /// Creates a source reading `filePath` with an explicit dialect.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String filePath, REFERENCE CsvOptions options) {
         .path := DUPLICATE filePath
         .opts = options
     }
 
-    // ── column typing surface (§7.4) ─────────────────────────────────────
+    // ── column typing surface ────────────────────────────────────────────
 
-    /// Force column `name` to a dtype, overriding inference. Call once per column
-    /// before `read()`; `AUTO_SELECT` (the default for any undeclared column) leaves
-    /// the column to inference. A NUMBER-forced column still picks int64 vs float64
-    /// backing by inspecting its cells.
+    /// Forces column `name` to a dtype, overriding inference.
+    ///
+    /// Call once per column before `read()`; `AUTO_SELECT` (the default for any
+    /// undeclared column) leaves the column to inference. A NUMBER-forced column still
+    /// picks int64 or float64 backing by inspecting its cells, and `read()` fails on
+    /// the first present cell that is not a number.
+    ///
+    /// Expects: name is declared at most once; the first declaration wins.
+    /// Cost:    O(name length).
+    /// Fails:   never.
     MODIFY METHOD column(REFERENCE String name, ColumnType type) {
         .declNames[.declNames.length] := name->clone()
         .declTypes[.declTypes.length] = type
         .declPatterns[.declPatterns.length] := zeroLengthString
     }
 
-    /// As `column(name, type)`, with a `DateTimeFactory` pattern (`YYYY`, `MM`,
-    /// `DD`, `HH`, `mm`, `ss`, `SSS`; any other character literal) for a DATE /
-    /// TIME / TIMESTAMP column whose cells are not ISO-8601. A pattern has no zone
-    /// token, so a patterned TIMESTAMP is always `TIMESTAMP_NTZ`.
+    /// Forces column `name` to a dtype read with a `DateTimeFactory` pattern.
+    ///
+    /// As `column(name, type)`, with a pattern (`YYYY`, `MM`, `DD`, `HH`, `mm`, `ss`,
+    /// `SSS`; any other character literal) for a DATE / TIME / TIMESTAMP column whose
+    /// cells are not ISO-8601. A pattern has no zone token, so a patterned TIMESTAMP is
+    /// always `TIMESTAMP_NTZ`.
+    ///
+    /// Expects: name is declared at most once; the first declaration wins.
+    /// Cost:    O(name length + pattern length).
+    /// Fails:   never.
     MODIFY METHOD column(REFERENCE String name, ColumnType type, REFERENCE String pattern) {
         .declNames[.declNames.length] := name->clone()
         .declTypes[.declTypes.length] = type
         .declPatterns[.declPatterns.length] := pattern->clone()
     }
 
-    /// The pattern declared for `name`, or "" when none.
+    /// The pattern declared for `name`, or "" when there is none.
+    ///
+    /// Taken from the first matching declaration; "" too when that declaration carried
+    /// no pattern.
+    ///
+    /// Cost:    O(d × name length), d the number of declarations.
+    /// Fails:   never.
     PRIVATE METHOD resolveDeclaredPattern(REFERENCE String name) RETURNS String {
         int64 m = .declNames.length
         int64 i = 0
@@ -95,8 +143,13 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (zeroLengthString)
     }
 
-    /// The dtype declared for `name` via `column(...)`, or `AUTO_SELECT` if none.
-    /// Compares code point by code point (no String crosses a call boundary).
+    /// The dtype declared for `name`, or `AUTO_SELECT` if none.
+    ///
+    /// Declared via `column(...)` or `requireColumns`; the first matching declaration
+    /// wins. Compares code point by code point (no String crosses a call boundary).
+    ///
+    /// Cost:    O(d × name length), d the number of declarations.
+    /// Fails:   never.
     PRIVATE METHOD resolveDeclaredType(REFERENCE String name) RETURNS ColumnType {
         int64 m = .declNames.length
         int64 i = 0
@@ -121,10 +174,14 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (ColumnType.AUTO_SELECT)
     }
 
-    /// Declare the STRICT schema (§7.4): the file's columns must be EXACTLY this
-    /// set of names — a missing one or an unexpected extra one fails the read. Each
-    /// spec's type also declares that column's dtype (as `column(...)` would;
-    /// `AUTO_SELECT` leaves it to inference). Call before `read()`.
+    /// Declares the STRICT schema: the file's columns must be EXACTLY this set of names.
+    ///
+    /// A missing one or an unexpected extra one fails the read. Each spec's type also
+    /// declares that column's dtype (as `column(...)` would; `AUTO_SELECT` leaves it to
+    /// inference). Call before `read()`.
+    ///
+    /// Cost:    O(total length of the spec names).
+    /// Fails:   never; a mismatch surfaces later, from `read()`.
     MODIFY METHOD requireColumns(REFERENCE ColumnSpec[] schema) {
         int64 m = schema.length
         int64 i = 0
@@ -139,8 +196,13 @@ CLASS CsvSource IMPLEMENTS DataSource {
         .hasRequiredSchema = TRUE
     }
 
-    /// Verify the file's header names are EXACTLY the required set. Returns FAILURE
-    /// naming the first missing required column, or the first unexpected extra one.
+    /// Verifies that the column names are EXACTLY the required set.
+    ///
+    /// Expects: allCells holds the ncols column names (resolveHeaderNames'
+    ///          result: the header, or `colN` when there is none).
+    /// Cost:    O(s × ncols × name length), s the number of required names.
+    /// Fails:   STATUS FAILURE naming the first missing required column, or the
+    ///          first unexpected extra one.
     PRIVATE METHOD validateSchema(REFERENCE String[] allCells, int64 ncols) RETURNS STATUS {
         int64 sm = .schemaNames.length
         int64 si = 0
@@ -178,7 +240,10 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (SUCCESS)
     }
 
-    /// Content-compare `a[ai]` with `b[bi]` code point by code point.
+    /// Whether `a[ai]` and `b[bi]` hold the same text, compared code point by code point.
+    ///
+    /// Cost:    O(length).
+    /// Fails:   PANIC IndexOutOfBoundsError when ai or bi is out of range.
     PRIVATE METHOD stringsMatch(REFERENCE String[] a, int64 ai, REFERENCE String[] b, int64 bi) RETURNS boolean {
         REFERENCE String x =@ a[ai]
         REFERENCE String y =@ b[bi]
@@ -196,8 +261,12 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (TRUE)
     }
 
-    /// The default dialect — comma-delimited, double-quoted, header row present,
-    /// `NA`/`N/A`/`NULL` read as null (used once the null model lands).
+    /// The default dialect.
+    ///
+    /// Comma-delimited, double-quoted, header row present, `NA`/`N/A`/`NULL` read as
+    /// null.
+    ///
+    /// Fails:   never.
     PRIVATE METHOD defaultOptions() RETURNS CsvOptions {
         CsvOptions o
         o.delimiter = 0x2C                 // ','
@@ -215,8 +284,19 @@ CLASS CsvSource IMPLEMENTS DataSource {
 
     // ── DataSource ───────────────────────────────────────────────────────
 
-    /// Open, read, tokenize, and build the frame. Missing/unreadable file →
-    /// FAILURE; on success the frame exists (never a zombie).
+    /// Opens, reads, tokenizes and builds the frame.
+    ///
+    /// On success the frame exists in full (never a half-built frame).
+    ///
+    /// Cost:    O(file bytes) to tokenize, plus O(cells) per column pass.
+    /// Fails:   STATUS FAILURE when the file cannot be opened or read, when a
+    ///          row's width differs from the header's or a quote is misplaced or
+    ///          never closed (the message names the line), when a header
+    ///          repeats and `autoSuffixDuplicateNames` is off (the message names
+    ///          it and both 1-based column positions), when the header names
+    ///          do not match `requireColumns`, or when a cell of a declared NUMBER,
+    ///          a BOOL, DECIMAL or temporal column does not parse (the message names
+    ///          the column, the 1-based data row and the text).
     METHOD read() RETURNS (DataFrame f | STATUS s) {
         File file := CREATE File(.path)
         STATUS os = file->openRead()
@@ -241,9 +321,24 @@ CLASS CsvSource IMPLEMENTS DataSource {
 
     // ── tokenizer + frame build ──────────────────────────────────────────
 
-    /// Tokenize the raw bytes (RFC 4180) into a flat, row-major cell list, then
-    /// stride it into columns. `allCells` holds every cell of every row; `ncols`
-    /// is the width fixed by the first row.
+    /// Tokenizes the raw bytes (RFC 4180) into a flat, row-major cell list, then builds.
+    ///
+    /// The cells are then strided into columns. `allCells` holds every cell of every
+    /// row; `ncols` is the width fixed by the first row (the header, when there is
+    /// one).
+    ///
+    /// A blank line, one with no bytes between its line ends, is not a row and
+    /// is skipped; a line holding only a delimiter is a row of empty cells. A
+    /// quote may only open a field. Inside quotes a doubled quote is a literal
+    /// quote, and a closing quote must be followed by a delimiter, a line end
+    /// or the end of the file. Line numbers count physical lines from 1, so a
+    /// line break inside a quoted field moves them on.
+    ///
+    /// Cost:    O(bytes), plus the build.
+    /// Fails:   STATUS FAILURE naming the line when a row's width differs from
+    ///          the first row's, when a quote falls inside an unquoted field, when
+    ///          text follows a closing quote, or when a quoted field is never
+    ///          closed; and whenever buildFrame fails.
     PRIVATE METHOD parseBytes(REFERENCE binary[] bytes) RETURNS (DataFrame f | STATUS s) {
         binary delim = .opts.delimiter
         binary quote = .opts.quote
@@ -269,10 +364,22 @@ CLASS CsvSource IMPLEMENTS DataSource {
         // CAPACITY, so a file-sized scratch made every cell cost a file-sized
         // allocation (measured 2026-10-12: 161 s for 300,000 rows).
         binary[] field
-        boolean inQuotes = FALSE
+
+        // Where the scanner stands inside the current field. Only an empty
+        // field may open a quote, and only a closed one may see a second quote
+        // (which is then a literal quote, and the field is quoted again).
+        uint8 fieldEmpty = 0
+        uint8 fieldBare = 1
+        uint8 fieldQuoted = 2
+        uint8 fieldClosed = 3
+        uint8 state = fieldEmpty
+
         int64 ncols = 0
         int64 rowCells = 0
         int64 rowCount = 0
+        int64 line = 1                     // the physical line being read
+        int64 rowLine = 1                  // the line the current row began on
+        int64 quoteLine = 1                // the line the open quoted field began on
         int64 i = 0
         int64 n = bytes.length
 
@@ -288,53 +395,84 @@ CLASS CsvSource IMPLEMENTS DataSource {
 
         WHILE i < n DO {
             binary ch = bytes[i]
-            IF inQuotes THEN {
+            IF state == fieldQuoted THEN {
                 IF ch == quote THEN {
-                    IF ((i + 1) < n) AND (bytes[i + 1] == quote) THEN {
-                        field[field.length] = quote
-                        i = i + 1
-                    }
-                    ELSE {
-                        inQuotes = FALSE
-                    }
+                    state = fieldClosed
                 }
                 ELSE {
                     field[field.length] = ch
+                    // A CR counts as a line end only when no LF follows it.
+                    IF (ch == lf) OR ((ch == cr) AND (((i + 1) >= n) OR (bytes[i + 1] != lf))) THEN {
+                        line = line + 1
+                    }
                 }
             }
             ELSE IF ch == quote THEN {
-                inQuotes = TRUE
+                IF state == fieldEmpty THEN {
+                    state = fieldQuoted
+                    quoteLine = line
+                }
+                ELSE IF state == fieldClosed THEN {
+                    field[field.length] = quote
+                    state = fieldQuoted
+                }
+                ELSE {
+                    s = FAILURE(("CsvSource: line $1$: a quote inside an unquoted field; a quote may only open a field")->format(line))
+                    RETURN (s)
+                }
             }
             ELSE IF ch == delim THEN {
                 allCells[allCells.length] := fieldToString(field)
                 field->clear()
                 rowCells = rowCells + 1
+                state = fieldEmpty
             }
             ELSE IF (ch == lf) OR (ch == cr) THEN {
                 IF (ch == cr) AND ((i + 1) < n) AND (bytes[i + 1] == lf) THEN {
                     i = i + 1
                 }
-                allCells[allCells.length] := fieldToString(field)
-                field->clear()
-                rowCells = rowCells + 1
-                IF ncols == 0 THEN {
+                // A line with no bytes at all is blank: skipped, not a row.
+                IF (rowCells > 0) OR (state != fieldEmpty) THEN {
+                    allCells[allCells.length] := fieldToString(field)
+                    field->clear()
+                    rowCells = rowCells + 1
+                    STATUS width = rowWidthStatus(rowCells, ncols, rowLine)
+                    IF width IS FAILURE THEN {
+                        s = width
+                        RETURN (s)
+                    }
                     ncols = rowCells
+                    rowCount = rowCount + 1
+                    rowCells = 0
+                    state = fieldEmpty
                 }
-                rowCount = rowCount + 1
-                rowCells = 0
+                line = line + 1
+                rowLine = line
+            }
+            ELSE IF state == fieldClosed THEN {
+                s = FAILURE(("CsvSource: line $1$: text follows a closing quote; a quoted field ends at a delimiter or a line end")->format(line))
+                RETURN (s)
             }
             ELSE {
                 field[field.length] = ch
+                state = fieldBare
             }
             i = i + 1
         }
-        // trailing field / row with no closing newline
-        IF (rowCells > 0) OR (field.length > 0) THEN {
+        IF state == fieldQuoted THEN {
+            s = FAILURE(("CsvSource: line $1$: a quoted field is never closed")->format(quoteLine))
+            RETURN (s)
+        }
+        // The last row, when the file does not end with a line break.
+        IF (rowCells > 0) OR (state != fieldEmpty) THEN {
             allCells[allCells.length] := fieldToString(field)
             rowCells = rowCells + 1
-            IF ncols == 0 THEN {
-                ncols = rowCells
+            STATUS lastWidth = rowWidthStatus(rowCells, ncols, rowLine)
+            IF lastWidth IS FAILURE THEN {
+                s = lastWidth
+                RETURN (s)
             }
+            ncols = rowCells
             rowCount = rowCount + 1
         }
 
@@ -348,13 +486,41 @@ CLASS CsvSource IMPLEMENTS DataSource {
         }
     }
 
-    /// One accumulated field's bytes as a String. The common case is the fast
-    /// path: the bytes are well-formed, string-safe UTF-8, so `ByteBuffer INTO
-    /// String` succeeds directly. Real-world CSVs also carry junk — a code point
-    /// Envzn's `String` refuses (a control char, a surrogate, a noncharacter; e.g.
-    /// U+0083 mojibake in a URL), since `String` is Tier-1 printable text. Rather
-    /// than fail the whole read, such a field is SANITIZED: each non-string-safe
-    /// code point becomes U+FFFD (the Unicode replacement char, itself printable).
+    /// Whether a row of `got` fields, begun on `line`, fits the width `want`.
+    ///
+    /// `want` is the width set by the first row; it is 0 before the first row is read,
+    /// when any width fits.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE naming the line and both widths, e.g. "line 3
+    ///          has 1 field; the header has 2".
+    PRIVATE METHOD rowWidthStatus(int64 got, int64 want, int64 line) RETURNS STATUS {
+        IF (want == 0) OR (got == want) THEN {
+            RETURN (SUCCESS)
+        }
+        String fields := "fields"
+        IF got == 1 THEN {
+            fields := "field"
+        }
+        String firstRow := "the first row"
+        IF .opts.hasHeader THEN {
+            firstRow := "the header"
+        }
+        RETURN (FAILURE(("CsvSource: line $1 has $2 $3; $4 has $5")->format(line, got, fields, firstRow, want)))
+    }
+
+    /// One accumulated field's bytes as a String.
+    ///
+    /// The common case is the fast path: the bytes are well-formed, string-safe UTF-8,
+    /// so `ByteBuffer INTO String` succeeds directly. Real-world CSVs also carry junk —
+    /// a code point Envzn's `String` refuses (a control char, a surrogate, a
+    /// noncharacter; e.g. U+0083 mojibake in a URL), since `String` is Tier-1
+    /// printable text. Rather than fail the whole read, such a field is SANITIZED:
+    /// each non-string-safe code point becomes U+FFFD (the Unicode replacement char,
+    /// itself printable).
+    ///
+    /// Cost:    O(field bytes).
+    /// Fails:   never.
     PRIVATE METHOD fieldToString(REFERENCE binary[] field) RETURNS String {
 
        ByteBuffer bb := CREATE ByteBuffer(field)
@@ -365,9 +531,13 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (sanitizeField(field))
     }
 
-    /// Decode the field's UTF-8 to code points and replace every non-string-safe
-    /// code point with U+FFFD, so the result is always a valid String. Structurally
-    /// malformed UTF-8 (not merely unsafe) collapses to a single U+FFFD.
+    /// The field's UTF-8 decoded, with every non-string-safe code point replaced by U+FFFD.
+    ///
+    /// The result is always a valid String. Structurally malformed UTF-8 (not merely
+    /// unsafe) collapses to a single U+FFFD.
+    ///
+    /// Cost:    O(field bytes).
+    /// Fails:   never.
     PRIVATE METHOD sanitizeField(REFERENCE binary[] field) RETURNS String {
         // Cross from raw bytes to UTF-8 code units before decoding. The copy is
         // the assertion: `binary[]` is what came off the wire, `char8[]` is what
@@ -403,11 +573,33 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (fallback)
     }
 
-    /// Stride the flat cell list into columns. The first row is the header (when
-    /// `hasHeader`); each column becomes an all-text TextColumn for now.
+    /// Strides the flat cell list into columns and builds the frame.
+    ///
+    /// The first row is the header (when `hasHeader`). Each column's kind comes from
+    /// its declaration when it has one, else from `classifyColumn`, and the matching
+    /// builder makes it.
+    ///
+    /// Expects: allCells holds ncols × rowCount cells.
+    /// Cost:    O(cells) per pass; a column takes a scan pass and a build pass.
+    /// Fails:   STATUS FAILURE when a header repeats and
+    ///          `autoSuffixDuplicateNames` is off, when the header names (trimmed
+    ///          and suffixed as `resolveHeaderNames` makes them) do not match
+    ///          `requireColumns`, or when a NUMBER, BOOL, DECIMAL or temporal column has a cell
+    ///          that does not parse; PANIC IndexOutOfBoundsError when allCells
+    ///          is short.
     PRIVATE METHOD buildFrame(REFERENCE String[] allCells, int64 ncols, int64 rowCount) RETURNS (DataFrame f | STATUS s) {
+        String[] names
+        IF resolveHeaderNames(allCells, ncols) THEN {
+            names := $RETURNED
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
         IF .hasRequiredSchema THEN {
-            STATUS v = validateSchema(allCells, ncols)
+            // the column names the frame will carry: the resolved header, or
+            // `col0`, `col1`, … when the file has none
+            STATUS v = validateSchema(names, ncols)
             IF v IS FAILURE THEN {
                 s = v
                 RETURN (s)
@@ -422,30 +614,28 @@ CLASS CsvSource IMPLEMENTS DataSource {
         }
         int64 j = 0
         WHILE j < ncols DO {
-            String colName := headerName(allCells, ncols, j)
+            String colName := names[j]->clone()
             // Column j is read IN PLACE out of the row-major cell list: its cell
             // i is `allCells[first + (i * ncols)]`. Nothing is copied per column.
             int64 first = (dataStart * ncols) + j
             // What the type scan parsed, kept so a number column is not parsed
-            // a second time when it is built. See `classifyColumn`.
+            // a second time when it is built. See `classifyColumn` and
+            // `scanDeclaredNumber`.
             int64[] scanInts
             float64[] scanFloats
             uint8[] scanHow
-            boolean scanned = FALSE
             ColumnType declared = resolveDeclaredType(colName->clone())
             ColumnBacking kind = ColumnBacking.TEXT
             IF declared == ColumnType.TEXT THEN {
                 kind = ColumnBacking.TEXT
             }
             ELSE IF declared == ColumnType.NUMBER THEN {
-                kind = ColumnBacking.INTEGER
-                ColumnBacking declaredScan = classifyColumn(allCells, first, ncols, dataRows, scanInts, scanFloats, scanHow)
-                IF declaredScan == ColumnBacking.FLOAT THEN {
-                    kind = ColumnBacking.FLOAT
-                    scanned = TRUE
+                IF scanDeclaredNumber(colName, allCells, first, ncols, dataRows, scanInts, scanFloats, scanHow) THEN {
+                    kind = $RETURNED
                 }
-                ELSE IF declaredScan == ColumnBacking.INTEGER THEN {
-                    scanned = TRUE
+                ELSE {
+                    s = FAILURE($ERR_MESSAGE)
+                    RETURN (s)
                 }
             }
             ELSE IF declared == ColumnType.BOOL THEN {
@@ -459,18 +649,16 @@ CLASS CsvSource IMPLEMENTS DataSource {
             }
             ELSE {
                 kind = classifyColumn(allCells, first, ncols, dataRows, scanInts, scanFloats, scanHow)
-                IF (kind == ColumnBacking.INTEGER) OR (kind == ColumnBacking.FLOAT) THEN {
-                    scanned = TRUE
-                }
             }
+            STATUS added = SUCCESS
             IF kind == ColumnBacking.TEXT THEN {
                 TextColumn tcol := buildTextColumn(colName, allCells, first, ncols, dataRows)
-                fb->addColumn(tcol)
+                added = fb->addColumn(tcol)
             }
             ELSE IF kind == ColumnBacking.BOOL THEN {
                 IF buildBoolColumn(colName, allCells, first, ncols, dataRows) THEN {
                     BoolColumn bcol := $RETURNED
-                    fb->addColumn(bcol)
+                    added = fb->addColumn(bcol)
                 }
                 ELSE {
                     s = FAILURE($ERR_MESSAGE)
@@ -480,7 +668,7 @@ CLASS CsvSource IMPLEMENTS DataSource {
             ELSE IF kind == ColumnBacking.DECIMAL THEN {
                 IF buildDecimalColumn(colName, allCells, first, ncols, dataRows) THEN {
                     DecimalColumn dcol := $RETURNED
-                    fb->addColumn(dcol)
+                    added = fb->addColumn(dcol)
                 }
                 ELSE {
                     s = FAILURE($ERR_MESSAGE)
@@ -491,7 +679,7 @@ CLASS CsvSource IMPLEMENTS DataSource {
                 String pattern := resolveDeclaredPattern(colName->clone())
                 IF buildTemporalColumn(colName, allCells, first, ncols, dataRows, declared, pattern) THEN {
                     TemporalColumn tcol2 := $RETURNED
-                    fb->addColumn(tcol2)
+                    added = fb->addColumn(tcol2)
                 }
                 ELSE {
                     s = FAILURE($ERR_MESSAGE)
@@ -503,8 +691,12 @@ CLASS CsvSource IMPLEMENTS DataSource {
                 IF kind == ColumnBacking.FLOAT THEN {
                     isFloat = TRUE
                 }
-                NumberColumn ncol := buildNumberColumn(colName, allCells, first, ncols, dataRows, isFloat, scanned, scanInts, scanFloats, scanHow)
-                fb->addColumn(ncol)
+                NumberColumn ncol := buildNumberColumn(colName, allCells, first, ncols, dataRows, isFloat, scanInts, scanFloats, scanHow)
+                added = fb->addColumn(ncol)
+            }
+            IF added IS FAILURE THEN {
+                s = added
+                RETURN (s)
             }
             j = j + 1
         }
@@ -514,13 +706,16 @@ CLASS CsvSource IMPLEMENTS DataSource {
 
     // ── type inference ───────────────────────────────────────────────────
 
-    /// Classify a column's cells into its `ColumnBacking`. Empty cells are
-    /// skipped (a null never disqualifies numeric). A leading-zero all-digit cell
-    /// (`007`, a zip) forces TEXT so the zeros survive. A column that is all-empty,
-    /// or has any non-numeric present cell, is TEXT; any fractional cell promotes
-    /// the whole column to FLOAT. A column whose every present cell is the word
-    /// `true` or `false` (any case) is BOOL; mixing those words with anything
-    /// else is TEXT, and `0`/`1` cells are INTEGER, never BOOL.
+    /// Classifies a column's cells into its `ColumnBacking`.
+    ///
+    /// Empty cells are skipped (a null never disqualifies numeric). A leading-zero
+    /// all-digit cell (`007`, a zip) forces TEXT so the zeros survive. A column that is
+    /// all-empty, or has any non-numeric present cell, is TEXT; any fractional cell
+    /// promotes the whole column to FLOAT. A column whose every present cell is the
+    /// word `true` or `false` (any case) is BOOL; mixing those words with anything
+    /// else is TEXT, and `0`/`1` cells are INTEGER, never BOOL. A column whose present
+    /// cells are all ISO-8601 dates or timestamps of one shape is TEMPORAL; temporal
+    /// cells mixed with any other kind, or of two shapes, are TEXT.
     ///
     /// Column cell `i` is `cells[first + (i * stride)]`, for `n` cells.
     ///
@@ -530,6 +725,10 @@ CLASS CsvSource IMPLEMENTS DataSource {
     /// float64), `ints[i]` holds an int64 result and `floats[i]` a float64 one.
     /// They are complete ONLY when the answer is INTEGER or FLOAT — any other
     /// answer may have returned early, and the caller must not use them.
+    ///
+    /// Expects: ints, floats and how start empty.
+    /// Cost:    O(n × cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when a strided index is past cells.
     PRIVATE METHOD classifyColumn(REFERENCE String[] cells, int64 first, int64 stride, int64 n, MUTABLE REFERENCE int64[] ints, MUTABLE REFERENCE float64[] floats, MUTABLE REFERENCE uint8[] how) RETURNS ColumnBacking {
         uint8 howNone = 0
         uint8 howInt = 1
@@ -541,10 +740,8 @@ CLASS CsvSource IMPLEMENTS DataSource {
         int64 i = 0
         WHILE i < n DO {
             int64 at = first + (i * stride)
-            int64 iv = 0
             uint8 code = howNone
             IF NOT isNullCell(cells, at) THEN {
-                REFERENCE String cell =@ cells[at]
                 IF hasLeadingZero(cells, at) THEN {
                     RETURN (ColumnBacking.TEXT)
                 }
@@ -554,25 +751,20 @@ CLASS CsvSource IMPLEMENTS DataSource {
                 ELSE IF temporalShapeAt(cells, at) > 0 THEN {
                     sawTemporal = TRUE
                 }
-                ELSE IF cell INTO int64 THEN {
-                    iv = $RETURNED
-                    code = howInt
-                    sawNumeric = TRUE
-                }
-                ELSE IF cell INTO float64 THEN {
-                    // A write past the high-water mark zero-fills the gap, so
-                    // `floats` costs nothing until a column has a float in it.
-                    float64 fv = $RETURNED
-                    floats[i] = fv
-                    code = howFloat
-                    sawNumeric = TRUE
-                    sawFloat = TRUE
-                }
                 ELSE {
-                    RETURN (ColumnBacking.TEXT)
+                    code = parseNumberCell(cells, at, i, ints, floats)
+                    IF code == howNone THEN {
+                        RETURN (ColumnBacking.TEXT)
+                    }
+                    sawNumeric = TRUE
+                    IF code == howFloat THEN {
+                        sawFloat = TRUE
+                    }
                 }
             }
-            ints[ints.length] = iv
+            IF ints.length == i THEN {
+                ints[ints.length] = 0
+            }
             how[how.length] = code
             i = i + 1
         }
@@ -600,8 +792,83 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (ColumnBacking.INTEGER)
     }
 
-    /// Whether `cell` is an all-digit string of length ≥ 2 with a leading zero —
-    /// an identifier (zip, code) whose zeros are significant, so it stays TEXT.
+    /// Parses cell `idx`, cell `i` of its column, as a number.
+    ///
+    /// An int64 when it is one, else a float64 (a fraction, an exponent, or an integer
+    /// past int64's range). The answer is 1 (int64, now in `ints[i]`), 2 (float64, now
+    /// in `floats[i]`) or 0 (not a number, nothing written). A write past the
+    /// high-water mark zero-fills the gap, so `floats` costs nothing until a column has
+    /// a float in it.
+    ///
+    /// Expects: ints.length <= i + 1, so a write at `i` appends or replaces.
+    /// Cost:    O(cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx is out of range.
+    PRIVATE METHOD parseNumberCell(REFERENCE String[] cells, int64 idx, int64 i, MUTABLE REFERENCE int64[] ints, MUTABLE REFERENCE float64[] floats) RETURNS uint8 {
+        REFERENCE String cell =@ cells[idx]
+        IF cell INTO int64 THEN {
+            int64 iv = $RETURNED
+            ints[i] = iv
+            RETURN (1)
+        }
+        IF cell INTO float64 THEN {
+            float64 fv = $RETURNED
+            floats[i] = fv
+            RETURN (2)
+        }
+        RETURN (0)
+    }
+
+    /// The backing of a column declared NUMBER.
+    ///
+    /// INTEGER while every present cell parses as an int64, FLOAT once any is
+    /// fractional, has an exponent or lies past int64's range. Null cells (empty, or a
+    /// null sentinel) are skipped; every other cell must be a number — the declaration
+    /// is a contract, so no inference heuristic (leading zeros, boolean words, dates)
+    /// turns it into text. Fills `ints` / `floats` / `how` exactly as `classifyColumn`
+    /// does for a numeric answer, so the build parses nothing twice.
+    ///
+    /// Expects: ints, floats and how start empty.
+    /// Cost:    O(n × cell length).
+    /// Fails:   STATUS FAILURE naming the column, the 1-based data row and the
+    ///          text of the first present cell that is not a number.
+    PRIVATE METHOD scanDeclaredNumber(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n, MUTABLE REFERENCE int64[] ints, MUTABLE REFERENCE float64[] floats, MUTABLE REFERENCE uint8[] how) RETURNS (ColumnBacking kind | STATUS s) {
+        uint8 howNone = 0
+        uint8 howFloat = 2
+        boolean sawFloat = FALSE
+        int64 i = 0
+        WHILE i < n DO {
+            int64 at = first + (i * stride)
+            uint8 code = howNone
+            IF NOT isNullCell(cells, at) THEN {
+                code = parseNumberCell(cells, at, i, ints, floats)
+                IF code == howNone THEN {
+                    String bad := cells[at]->clone()
+                    s = FAILURE(("CsvSource: column \"$1\" row $2 cell \"$3\" is not a number")->format(colName, i + 1, bad))
+                    RETURN (s)
+                }
+                IF code == howFloat THEN {
+                    sawFloat = TRUE
+                }
+            }
+            IF ints.length == i THEN {
+                ints[ints.length] = 0
+            }
+            how[how.length] = code
+            i = i + 1
+        }
+        kind = ColumnBacking.INTEGER
+        IF sawFloat THEN {
+            kind = ColumnBacking.FLOAT
+        }
+        RETURN (kind)
+    }
+
+    /// Whether cell `idx` is an all-digit string of length ≥ 2 with a leading zero.
+    ///
+    /// Such an identifier (zip, code) has significant zeros, so it stays TEXT.
+    ///
+    /// Cost:    O(cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx is out of range.
     PRIVATE METHOD hasLeadingZero(REFERENCE String[] cells, int64 idx) RETURNS boolean {
         REFERENCE String cell =@ cells[idx]
         int64 len = cell->length()
@@ -622,8 +889,13 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (TRUE)
     }
 
-    /// Whether cell `idx` is the word `true` (→ 1) or `false` (→ 0) in any
-    /// letter case, else -1. ASCII-only: `TRUE`, `True`, `true` all read as 1.
+    /// Reads cell `idx` as the word `true` (→ 1) or `false` (→ 0) in any letter case.
+    ///
+    /// ASCII-only: `TRUE`, `True`, `true` all read as 1.
+    ///
+    /// Returns: 1 for true, 0 for false, -1 for anything else.
+    /// Cost:    O(1).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx is out of range.
     PRIVATE METHOD boolWordAt(REFERENCE String[] cells, int64 idx) RETURNS int64 {
         REFERENCE String cell =@ cells[idx]
         int64 len = cell->length()
@@ -650,6 +922,8 @@ CLASS CsvSource IMPLEMENTS DataSource {
     }
 
     /// Code point `k` of cell `idx`, ASCII-lowercased (`A`–`Z` → `a`–`z`).
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when idx or k is out of range.
     PRIVATE METHOD lowerAsciiAt(REFERENCE String[] cells, int64 idx, int64 k) RETURNS char32 {
         REFERENCE String cell =@ cells[idx]
         char32 c = cell[k]
@@ -659,10 +933,14 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (c)
     }
 
-    /// Build a BoolColumn from the raw cells: each present cell must be the word
-    /// `true`/`false` (any case) — anything else is a located FAILURE naming the
-    /// column, the 1-based data row and the offending text. Empties are null in
-    /// the bit-packed mask; the original text is kept as `sourceText` (§7.5).
+    /// Builds a BoolColumn from the raw cells.
+    ///
+    /// Each present cell must be the word `true`/`false` (any case). Null cells are
+    /// clear in the bit-packed mask; the original text is kept as `sourceText`.
+    ///
+    /// Cost:    O(n), plus the text store.
+    /// Fails:   STATUS FAILURE naming the column, the 1-based data row and the
+    ///          text when a present cell is not a boolean word.
     PRIVATE METHOD buildBoolColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS (BoolColumn col | STATUS s) {
         int64 nb = (n + 7) RSHIFT 3
         uint8[] mask := CREATE(nb)
@@ -699,8 +977,13 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (col)
     }
 
-    /// The ISO-8601 shape of cell `idx`: 0 none, 1 date, 2/3/4 a timestamp with
-    /// no zone / `Z` / an offset (the `Iso8601.zoneClassOf` codes).
+    /// The ISO-8601 shape of cell `idx`.
+    ///
+    /// 0 none, 1 date, 2/3/4 a timestamp with no zone / `Z` / an offset (the
+    /// `Iso8601.zoneClassOf` codes).
+    ///
+    /// Cost:    O(cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx is out of range.
     PRIVATE METHOD temporalShapeAt(REFERENCE String[] cells, int64 idx) RETURNS int64 {
         REFERENCE String cell =@ cells[idx]
         IF Iso8601.isDateShape(cell) THEN {
@@ -709,8 +992,13 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (Iso8601.zoneClassOf(cell))
     }
 
-    /// The one shape every present cell of the column shares (1..4), or 0 when
-    /// the present cells disagree (dates with timestamps, or two zone classes).
+    /// The one shape every present cell of the column shares (1..4), or 0.
+    ///
+    /// 0 when the present cells disagree (dates with timestamps, or two zone classes),
+    /// when one is not temporal, or when no cell is present.
+    ///
+    /// Cost:    O(n × cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when a strided index is past cells.
     PRIVATE METHOD inferredTemporalShape(REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS int64 {
         int64 shape = 0
         int64 i = 0
@@ -733,14 +1021,20 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (shape)
     }
 
-    /// Build a TemporalColumn. With a pattern, every present cell goes through
-    /// `DateTimeFactory->parseDateTime(cell, pattern)` and the declared type fixes
-    /// the kind (DATE → days, TIME → millis of day, TIMESTAMP → NTZ). Without one,
-    /// the cells must be ISO-8601: for a declared type the shape must agree with
-    /// it; for inference (`AUTO_SELECT`) the column's shared shape picks the kind.
-    /// A present cell that does not parse is a located FAILURE naming the column,
-    /// the 1-based data row and the text. The original text is kept as
-    /// `sourceText` (§7.5).
+    /// Builds a TemporalColumn from the raw cells.
+    ///
+    /// With a pattern, every present cell goes through
+    /// `DateTimeFactory->parseDateTime(cell, pattern)` and the declared type fixes the
+    /// kind (DATE → days, TIME → millis of day, TIMESTAMP → NTZ). Without one, the
+    /// cells must be ISO-8601: for a declared type the shape must agree with it; for
+    /// inference (`AUTO_SELECT`) the column's shared shape picks the kind. A `_TZ`
+    /// column stores UTC millis plus each cell's offset minutes. The original text is
+    /// kept as `sourceText`.
+    ///
+    /// Cost:    O(n × cell length), plus the text store.
+    /// Fails:   STATUS FAILURE when a TIME column has no pattern, or when a
+    ///          present cell does not parse (naming the column, the 1-based data
+    ///          row and the text).
     PRIVATE METHOD buildTemporalColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n, ColumnType declared, REFERENCE String pattern) RETURNS (TemporalColumn col | STATUS s) {
         int64 nb = (n + 7) RSHIFT 3
         uint8[] mask := CREATE(nb)
@@ -823,9 +1117,15 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (col)
     }
 
-    /// One present cell in the kind's unit — for `_TZ` the WALL clock (the caller
-    /// subtracts the offset). FAILURE when the text does not parse, or when an
-    /// ISO cell's shape disagrees with the column's (`shape`, 0 = pattern mode).
+    /// One present cell in the kind's unit; for `_TZ` the WALL clock.
+    ///
+    /// The caller subtracts the offset. With a pattern, a TIME cell is parsed on the
+    /// epoch day, since the parser rejects a time with no date.
+    ///
+    /// Cost:    O(cell length + pattern length).
+    /// Fails:   STATUS FAILURE when the text does not parse, or when an ISO
+    ///          cell's shape disagrees with the column's (`shape`, 0 = pattern
+    ///          mode).
     PRIVATE METHOD temporalCellValue(REFERENCE String[] cells, int64 idx, TemporalKind kind, REFERENCE String pattern, int64 shape) RETURNS (int64 v | STATUS s) {
         REFERENCE String cell =@ cells[idx]
         IF pattern->length() > 0 THEN {
@@ -888,6 +1188,10 @@ CLASS CsvSource IMPLEMENTS DataSource {
         }
     }
 
+    /// The kind's name as an error message spells it ("date", "timestamp with Z", ...).
+    ///
+    /// Fails:   never; the closing UNREACHABLE! cannot fire while TemporalKind
+    ///          has these five members.
     PRIVATE METHOD temporalKindName(TemporalKind kind) RETURNS String {
         MATCH kind {
             WHEN TemporalKind::DATE: {
@@ -910,13 +1214,17 @@ CLASS CsvSource IMPLEMENTS DataSource {
         UNREACHABLE! => "CsvSource.temporalKindName: TemporalKind is closed"
     }
 
-    /// Build a DecimalColumn from the raw cells: each present cell must parse
-    /// exactly via `String INTO decimal128` — anything else (non-numeric text, or
-    /// more than 34 significant digits) is a located FAILURE naming the column,
-    /// the 1-based data row and the text; a lossy cell is never silently rounded.
-    /// The column's scale is the widest fractional part among its cells (counted
-    /// from the text after the point; exponent-form cells count as 0). Empties are
-    /// null; the original text is kept as `sourceText` (§7.5).
+    /// Builds a DecimalColumn from the raw cells.
+    ///
+    /// Each present cell must parse exactly via `String INTO decimal128`; a lossy cell
+    /// is never silently rounded. The column's scale is the widest fractional part
+    /// among its cells (counted from the text after the point; exponent-form cells
+    /// count as 0). Null cells stay null; the original text is kept as `sourceText`.
+    ///
+    /// Cost:    O(n × cell length), plus the text store.
+    /// Fails:   STATUS FAILURE naming the column, the 1-based data row and the
+    ///          text when a present cell has more than 34 significant digits or
+    ///          is not an exact decimal.
     PRIVATE METHOD buildDecimalColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS (DecimalColumn col | STATUS s) {
 
         int64 nb = (n + 7) RSHIFT 3
@@ -964,12 +1272,16 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (col)
     }
 
-    /// How many significant digits cell `idx` carries: every digit before an
-    /// exponent marker, ignoring sign, point and leading zeros. The kernel's
-    /// `String INTO decimal128` accepts any coefficient that fits `int128` (39
-    /// digits, gh #292), so Data enforces the 34-digit `decimal128` precision
-    /// here — the declared-schema contract is exact-or-FAILURE, never a rounded
-    /// cell. Drop this guard when #292 lands.
+    /// How many significant digits cell `idx` carries.
+    ///
+    /// Every digit before an exponent marker, ignoring sign, point and leading zeros.
+    /// The kernel's `String INTO decimal128` accepts any coefficient that fits `int128`
+    /// (39 digits), so Data enforces the 34-digit `decimal128` precision here — the
+    /// declared-schema contract is exact-or-FAILURE, never a rounded cell. The guard
+    /// can go once the kernel conversion enforces 34 digits itself.
+    ///
+    /// Cost:    O(cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx is out of range.
     PRIVATE METHOD significantDigitsAt(REFERENCE String[] cells, int64 idx) RETURNS int64 {
         REFERENCE String cell =@ cells[idx]
         int64 len = cell->length()
@@ -994,8 +1306,13 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (count)
     }
 
-    /// How many digits follow the decimal point in cell `idx` (0 when there is no
-    /// point, or when the cell is in exponent form).
+    /// How many characters follow the decimal point in cell `idx`.
+    ///
+    /// 0 when there is no point, or when the cell is in exponent form. It counts every
+    /// character after the last point, digit or not.
+    ///
+    /// Cost:    O(cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx is out of range.
     PRIVATE METHOD fractionDigitsAt(REFERENCE String[] cells, int64 idx) RETURNS int32 {
         REFERENCE String cell =@ cells[idx]
         int64 len = cell->length()
@@ -1022,17 +1339,23 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (0)
     }
 
-    /// Build a NumberColumn from the raw cells: parse each present cell into the
-    /// backing (int64 or float64), mark empties null in the bit-packed mask, and
-    /// keep the original text as `sourceText` for byte-exact round-trip (§7.5).
+    /// Builds a NumberColumn from a scan's results.
     ///
-    /// Column cell `i` is `cells[first + (i * stride)]`, for `n` cells. When
-    /// `scanned`, `classifyColumn` has already parsed the column and `ints` /
-    /// `floats` / `how` carry its results, so no cell is parsed twice. The one
-    /// exception is an integer-looking cell in a FLOAT column (`1` beside
-    /// `2.5`): the scan holds it as an int64, and it is parsed once more as a
-    /// float64 so the value is exactly what `INTO float64` gives.
-    PRIVATE METHOD buildNumberColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n, boolean isFloat, boolean scanned, REFERENCE int64[] ints, REFERENCE float64[] floats, REFERENCE uint8[] how) RETURNS NumberColumn {
+    /// Each cell's value goes into the backing (int64 or float64), a null cell is clear
+    /// in the bit-packed mask, and the original text is kept as `sourceText` for
+    /// byte-exact round-trip.
+    ///
+    /// Column cell `i` is `cells[first + (i * stride)]`, for `n` cells.
+    /// `classifyColumn` or `scanDeclaredNumber` has already parsed the column,
+    /// and `ints` / `floats` / `how` carry its results, so no cell is parsed
+    /// twice. The one exception is an integer-looking cell in a FLOAT column
+    /// (`1` beside `2.5`): the scan holds it as an int64, and it is parsed once
+    /// more as a float64 so the value is exactly what `INTO float64` gives.
+    ///
+    /// Expects: the scan answered INTEGER or FLOAT, and `isFloat` says which.
+    /// Cost:    O(n), plus O(cell length) for each cell parsed here.
+    /// Fails:   PANIC IndexOutOfBoundsError when a strided index is past cells.
+    PRIVATE METHOD buildNumberColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n, boolean isFloat, REFERENCE int64[] ints, REFERENCE float64[] floats, REFERENCE uint8[] how) RETURNS NumberColumn {
         int64 nb = (n + 7) RSHIFT 3
         uint8[] mask := CREATE(nb)
         HOTLOOP FOR b = 0 UNTIL nb  {
@@ -1050,14 +1373,11 @@ CLASS CsvSource IMPLEMENTS DataSource {
                 REFERENCE String cell =@ cells[at]
                 float64 v = 0.0
                 boolean present = FALSE
-                IF scanned AND (how[i] == howFloat) THEN {
+                IF how[i] == howFloat THEN {
                     v = floats[i]
                     present = TRUE
                 }
-                ELSE IF scanned AND (how[i] != howInt) THEN {
-                    present = FALSE
-                }
-                ELSE IF NOT isNullCell(cells, at) THEN {
+                ELSE IF how[i] == howInt THEN {
                     IF cell INTO float64 THEN {
                         v = $RETURNED
                         present = TRUE
@@ -1079,21 +1399,11 @@ CLASS CsvSource IMPLEMENTS DataSource {
             int64[] vals := CREATE(n)
             int64 i = 0
             WHILE i < n DO {
-                int64 at = first + (i * stride)
-                REFERENCE String cell =@ cells[at]
                 int64 v = 0
                 boolean present = FALSE
-                IF scanned THEN {
-                    IF how[i] == howInt THEN {
-                        v = ints[i]
-                        present = TRUE
-                    }
-                }
-                ELSE IF NOT isNullCell(cells, at) THEN {
-                    IF cell INTO int64 THEN {
-                        v = $RETURNED
-                        present = TRUE
-                    }
+                IF how[i] == howInt THEN {
+                    v = ints[i]
+                    present = TRUE
                 }
                 vals[vals.length] = v
                 IF present THEN {
@@ -1110,9 +1420,14 @@ CLASS CsvSource IMPLEMENTS DataSource {
     }
 
 
-    /// Whether cell `idx` is NULL — an empty field, or one matching a configured
-    /// null sentinel (`NA`/`N/A`/`NULL`). A whitespace-only field is NOT null; it
-    /// is a present *blank* (the two-state null-vs-blank distinction, §7.5).
+    /// Whether cell `idx` is NULL: an empty field, or one matching a null sentinel.
+    ///
+    /// The sentinels are configured (`NA`/`N/A`/`NULL` by default). A whitespace-only
+    /// field is NOT null; it is a present *blank* (the two-state null-vs-blank
+    /// distinction).
+    ///
+    /// Cost:    O(sentinels × cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx is out of range.
     PRIVATE METHOD isNullCell(REFERENCE String[] cells, int64 idx) RETURNS boolean {
         REFERENCE String cell =@ cells[idx]
         IF cell->length() == 0 THEN {
@@ -1129,8 +1444,12 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (FALSE)
     }
 
-    /// Content-compare cell `idx` against null sentinel `sentIdx`, code point by
-    /// code point (avoids passing a `String` across a call boundary).
+    /// Whether cell `idx` equals null sentinel `sentIdx`, code point by code point.
+    ///
+    /// Compared in place to avoid passing a `String` across a call boundary.
+    ///
+    /// Cost:    O(cell length).
+    /// Fails:   PANIC IndexOutOfBoundsError when idx or sentIdx is out of range.
     PRIVATE METHOD cellEqualsSentinel(REFERENCE String[] cells, int64 idx, int64 sentIdx) RETURNS boolean {
         REFERENCE String cell =@ cells[idx]
         REFERENCE String sent =@ .opts.nullSentinels[sentIdx]
@@ -1148,24 +1467,32 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (TRUE)
     }
 
-    /// Build a named TextColumn with the null model applied: a null cell (empty /
-    /// sentinel) becomes a zero-length slice with its validity bit CLEARED; every
-    /// other cell keeps its UTF-8 bytes with the bit set.
+    /// Builds a named TextColumn with the null model applied.
+    ///
+    /// A null cell (empty / sentinel) becomes a zero-length slice with its validity
+    /// bit CLEARED; every other cell keeps its UTF-8 bytes with the bit set.
+    ///
+    /// Cost:    O(total cell bytes).
+    /// Fails:   PANIC IndexOutOfBoundsError when a strided index is past cells.
     PRIVATE METHOD buildTextColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS TextColumn {
         mda::TextColumn store := buildTextStore(cells, first, stride, n, TRUE)
         TextColumn col := CREATE TextColumn(colName, store)
         RETURN (col)
     }
 
-    /// The Arrow buffers (offsets + bytes + bit-packed mask) for one column's
-    /// text, adopted through mda. Column cell `i` is `cells[first + (i * stride)]`,
-    /// for `n` cells.
+    /// The Arrow buffers (offsets + bytes + bit-packed mask) for one column's text.
+    ///
+    /// Adopted through mda. Column cell `i` is `cells[first + (i * stride)]`, for `n`
+    /// cells.
     ///
     /// `applyNulls` picks between the two things a CSV column's text is used
     /// for. TRUE is a TEXT column's own storage: a null cell is a zero-length
     /// slice with its bit cleared. FALSE is the `sourceText` a typed column
     /// keeps for byte-exact write-back: every cell is present and keeps its
     /// bytes, a sentinel like `NA` included.
+    ///
+    /// Cost:    O(total cell bytes).
+    /// Fails:   PANIC IndexOutOfBoundsError when a strided index is past cells.
     PRIVATE METHOD buildTextStore(REFERENCE String[] cells, int64 first, int64 stride, int64 n, boolean applyNulls) RETURNS mda::TextColumn {
         int64 nb = (n + 7) RSHIFT 3
         // CREATE(N) names the capacity up front, so the three buffers below fill
@@ -1214,13 +1541,84 @@ CLASS CsvSource IMPLEMENTS DataSource {
         RETURN (store)
     }
 
-    /// The header name for column `j` — cell `j` of the first row when
-    /// `hasHeader`, else a synthesized `col<j>`.
+    /// The header name for column `j`.
+    ///
+    /// Cell `j` of the first row when `hasHeader`, else a synthesized `col<j>`. With
+    /// `trimHeaderNames` the cell's surrounding whitespace is removed.
+    ///
+    /// Cost:    O(name length).
+    /// Fails:   PANIC IndexOutOfBoundsError when j is past allCells.
     PRIVATE METHOD headerName(REFERENCE String[] allCells, int64 ncols, int64 j) RETURNS String {
         IF .opts.hasHeader THEN {
             REFERENCE String h =@ allCells[j]
+            IF .opts.trimHeaderNames THEN {
+                RETURN (h->trim())
+            }
             RETURN (DUPLICATE h)
         }
         RETURN (("col$1")->format(j))
+    }
+
+    /// Every column's name, in order, with no name repeated.
+    ///
+    /// A repeated header keeps its first column's name; with `autoSuffixDuplicateNames`
+    /// each later one becomes `name_2`, `name_3`, …, the first suffix that no header
+    /// and no earlier suffixed name already holds (headers `a,a,a_2` give `a`, `a_3`,
+    /// `a_2`).
+    ///
+    /// Cost:    O(ncols × name length) average, plus the suffix probes.
+    /// Fails:   STATUS FAILURE when a header repeats and
+    ///          `autoSuffixDuplicateNames` is off; the message names the header
+    ///          and both of its 1-based column positions. PANIC DataError when the
+    ///          name table refuses a name.
+    PRIVATE METHOD resolveHeaderNames(REFERENCE String[] allCells, int64 ncols) RETURNS (String[] names | STATUS s) {
+        String[] raw := CREATE(ncols)
+        int64[] firstAt := CREATE(ncols)
+        NameSet taken := CREATE NameSet()
+        FOR j = 0 UNTIL ncols {
+            raw[raw.length] := headerName(allCells, ncols, j)
+            IF taken->add(raw[j]) THEN {
+                firstAt[firstAt.length] = j
+            }
+            ELSE {
+                IF NOT .opts.autoSuffixDuplicateNames THEN {
+                    int64 earlier = firstColumnNamed(raw, j)
+                    s = FAILURE(("CsvSource: duplicate header \"$1\" in columns $2 and $3")->format(raw[j]->clone(), earlier + 1, j + 1))
+                    RETURN (s)
+                }
+                firstAt[firstAt.length] = -1
+            }
+        }
+        // Every header is in `taken` now, so a suffix never lands on a name a
+        // later header holds; each suffix is added as it is handed out.
+        names := CREATE(ncols)
+        FOR j = 0 UNTIL ncols {
+            IF firstAt[j] >= 0 THEN {
+                names[names.length] := raw[j]->clone()
+            }
+            ELSE {
+                int64 k = 2
+                String candidate := ("$1_$2")->format(raw[j]->clone(), k)
+                WHILE NOT taken->add(candidate) DO {
+                    k = k + 1
+                    candidate := ("$1_$2")->format(raw[j]->clone(), k)
+                }
+                names[names.length] := candidate
+            }
+        }
+        RETURN (names)
+    }
+
+    /// The index of the first of `raw[0 ..< before]` equal to `raw[before]`, or -1.
+    ///
+    /// Cost:    O(before × name length).
+    /// Fails:   never.
+    PRIVATE METHOD firstColumnNamed(REFERENCE String[] raw, int64 before) RETURNS int64 {
+        FOR i = 0 UNTIL before {
+            IF stringsMatch(raw, i, raw, before) THEN {
+                RETURN (i)
+            }
+        }
+        RETURN (-1)
     }
 }

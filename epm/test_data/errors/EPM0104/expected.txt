@@ -1,0 +1,10 @@
+exit: 2
+error [EPM0104] cli:folder-exists: a folder by that name already exists
+  at the command line: epm new hello
+  'hello'
+
+  Example:    epm new hello  (./hello already exists)
+  Corrected:
+    1. cd hello && epm init
+    2. epm new hello2
+  See: epm/README.md §Creating a module

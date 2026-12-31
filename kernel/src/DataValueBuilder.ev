@@ -13,11 +13,12 @@ MODULE ENVZN
 /// Read it with result(), which copies, or takeResult(), which moves the document out.
 ///
 /// There is no frame object per container. Children pile up on one scratch stack, and the
-/// container's end pops them into the document's pools last first, so each lands in its
-/// final slot. The String events encode to UTF-8 first; the byte events copy straight in.
+/// container's end copies its run into the document's pools in order, then drops the run
+/// by moving the stack's top back to where the container opened. The String events encode to UTF-8 first; the byte events copy straight in.
 FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
     INTERNAL DataValue doc
     INTERNAL int64[] scratch
+    INTERNAL int64 top               // scratch slots in use; the cells above it are dead
     INTERNAL int64[] frames          // scratch base of each open container
     INTERNAL boolean[] frameIsObject // per open container: TRUE for an object, FALSE for an array
     INTERNAL boolean hasRoot
@@ -27,6 +28,7 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
     INIT() {
         .doc := CREATE DataValue()
         .scratch := CREATE(1024)
+        .top = 0
         .frames := CREATE(64)
         .frameIsObject := CREATE(64)
         .hasRoot = FALSE
@@ -37,6 +39,7 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
     INIT(int64 sizeHint) {
         .doc := CREATE DataValue(sizeHint)
         .scratch := CREATE(1024)
+        .top = 0
         .frames := CREATE(64)
         .frameIsObject := CREATE(64)
         .hasRoot = FALSE
@@ -49,12 +52,13 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
             .doc->setRoot(v)
             .hasRoot = TRUE
         }
-        ELSE { .scratch[.scratch.length] = v }
+        ELSE { pushScratch(v) }
     }
 
-    /// Removes and returns the top of the scratch stack.
-    PRIVATE MODIFY METHOD popScratch() RETURNS int64 {
-        RETURN (.scratch->remove(.scratch.length - 1))
+    /// Pushes v on the scratch stack, reusing a dead cell when there is one.
+    PRIVATE MODIFY METHOD pushScratch(int64 v) {
+        .scratch[.top] = v
+        .top++
     }
 
     /// Adds an integer node holding v.
@@ -151,7 +155,7 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
     MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
         IF .frames.length == 0 THEN { RETURN (FAILURE("DataValueBuilder: putKey with no frame")) }
         int64 id = .doc->internKey(src, off, len)
-        .scratch[.scratch.length] = id
+        pushScratch(id)
         RETURN (SUCCESS)
     }
 
@@ -166,7 +170,7 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
     ///
     /// Fails:   never.
     MODIFY METHOD beginArray() RETURNS STATUS {
-        .frames[.frames.length] = .scratch.length
+        .frames[.frames.length] = .top
         .frameIsObject[.frameIsObject.length] = FALSE
         RETURN (SUCCESS)
     }
@@ -175,7 +179,7 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
     ///
     /// Fails:   never.
     MODIFY METHOD beginObject() RETURNS STATUS {
-        .frames[.frames.length] = .scratch.length
+        .frames[.frames.length] = .top
         .frameIsObject[.frameIsObject.length] = TRUE
         RETURN (SUCCESS)
     }
@@ -192,12 +196,10 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         }
         $? = .frameIsObject->remove(.frameIsObject.length - 1)
         int64 base = .frames->remove(.frames.length - 1)
-        int64 n = .scratch.length - base
+        int64 n = .top - base
         int64 first = .doc->itemsEnd()
-        FOR (int64 k = n - 1; k >= 0; k--) {
-            int64 v = popScratch()
-            .doc->setItem(first + k, v)
-        }
+        FOR k = 0 UNTIL n { .doc->setItem(first + k, .scratch[base + k]) }
+        .top = base
         emit(.doc->addNode(DataNodeKind.JARR, first, n, 0.0))
         RETURN (SUCCESS)
     }
@@ -214,18 +216,18 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         }
         // Keys and values alternate on the scratch stack, so an odd count is a key with no value.
         int64 open = .frames[.frames.length - 1]
-        IF ((.scratch.length - open) % 2) != 0 THEN {
+        IF ((.top - open) % 2) != 0 THEN {
             RETURN (FAILURE("DataValueBuilder: endObject after a key with no value"))
         }
         $? = .frameIsObject->remove(.frameIsObject.length - 1)
         int64 base = .frames->remove(.frames.length - 1)
-        int64 n = (.scratch.length - base) / 2
+        int64 n = (.top - base) / 2
         int64 first = .doc->membersEnd()
-        FOR (int64 k = n - 1; k >= 0; k--) {
-            int64 val = popScratch()
-            int64 id = popScratch()
-            .doc->setMember(first + k, id, val)
+        FOR k = 0 UNTIL n {
+            int64 at = base + (2 * k)
+            .doc->setMember(first + k, .scratch[at], .scratch[at + 1])
         }
+        .top = base
         emit(.doc->addNode(DataNodeKind.JOBJ, first, n, 0.0))
         RETURN (SUCCESS)
     }

@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0721] package:gzip-failed: compressing the package failed
+  in ok.tar.gz
+  gzip exited 127: execvp failed: No such file or directory
+
+  Example:    epm package  (gzip is missing from PATH)
+  Corrected:  brew install gzip && epm package
+  See: docs/specifications-drafted/epm-package-publish-design.md §6.5 The deterministic archive (R11)

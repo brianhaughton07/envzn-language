@@ -1,0 +1,8 @@
+exit: 1
+error [EPM0409] build:not-built-yet: the module has not been built yet
+  in fresh/build
+  no module_plan.json yet
+
+  Example:    epm plan in a module never built
+  Corrected:  epm build && epm plan
+  See: epm/docs/DESIGN.md §§9 — Build integration & profiles

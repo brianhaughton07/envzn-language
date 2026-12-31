@@ -1,0 +1,292 @@
+// diagnostics / surface / src/Main.ev — Level 3, the SURFACE tier.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Answers: does every documented rule hold, one case each, ON THIS MACHINE?
+// Level 2 samples what a program leans on daily; this level covers the rest of
+// what the constitution states (diagnostics-levels-2-3-design.md §5). Its build
+// plan is diagnostics-level3-build-plan.md.
+//
+// The three authoring rules of level 1 hold here too, and run_diagnostics.sh
+// lints them before it builds: no reading emitted C++, assert only observable
+// behaviour, never assert on diagnostic text.
+//
+// THE DRIVER. A case is a method named surf_<clause>_<name> on the clause class
+// of its file (I_C_lexical.ev holds SurfIC). Envzn cannot list a class's
+// methods, so every case is called here by name, exactly once, and
+// run_diagnostics.sh fails the run when one is not — or when its clause is not
+// a heading of the constitution.
+//
+// THE FILTER. `surface <clause>` (run_diagnostics.sh --level 3 --clause I.N)
+// runs only the clause classes inside that clause, or containing it. A filter
+// finer than a clause class runs the whole class.
+//
+// DEPENDENCIES: evTest, and linkpeer (surface/linkpeer/), the other module the
+// I.N cases link against. Nothing else (design §5, decision 5).
+
+MODULE surface
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF DiagnosticsOptions {
+    // TRUE when `outer` is `inner` or a clause that contains it, at a dot:
+    // I.D contains I.D.iv; I.D.i does not.
+    METHOD contains(REFERENCE String outer, REFERENCE String inner) RETURNS boolean {
+        IF inner->equals(outer) THEN { RETURN (TRUE) }
+        String withDot := ("$1.")->format(outer)
+        RETURN (inner->startsWith(withDot))
+    }
+
+    // Does this run include the clause class for `clause`?
+    METHOD runs(REFERENCE DiagnosticsOptions options, REFERENCE String clause) RETURNS boolean {
+        IF options.clause->isEmpty() THEN { RETURN (TRUE) }
+        IF contains(options.clause, clause) THEN { RETURN (TRUE) }
+        RETURN (contains(clause, options.clause))
+    }
+
+    METHOD start(REFERENCE DiagnosticsOptions options) RETURNS STATUS {
+        printline("diagnostics: level 3 (surface)")
+        evTest::TestRunner r := CREATE()
+
+        IF runs(options, "I.C") THEN {
+            SurfIC lexical := CREATE SurfIC()
+            lexical->surf_I_C_numericBases(r)
+            lexical->surf_I_C_b_comments(r)
+            lexical->surf_I_C_e_floatExponent(r)
+            lexical->surf_I_C_f_complexSum(r)
+            lexical->surf_I_C_f_imaginaryLiterals(r)
+            lexical->surf_I_C_g_charEscapes(r)
+            lexical->surf_I_C_g_multilineString(r)
+            lexical->surf_I_C_g_stringEscapes(r)
+            lexical->surf_I_C_g_stringLiteral(r)
+            lexical->surf_I_C_sciNotationSmoke(r)
+        }
+
+        IF runs(options, "I.D.i") THEN {
+            SurfID types := CREATE SurfID()
+            types->surf_I_D_i_c_charLiteralForms(r)
+            types->surf_I_D_i_c_charVsByte(r)
+            types->surf_I_D_i_d_charWidening(r)
+            types->surf_I_D_i_g_complexSqrt(r)
+            types->surf_I_D_i_g_numberNarrowing(r)
+        }
+
+        IF runs(options, "I.D.vi") THEN {
+            SurfID types := CREATE SurfID()
+            types->surf_I_D_vi_c_dynamicString(r)
+        }
+
+        IF runs(options, "I.D.viii") THEN {
+            SurfID types := CREATE SurfID()
+            types->surf_I_D_viii_a_intoString(r)
+        }
+
+        IF runs(options, "I.E") THEN {
+            SurfIE decls := CREATE SurfIE()
+            decls->surf_I_E_e_fieldAutoInit(r)
+            decls->surf_I_E_g_positionalParams(r)
+        }
+
+        IF runs(options, "I.F") THEN {
+            SurfIF exprs := CREATE SurfIF()
+            exprs->surf_I_F_d_orderingOperators(r)
+            exprs->surf_I_F_d_primitiveOperators(r)
+        }
+
+        IF runs(options, "I.H.iii") THEN {
+            SurfIH control := CREATE SurfIH()
+            control->surf_I_H_iii_f_hotloop(r)
+            control->surf_I_H_iii_f_ii_provenFill(r)
+        }
+
+        IF runs(options, "I.I.i") THEN {
+            SurfII own := CREATE SurfII()
+            own->surf_I_I_i_a_ownVsBorrow(r)
+        }
+
+        IF runs(options, "I.I.iv") THEN {
+            SurfII own := CREATE SurfII()
+            own->surf_I_I_iv_b_mutableReference(r)
+            own->surf_I_I_iv_d_referenceLifetime(r)
+        }
+
+        IF runs(options, "I.I.v") THEN {
+            SurfIIHandles handles := CREATE SurfIIHandles()
+            handles->surf_I_I_v_a_manyImmutableRefs(r)
+            handles->surf_I_I_v_d_moveLocalIntoField(r)
+            handles->surf_I_I_v_refLifetimeSmoke(r)
+            handles->surf_I_I_v_viewEscapeHatchSmoke(r)
+        }
+
+        IF runs(options, "I.I.vi") THEN {
+            SurfIIHandles handles := CREATE SurfIIHandles()
+            handles->surf_I_I_vi_a_paramModes(r)
+            handles->surf_I_I_vi_borrowParamSmoke(r)
+            handles->surf_I_I_vi_modeFlipSmoke(r)
+            handles->surf_I_I_vi_mutableRefTypeParamSmoke(r)
+            handles->surf_I_I_vi_mutateBorrowSmoke(r)
+            handles->surf_I_I_vi_paramModeSmoke(r)
+        }
+
+        IF runs(options, "I.I.ix") THEN {
+            SurfIIHandles handles := CREATE SurfIIHandles()
+            handles->surf_I_I_ix_c_tightenBorrow(r)
+        }
+
+        IF runs(options, "I.J.i") THEN {
+            SurfIJ arrays := CREATE SurfIJ()
+            arrays->surf_I_J_i_b_valueArrays(r)
+            arrays->surf_I_J_i_e_valueArrayEquals(r)
+            arrays->surf_I_J_i_g_growthSchedule(r)
+        }
+
+        IF runs(options, "I.J.iii") THEN {
+            SurfIJ arrays := CREATE SurfIJ()
+            arrays->surf_I_J_iii_c_mapFilterReduce(r)
+        }
+
+        IF runs(options, "I.K.ii") THEN {
+            SurfIK classes := CREATE SurfIK()
+            classes->surf_I_K_ii_qualifiedSupertypes(r)
+        }
+
+        IF runs(options, "I.K.iii") THEN {
+            SurfIK classes := CREATE SurfIK()
+            classes->surf_I_K_iii_b_accessModifiers(r)
+            SurfIKIdentity identity := CREATE SurfIKIdentity()
+            identity->surf_I_K_iii_identitySmoke(r)
+        }
+
+        IF runs(options, "I.K.v") THEN {
+            SurfIK classes := CREATE SurfIK()
+            classes->surf_I_K_v_b_superFirst(r)
+        }
+
+        IF runs(options, "I.M.i") THEN {
+            SurfIM statuses := CREATE SurfIM()
+            statuses->surf_I_M_i_a_statusForms(r)
+        }
+
+        IF runs(options, "I.N") THEN {
+            SurfIN modules := CREATE SurfIN()
+            modules->surf_I_N_d_ii_namespace(r)
+            SurfINAliasFunction aliasFunction := CREATE SurfINAliasFunction()
+            aliasFunction->surf_I_N_aliasFuncSmoke(r)
+            SurfINAliasNamespace aliasNamespace := CREATE SurfINAliasNamespace()
+            aliasNamespace->surf_I_N_aliasWholeNsSmoke(r)
+            modules->surf_I_N_hiddenClassSmoke(r)
+            modules->surf_I_N_internal_smoke(r)
+            modules->surf_I_N_namespaceConstSmoke(r)
+            modules->surf_I_N_namespaceFacadeSmoke(r)
+            modules->surf_I_N_namespaceSmoke(r)
+            modules->surf_I_N_qualifiedUpcastSmoke(r)
+            SurfINAliasType aliasType := CREATE SurfINAliasType()
+            aliasType->surf_I_N_aliasSmoke(r)
+            SurfINDependencyGenerics depGenerics := CREATE SurfINDependencyGenerics()
+            depGenerics->surf_I_N_dependencyGenerics(r)
+        }
+
+        IF runs(options, "I.P") THEN {
+            SurfIP serde := CREATE SurfIP()
+            serde->surf_I_P_autoCodecs(r)
+            serde->surf_I_P_asciiControlByteChecked(r)
+            serde->surf_I_P_builderContainerKinds(r)
+        }
+
+        IF runs(options, "I.O") THEN {
+            SurfIO library := CREATE SurfIO()
+            library->surf_I_O_d_i_conversions(r)
+            library->surf_I_O_snapshotSmoke(r)
+            library->surf_I_O_stacktraceSmoke(r)
+            library->surf_I_O_truncateNegative(r)
+            library->surf_I_O_splitLinesAgree(r)
+            library->surf_I_O_replaceKeepsCodePoints(r)
+            library->surf_I_O_negativeYearFormat(r)
+            library->surf_I_O_yearRangeParse(r)
+            library->surf_I_O_textConverterMessage(r)
+            library->surf_I_O_durationIso8601(r)
+            library->surf_I_O_decodeFailures(r)
+            library->surf_I_O_renameUpdatesPath(r)
+        }
+
+        IF runs(options, "I.D.ii") THEN {
+            SurfIDLiterals literals := CREATE SurfIDLiterals()
+            literals->surf_I_D_ii_charLiteralWidthSmoke(r)
+        }
+
+        IF runs(options, "I.F.v") THEN {
+            SurfIFLambdas lambdas := CREATE SurfIFLambdas()
+            lambdas->surf_I_F_v_lambdaSmoke(r)
+            lambdas->surf_I_F_v_lambdaExactResult(r)
+        }
+
+        IF runs(options, "I.L") THEN {
+            SurfIL tasks := CREATE SurfIL()
+            tasks->surf_I_L_concurrentScopeSmoke(r)
+            tasks->surf_I_L_concurrentPanicSmoke(r)
+            tasks->surf_I_L_concurrentContractSmoke(r)
+            tasks->surf_I_L_iii_sendToClosedChannel(r)
+            tasks->surf_I_L_vi_awaitIdleAfterJobs(r)
+        }
+
+        IF runs(options, "I.H.iv") THEN {
+            SurfIHFlow flow := CREATE SurfIHFlow()
+            flow->surf_I_H_iv_finallyPathsSmoke(r)
+            flow->surf_I_H_iv_tryFinallyOnlySmoke(r)
+        }
+
+        IF runs(options, "I.H.v") THEN {
+            SurfIHFlow flow := CREATE SurfIHFlow()
+            flow->surf_I_H_v_groupMatchSmoke(r)
+        }
+
+        IF runs(options, "I.H.vi") THEN {
+            SurfIHFlow flow := CREATE SurfIHFlow()
+            flow->surf_I_H_vi_buildModeSmoke(r)
+            flow->surf_I_H_vi_whenIsTypeSmoke(r)
+        }
+
+        IF runs(options, "I.K.iv") THEN {
+            SurfIKOperators operators := CREATE SurfIKOperators()
+            operators->surf_I_K_iv_autoCloneFinalSmoke(r)
+            operators->surf_I_K_iv_autoCloneUnsetFieldSmoke(r)
+            operators->surf_I_K_iv_classOperatorSmoke(r)
+            operators->surf_I_K_iv_classOrderingSmoke(r)
+            operators->surf_I_K_iv_cloneableIfaceArraySmoke(r)
+            operators->surf_I_K_iv_cloneInheritanceSmoke(r)
+            operators->surf_I_K_iv_cloneSmoke(r)
+            operators->surf_I_K_iv_handCloneSmoke(r)
+        }
+
+        IF runs(options, "I.K.viii") THEN {
+            SurfIKOperators operators := CREATE SurfIKOperators()
+            operators->surf_I_K_viii_nestedTypeSmoke(r)
+        }
+
+        IF runs(options, "I.I.ii") THEN {
+            SurfIIHandles handles := CREATE SurfIIHandles()
+            handles->surf_I_I_ii_handleSelfAnchoredSmoke(r)
+        }
+
+        IF runs(options, "I.D.x") THEN {
+            SurfIDCabi cabi := CREATE SurfIDCabi()
+            cabi->surf_I_D_x_cAbiTypesSmoke(r)
+            cabi->surf_I_D_x_ffiArraySmoke(r)
+            cabi->surf_I_D_x_fileLevelBindSmoke(r)
+            cabi->surf_I_D_x_foreignOwnedReturnSmoke(r)
+            cabi->surf_I_D_x_foreignSurfaceSmoke(r)
+            cabi->surf_I_D_x_namespaceBindSmoke(r)
+            cabi->surf_I_D_x_opaqueHandleStore(r)
+            cabi->surf_I_D_x_opaqueMove(r)
+            cabi->surf_I_D_x_loadFillCount(r)
+            cabi->surf_I_D_x_foreignNativeArraySmoke(r)
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("diagnostics level 3 failed"))
+        }
+        printline("surface ok")
+        RETURN (SUCCESS)
+    }
+}

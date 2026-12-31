@@ -1,0 +1,11 @@
+exit: 1
+error [EPM0405] build:no-workspace: no workspace by that name
+  at the command line: epm build dmeo
+  'dmeo' is not a module folder here, and no dmeo-workspace.json is here or above
+  did you mean: demo?
+
+  Example:    epm build envzm
+  Corrected:
+    1. epm build envzn  (the workspace that exists)
+    2. create envzm-workspace.json: { "members": ["Json"] }
+  See: epm/README.md §Examples

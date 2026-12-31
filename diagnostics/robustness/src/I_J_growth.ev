@@ -1,0 +1,185 @@
+// diagnostics / robustness / src/I_J_growth.ev — Part I.J.ii, the collections'
+// documented costs, measured as growth ratios.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE robustness
+
+CLASS RobIJGrowth {
+    // A run shorter than this is mostly clock noise, so n doubles until a run reaches it.
+    PRIVATE CONSTANT int64 MIN_RUN_NANOS = 50000000
+    // time(2n) / time(n) must stay under this: linear gives about 2, quadratic about 4.
+    PRIVATE CONSTANT float64 RATIO_LIMIT = 3.0
+    // The key-pool case: how many insert-and-remove cycles, how many keys stay
+    // live, and how many cycles each timed window holds.
+    PRIVATE CONSTANT int64 POOL_CYCLES = 1000000
+    PRIVATE CONSTANT int64 POOL_LIVE = 1000
+    PRIVATE CONSTANT int64 POOL_WINDOW = 100000
+    PRIVATE CONSTANT int64 KEY_BYTES = 8
+
+    INIT() { }
+
+    // Nanoseconds to push n values at a Deque's back and pop them all from the back.
+    METHOD dequeBackOnce(int64 n) RETURNS int64 {
+        Deque[int64] dq := CREATE Deque[int64]()
+        MeasuringTimer t := CREATE MeasuringTimer()
+        t->silence()
+        FOR i = 0 UNTIL n {
+            $? := dq->pushBack(i)
+        }
+        int64 popped = 0
+        WHILE dq->popBack() DO {
+            popped = popped + 1
+        }
+        int64 e = t->elapsedNanos()
+        // A short pop count would make the time meaningless; report it as no time at all.
+        IF popped != n THEN { RETURN (0) }
+        RETURN (e)
+    }
+
+    // The fastest of three runs of dequeBackOnce(n).
+    METHOD dequeBackMin(int64 n) RETURNS int64 {
+        int64 best = dequeBackOnce(n)
+        REPEAT 2 {
+            int64 e = dequeBackOnce(n)
+            IF e < best THEN { best = e }
+        }
+        RETURN (best)
+    }
+
+    // Nanoseconds for the fastest of three keys() calls on d, which holds n entries.
+    METHOD keysMin(REFERENCE Dictionary[int64, int64, DefaultHasher[int64]] d, int64 n) RETURNS int64 {
+        int64 best = -1
+        REPEAT 3 {
+            MeasuringTimer t := CREATE MeasuringTimer()
+            t->silence()
+            LinkedList[int64] ks := d->keys()
+            int64 e = t->elapsedNanos()
+            // A short key list would make the time meaningless; count it as no time at all.
+            IF ks->size() != n THEN { e = 0 }
+            IF (best < 0) OR (e < best) THEN { best = e }
+        }
+        RETURN (best)
+    }
+
+    // keys() on a ChainedHashDictionary of n entries; filling it is not timed.
+    METHOD chainedKeysMin(int64 n) RETURNS int64 {
+        Dictionary[int64, int64, DefaultHasher[int64]] d :=
+            CREATE ChainedHashDictionary[int64, int64, DefaultHasher[int64]]()
+        FOR i = 0 UNTIL n {
+            $? := d->insert(i, i)
+        }
+        RETURN (keysMin(d, n))
+    }
+
+    // keys() on a RedBlackTreeDictionary of n entries; filling it is not timed.
+    METHOD treeKeysMin(int64 n) RETURNS int64 {
+        Dictionary[int64, int64, DefaultHasher[int64]] d :=
+            CREATE RedBlackTreeDictionary[int64, int64, DefaultHasher[int64]]()
+        FOR i = 0 UNTIL n {
+            $? := d->insert(i, i)
+        }
+        RETURN (keysMin(d, n))
+    }
+
+    // The fastest-of-three time of one subject at size n.
+    METHOD measure(GrowthSubject subject, int64 n) RETURNS int64 {
+        int64 nanos = 0
+        MATCH subject {
+            WHEN DEQUE_BACK: { nanos = dequeBackMin(n) }
+            WHEN CHAINED_KEYS: { nanos = chainedKeysMin(n) }
+            WHEN TREE_KEYS: { nanos = treeKeysMin(n) }
+        }
+        RETURN (nanos)
+    }
+
+    // Times subject at n and 2n, doubling n from startN until a run takes at least
+    // MIN_RUN_NANOS or n reaches capN, and checks time(2n) / time(n) < RATIO_LIMIT.
+    METHOD growthRatio(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String what, GrowthSubject subject, int64 startN, int64 capN) {
+        int64 n = startN
+        int64 timeN = measure(subject, n)
+        WHILE (timeN < MIN_RUN_NANOS) AND (n < capN) DO {
+            n = n * 2
+            timeN = measure(subject, n)
+        }
+        int64 time2N = measure(subject, n * 2)
+        float64 msN = (timeN INTO float64) / 1000000.0
+        float64 ms2N = (time2N INTO float64) / 1000000.0
+        float64 ratio = ms2N / msN
+        String label := ("$1$: n=$2 took $3 ms, 2n took $4 ms, ratio $5 (limit $6)")->format(
+            what, n, msN, ms2N, ratio, RATIO_LIMIT)
+        IF timeN < MIN_RUN_NANOS THEN {
+            printline(("  note: $1 stayed under 50 ms at the largest n tried")->format(what))
+        }
+        r->expectBool(label, (timeN > 0) AND (ratio < RATIO_LIMIT), TRUE)
+    }
+
+    // I.J.ii — a Deque's pushBack and popBack are O(1) amortized, so n of each
+    // grows linearly with n.
+    METHOD rob_I_J_ii_dequeBackIsConstant(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Deque pushBack/popBack grows linearly")
+        growthRatio(r, "Deque push n then pop n at the back", GrowthSubject.DEQUE_BACK, 65536, 8388608)
+    }
+
+    // I.J.ii — keys() is O(n) on a hash dictionary and on a tree dictionary.
+    METHOD rob_I_J_ii_keysIsLinear(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii Dictionary keys() grows linearly")
+        growthRatio(r, "ChainedHashDictionary keys()", GrowthSubject.CHAINED_KEYS, 65536, 2097152)
+        growthRatio(r, "RedBlackTreeDictionary keys()", GrowthSubject.TREE_KEYS, 65536, 2097152)
+    }
+
+    // Every key the pool case uses, POOL_CYCLES of them, each KEY_BYTES long:
+    // key i is i's bytes, low byte first, so no two are equal.
+    METHOD allPoolKeys() RETURNS binary[] {
+        binary[] out := CREATE(POOL_CYCLES * KEY_BYTES)
+        FOR i = 0 UNTIL POOL_CYCLES {
+            FOR k = 0 UNTIL KEY_BYTES {
+                int64 part = (i RSHIFT (k * 8)) BAND 0xFF
+                IF part AS binary THEN {
+                    binary b = $=
+                    out[out.length] = b
+                }
+            }
+        }
+        RETURN (out)
+    }
+
+    // I.J.ii — a StringKeyedDictionary keeps removed keys' bytes in its pool only
+    // until a resize reclaims them, so a long run of inserts and removes with few
+    // keys live stays bounded. The pool's size is not public, so the bound is
+    // measured as time: the last window of cycles must cost about what the first
+    // did. A pool that only grew would make each later resize slower.
+    METHOD rob_I_J_ii_keyPoolBounded(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.J.ii StringKeyedDictionary key pool stays bounded")
+        // Built before the dictionary, untimed, so it outlives every key window the
+        // dictionary is handed.
+        binary[] keys := allPoolKeys()
+        Dictionary[BinaryWord, int64, DefaultHasher[BinaryWord]] d :=
+            CREATE StringKeyedDictionary[int64, DefaultHasher[BinaryWord]]()
+        MeasuringTimer t := CREATE MeasuringTimer()
+        t->silence()
+        int64 firstNanos = 0
+        int64 lastStart = 0
+        FOR i = 0 UNTIL POOL_CYCLES {
+            IF i == POOL_WINDOW THEN { firstNanos = t->elapsedNanos() }
+            IF i == POOL_CYCLES - POOL_WINDOW THEN { lastStart = t->elapsedNanos() }
+            // Insert key i, and once POOL_LIVE keys are live, remove the oldest.
+            BinaryWord fresh := CREATE BinaryWord(keys, i * KEY_BYTES, KEY_BYTES)
+            $? := d->insert(fresh, i)
+            IF i >= POOL_LIVE THEN {
+                BinaryWord oldest := CREATE BinaryWord(keys, (i - POOL_LIVE) * KEY_BYTES, KEY_BYTES)
+                $? := d->remove(oldest)
+            }
+        }
+        int64 lastNanos = t->elapsedNanos() - lastStart
+        r->expectInt("the live keys at the end", d->size(), POOL_LIVE)
+        float64 msFirst = (firstNanos INTO float64) / 1000000.0
+        float64 msLast = (lastNanos INTO float64) / 1000000.0
+        float64 ratio = msLast / msFirst
+        String label := ("first $1 cycles took $2 ms, last $1 took $3 ms, ratio $4 (limit $5)")->format(
+            POOL_WINDOW, msFirst, msLast, ratio, RATIO_LIMIT)
+        r->expectBool(label, ratio < RATIO_LIMIT, TRUE)
+    }
+}

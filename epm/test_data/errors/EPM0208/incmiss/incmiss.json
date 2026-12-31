@@ -1,0 +1,11 @@
+{
+  "name": "incmiss",
+  "version": "1.0.0",
+  "target": "executable",
+  "dependencies": [],
+  "package": {
+    "include": [
+      "READEM.md"
+    ]
+  }
+}

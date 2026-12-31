@@ -1,0 +1,96 @@
+// diagnostics / core / src/I_F_access_calls.ev — Parts I.F.i, iii and iv:
+// member access, object construction, method calls.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE core
+
+CLASS CoreIFAccess {
+    INIT() { }
+
+    // I.F.i(a)(b) — '.' reaches a field or a namespace member, '->' sends a
+    // method to an instance.
+    METHOD core_I_F_i_dotAndArrow(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.i '.' reads data, '->' calls a method")
+        CorePoint p := CREATE CorePoint(3, 4)
+        r->expectInt("p.x reads the field", p.x, 3)
+        r->expectInt("p->sum() calls the method", p->sum(), 7)
+        r->expectInt("CoreGeometry.square reaches a namespace member", CoreGeometry.square(5), 25)
+        int32[] xs
+        xs[xs.length] = 1
+        xs[xs.length] = 2
+        r->expectInt("an array's .length is a field", xs.length, 2)
+    }
+
+    // I.F.iii(a) — CREATE allocates, calls the INIT the arguments fit, and the
+    // class is inferred from the binding.
+    METHOD core_I_F_iii_createPicksInit(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.iii CREATE calls the matching INIT")
+        CorePoint two := CREATE(1, 2)
+        r->expectInt("the two-argument INIT", two.y, 2)
+        CorePoint one := CREATE CorePoint(6)
+        r->expectInt("the one-argument INIT sets x", one.x, 6)
+        r->expectInt("the one-argument INIT sets y", one.y, 6)
+    }
+
+    // I.F.iv(a) — a bare method name inside the class is a self-call; a
+    // MODIFY method changes the receiver.
+    METHOD core_I_F_iv_calls(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.iv calls, self-calls and MODIFY")
+        CorePoint p := CREATE CorePoint(2, 3)
+        r->expectInt("a self-call inside the class", p->doubledSum(), 10)
+        p->moveBy(10, 20)
+        r->expectInt("a MODIFY method changed x", p.x, 12)
+        r->expectInt("a MODIFY method changed y", p.y, 23)
+    }
+
+    // I.F.iv(b) — a comma return fills every slot; $? discards one.
+    METHOD core_I_F_iv_commaReturn(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.iv a comma return populates every slot")
+        CorePoint p := CREATE CorePoint(8, 9)
+        int32 b
+        int32 a, b = p->parts()
+        r->expectInt("slot 1", a, 8)
+        r->expectInt("slot 2", b, 9)
+        int32 kept, $? = p->parts()
+        r->expectInt("$? discards a slot and keeps the other", kept, 8)
+    }
+
+    // Ported from smokes_archived/multiInitSmoke (I.F.iii).
+    METHOD core_I_F_iii_multiInitSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.iii multiInitSmoke: CREATE picks among several INITs")
+        Point origin := CREATE Point()
+        Point p := CREATE Point(3, 4)
+        r->expectInt("the zero-argument INIT: x", origin->getX(), 0)
+        r->expectInt("the zero-argument INIT: y", origin->getY(), 0)
+        r->expectInt("the two-argument INIT: x", p->getX(), 3)
+        r->expectInt("the two-argument INIT: y", p->getY(), 4)
+    }
+
+    // Ported from smokes_archived/discardReturnSmoke (I.F.iv).
+    METHOD core_I_F_iv_discardReturnSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.iv discardReturnSmoke")
+        DiscardTest t := CREATE DiscardTest()
+        t->runAll(r)
+    }
+
+    // Ported from smokes_archived/voidReturnSmoke (I.F.iv).
+    METHOD core_I_F_iv_voidReturnSmoke(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("I.F.iv voidReturnSmoke: checks")
+        VoidReturnCounter c := CREATE()
+
+        // A VOID call is a statement: there is no result to capture or discard.
+        c->mark(3)
+        c->mark(4)
+        r->expectBool("c->value() != 7", c->value() != 7, FALSE)
+
+        c->markIfPositive(10)
+        r->expectBool("c->value() != 17", c->value() != 17, FALSE)
+
+        // The early-RETURN path must leave the object untouched.
+        c->markIfPositive(0 - 5)
+        r->expectBool("c->value() != 17", c->value() != 17, FALSE)
+    }
+}

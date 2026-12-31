@@ -1,27 +1,37 @@
-// TlsContext.ev
+// TlsContext.ev — one OpenSSL SSL_CTX, in the server or the client role.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// One OpenSSL SSL_CTX, in the server or the client role (design §3.2). Not
-// Cloneable: an `opaque` holding a C handle has exactly one owner (F6). Every
-// load sets TLS 1.2 as the minimum (R3), and a failure reads as OpenSSL says
-// it, through OpenSsl.lastError. A reload frees the context it replaces.
+/// One OpenSSL SSL_CTX, in the server or the client role. Not Cloneable: an
+/// `opaque` holding a C handle has exactly one owner. Every load sets TLS 1.2
+/// as the minimum, and a failure reads as OpenSSL says it, through
+/// OpenSsl.lastError. A reload frees the context it replaces.
 CLASS TlsContext {
+    // The SSL_CTX handle; meaningful only while loaded.
     PRIVATE opaque ctx
+    // TRUE when the loaded context is in the server role.
     PRIVATE boolean server
+    // TRUE while ctx holds a context a load made.
     PRIVATE boolean loaded
 
-    // An empty context: not loaded, no role.
+    /// Creates an empty context: not loaded, no role.
+    ///
+    /// Fails:   never.
     INIT() {
         .server = FALSE
         .loaded = FALSE
     }
 
-    // Server role: the PEM certificate chain and its private key; refused when they do not match.
+    /// Loads the server role: the PEM certificate chain and its private key.
+    ///
+    /// Any context loaded before is freed first, even when this load fails.
+    ///
+    /// Fails:   STATUS FAILURE from OpenSsl.newServerContext — the chain or key
+    ///          file cannot be used, or they do not match; the context is then
+    ///          not loaded.
     MODIFY METHOD loadServer(REFERENCE String chainPem, REFERENCE String keyPem) RETURNS STATUS {
         release()
         STATUS made = OpenSsl.newServerContext(.ctx, chainPem, keyPem)
@@ -32,13 +42,20 @@ CLASS TlsContext {
         RETURN (made)
     }
 
-    // Client role, verifying peers against the system trust store.
+    /// Loads the client role, verifying peers against the system trust store.
+    ///
+    /// Fails:   as loadClientTrusting.
     MODIFY METHOD loadClient() RETURNS STATUS {
         RETURN (loadClientTrusting(""))
     }
 
-    // Client role, verifying peers against caPem alone ("" = the system
-    // trust store); a missing file is refused, naming it.
+    /// Loads the client role, verifying peers against caPem alone.
+    ///
+    /// "" means the system trust store. Any context loaded before is freed
+    /// first.
+    ///
+    /// Fails:   STATUS FAILURE from OpenSsl.newClientContext — a missing CA
+    ///          file is refused, naming it; the context is then not loaded.
     MODIFY METHOD loadClientTrusting(REFERENCE String caPem) RETURNS STATUS {
         release()
         STATUS made = OpenSsl.newClientContext(.ctx, caPem)
@@ -46,13 +63,18 @@ CLASS TlsContext {
         RETURN (made)
     }
 
-    // Caps the highest protocol this context will negotiate: "TLSv1.1",
-    // "TLSv1.2" or "TLSv1.3"; any other text is refused, naming it. Call it
-    // after a load. Not in the design doc — it exists so the 1.2 floor can be
-    // proven from Envzn (a client capped at 1.1 must be refused).
-    //
-    // MODIFY although no Envzn field changes: it changes what the context
-    // negotiates, and a context is configured before it is shared.
+    /// Caps the highest protocol this context will negotiate.
+    ///
+    /// version is "TLSv1.1", "TLSv1.2" or "TLSv1.3". It exists so the 1.2 floor can be proven from
+    /// Envzn (a client capped at 1.1 must be refused).
+    ///
+    /// MODIFY although no Envzn field changes: it changes what the context
+    /// negotiates, and a context is configured before it is shared.
+    ///
+    /// Expects: a load has succeeded.
+    /// Fails:   STATUS FAILURE("context is not loaded") before a load; STATUS
+    ///          FAILURE naming version when it is none of the three; STATUS
+    ///          FAILURE("maximum TLS version (…)") when OpenSSL refuses it.
     MODIFY METHOD limitMaxVersion(REFERENCE String version) RETURNS STATUS {
         IF NOT .loaded THEN { RETURN (FAILURE("context is not loaded")) }
         int32 code = 0
@@ -61,19 +83,27 @@ CLASS TlsContext {
         RETURN (OpenSsl.setMaxVersion(.ctx, code))
     }
 
-    // TRUE once loadServer succeeded.
+    /// TRUE once loadServer succeeded.
+    ///
+    /// Fails:   never.
     METHOD isServer() RETURNS boolean {
         RETURN (.server)
     }
 
-    // TRUE once any load succeeded.
+    /// TRUE once any load succeeded.
+    ///
+    /// Fails:   never.
     METHOD isLoaded() RETURNS boolean {
         RETURN (.loaded)
     }
 
-    // SSL_new over s, in this context's role; no I/O (the handshake is TlsConnection.open).
-    // A context no load succeeded on has no SSL_CTX to make a session from, so
-    // its connection holds no session and refuses every operation.
+    /// SSL_new over s, in this context's role.
+    ///
+    /// No I/O (the handshake is TlsConnection.open). A context no load succeeded on has no SSL_CTX to
+    /// make a session from, so its connection holds no session and refuses
+    /// every operation; so does one whose SSL_new failed.
+    ///
+    /// Fails:   never; a failure surfaces when the connection is used.
     METHOD prepare(Socket s) RETURNS TlsConnection {
         opaque session
         IF .loaded THEN { session = OpenSsl.newSession(.ctx) }
@@ -81,8 +111,11 @@ CLASS TlsContext {
         RETURN (c)
     }
 
-    // Frees the SSL_CTX before a load replaces it; SSLs already made keep
-    // their own reference to it.
+    /// Frees the SSL_CTX before a load replaces it.
+    ///
+    /// SSLs already made keep their own reference to it.
+    ///
+    /// Fails:   never.
     PRIVATE MODIFY METHOD release() {
         IF .loaded THEN {
             OpenSsl.freeContext(.ctx)
@@ -91,7 +124,12 @@ CLASS TlsContext {
         }
     }
 
-    // F14: a CLEANUP may call a namespace method, which keeps every free in OpenSsl.ev.
+    /// Frees the SSL_CTX if a load succeeded.
+    ///
+    /// A CLEANUP may call a namespace method, which keeps every free in
+    /// OpenSsl.ev.
+    ///
+    /// Fails:   never.
     CLEANUP {
         IF .loaded THEN {
             OpenSsl.freeContext(.ctx)

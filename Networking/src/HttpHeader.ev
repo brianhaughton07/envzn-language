@@ -1,40 +1,56 @@
-// HttpHeader.ev
+// HttpHeader.ev — one HTTP header, a name and its value.
 //
 // The Data Science Group, LLC (c) 2026
 // Designed and Authored by Brian Haughton
 // SPDX-License-Identifier: MIT
-
 MODULE Networking
 
-// HttpHeader is a Cloneable CLASS, not a STRUCT — Array's template
-// qualifier (Array.ev:60) requires the element type to be Cloneable or a
-// primitive, and a STRUCT is neither (it cannot IMPLEMENT anything,
-// §10.4), so Array[HttpHeader] would be an illegal instantiation (Bug
-// #128). Fields stay String (printable header text); read via get* (class
-// fields are private by default and `PUBLIC` is not a parsed field
-// modifier today).
+/// One HTTP header: a name and its value, both printable text.
+///
+/// A Cloneable CLASS, not a STRUCT: Array requires its element type to be
+/// Cloneable or a primitive, and a STRUCT is neither (it cannot IMPLEMENT
+/// anything), so Array[HttpHeader] needs a class. Read the fields through
+/// getKey() and getValue().
 CLASS HttpHeader IMPLEMENTS Cloneable {
+    // The header name, as given.
     String key
+    // The header value.
     String value
 
-    // Zero-arg INIT required by AUTO clone() (it does CREATE C() then
-    // copies fields); String fields auto-init to "".
+    /// Creates a header with an empty name and value.
+    ///
+    /// AUTO clone() needs a zero-argument INIT: it creates the copy, then
+    /// copies the fields.
+    ///
+    /// Fails:   never.
     INIT() { }
 
+    /// Creates a header with copies of name k and value v.
+    ///
+    /// Fails:   never.
     INIT(REFERENCE String k, REFERENCE String v) {
         .key := DUPLICATE k
         .value := DUPLICATE v
     }
 
+    /// A copy of the header's name, as it was given.
+    ///
+    /// Fails:   never.
     METHOD getKey() RETURNS (String result) {
         result := .key->clone()
         RETURN (result)
     }
 
+    /// A copy of the header's value.
+    ///
+    /// Fails:   never.
     METHOD getValue() RETURNS (String result) {
         result := .value->clone()
         RETURN (result)
     }
 
+    /// Returns a copy of the header, field by field.
+    ///
+    /// Fails:   never.
     AUTO METHOD clone() { }
 }

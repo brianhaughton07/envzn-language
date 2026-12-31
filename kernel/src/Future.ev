@@ -8,6 +8,10 @@
 
 MODULE ENVZN
 
+// Whether a blocking call on this thread must raise ProgramStop: the program is stopping and
+// the thread is outside every CLEANUP (EV_stop.h).
+FOREIGN BIND ev_may_raise_stop() RETURNS boolean
+
 
 /// A worker's result that becomes ready later: the worker completes it, and await() blocks
 /// until the value, or the failure, arrives. Only the kernel creates one.
@@ -16,7 +20,7 @@ MODULE ENVZN
 /// reads it, and one Lock with one ThreadCondition orders the two without polling. The value
 /// is kept, so await() may be called again; each call returns its own copy. A Future already
 /// resolved keeps its value when its CONCURRENT scope is cancelled.
-TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
 CLASS Future[T] {
 
     // The resolved value; meaningful only once resolved and not failed.
@@ -67,10 +71,21 @@ CLASS Future[T] {
     ///
     /// Fails:   STATUS FAILURE when the worker PANICked, or its CONCURRENT scope was
     ///          cancelled before it produced a value.
+    /// Panics:  ProgramStop when the program is stopping, on the call or after the wait.
     MODIFY METHOD await() RETURNS (T value | STATUS status) {
+        // A blocking call checks for stopping when it is called.
+        boolean mustStop = FOREIGN::ev_may_raise_stop()
+        IF mustStop THEN {
+            PANIC ProgramStop("the program is stopping")
+        }
         SYNCHRONIZED .mutex {
             WHILE NOT .isResolved DO {
                 .readyCond->wait()
+            }
+            // And on the way out of its wait, before anything is taken or given.
+            boolean stopNow = FOREIGN::ev_may_raise_stop()
+            IF stopNow THEN {
+                PANIC ProgramStop("the program is stopping")
             }
             IF .isFailed THEN {
                 status = FAILURE(.failReason)
